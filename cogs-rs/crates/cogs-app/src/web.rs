@@ -119,7 +119,8 @@ impl WebApp {
         if target > self.world.clock.sim_t { self.world.advance(target, &mut |_| {}); }
         if let Some(r) = self.rec.as_mut() {
             let heard = self.world.clock.sim_t;
-            if r.sweep(&mut self.world, heard) { self.stage.notes_changed(); self.checked = f64::NEG_INFINITY; }
+            if r.sweep(&mut self.world, heard) { self.checked = f64::NEG_INFINITY; }
+            if std::mem::take(&mut r.reshaped) { self.stage.notes_changed(); }
         }
         if let Some(b) = &self.balls { link::apply_balls(&mut self.world, b) }
     }

@@ -140,6 +140,8 @@ pub struct Roll {
     pub ghost: Option<(f64, i64, i64)>,
     /// The last frame's time, for edge scrolling at a steady speed whatever the frame rate.
     tick_t: f64,
+    /// Where the finger came down, so a press resting at the edge does not scroll until it moves.
+    down_s: (f64, f64),
 }
 
 impl Roll {
@@ -147,7 +149,7 @@ impl Roll {
         Roll {
             cog, zx: 1.0, zy: 1.0, sx: 0.0, sy: 0.0, sel: Vec::new(), snap: 5, vel: false, clip: Vec::new(), status: None, anchor: None,
             pen_len: HashMap::new(), press: None, marquee: None, grabbed: None, touches: BTreeMap::new(), two: None, pan: None, hold: None,
-            last_tap: None, second: None, lane_on: false, preview: None, preview_n: 0, keys: None, ghost: None, tick_t: 0.0,
+            last_tap: None, second: None, lane_on: false, preview: None, preview_n: 0, keys: None, ghost: None, tick_t: 0.0, down_s: (0.0, 0.0),
         }
     }
     /// A new disc: the same roll settings, a fresh selection.
@@ -496,6 +498,9 @@ impl Roll {
             return;
         }
         self.touches.insert(id, s);
+        if self.touches.len() == 1 {
+            self.down_s = s;
+        }
         if self.touches.len() == 2 {
             self.start_two(w, out, g, now);
             return;
@@ -679,7 +684,9 @@ impl Roll {
         let t = c.track.as_ref().unwrap();
         let col = Roll::roll_u(c, d.a) * t.div;
         let row = (t.rings() - 1) as f64 - d.ring;
-        d.ring < t.rings() as f64 && col < x1 && col + d.len > x0 && row < y1 && row + 1.0 > y0
+        // a note running past the last step goes on from the first: its tail is in a box there too
+        let across = |col: f64| col < x1 && col + d.len > x0;
+        d.ring < t.rings() as f64 && (across(col) || across(col - t.div)) && row < y1 && row + 1.0 > y0
     }
     /// A finger up. Returns true when the world changed (an undo step).
     pub fn touch_up(&mut self, w: &mut World, out: &mut Vec<StageOut>, g: &Geo, id: u64, cancel: bool, now: f64) -> bool {
@@ -799,6 +806,9 @@ impl Roll {
             return;
         }
         let Some(&s) = self.touches.values().next() else { return };
+        if super::dist(s, self.down_s) < 12.0 {
+            return;
+        }
         const ZONE: f64 = 36.0;
         const SPEED: f64 = 900.0;
         let push = |v: f64, lo: f64, hi: f64| -> f64 {

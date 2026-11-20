@@ -39,6 +39,8 @@ pub struct Rec {
     /// Replace: the plate's turn under the reader at the last sweep, as heard.
     swept: Option<f64>,
     pub erased: u32,
+    /// Pins went from the plate (a take's note over one, or replace): a selection by index no longer holds.
+    pub reshaped: bool,
 }
 
 /// What record would write to: the selected plate and its reader, or the selected reader and its plate.
@@ -68,7 +70,7 @@ impl Rec {
         let how = if opts.replace { "replacing" } else { "recording onto" };
         let msg = if !turning { format!("plate {c} is not turning: give it a motor to record") }
             else if have_keyboard { format!("{how} plate {c}") } else { format!("{how} plate {c}: connect a keyboard to play") };
-        Ok((Rec { cog: c, reader: rd, open: HashMap::new(), n: 0, moved: 0, grew: false, opts, took: Vec::new(), swept: None, erased: 0 }, msg))
+        Ok((Rec { cog: c, reader: rd, open: HashMap::new(), n: 0, moved: 0, grew: false, opts, took: Vec::new(), swept: None, erased: 0, reshaped: false }, msg))
     }
     pub fn live(&self, w: &World) -> bool { w.cog(self.cog).map_or(false, |c| c.track.is_some()) && w.readers.iter().any(|r| r.id == self.reader) }
 
@@ -126,7 +128,9 @@ impl Rec {
         let vx = vel as f64 / 127.;
         let v = (1. - vs + vs * vx.powf(velcurve)).clamp(0.02, 1.);
         let t = c.track.as_mut()?;
+        let n0 = t.dots.len();
         t.dots.retain(|d| !same_cell(hit.0, a, d));
+        self.reshaped |= t.dots.len() != n0;
         t.dots.push(Dot { ring: hit.0, a, p: 1., v, len: 1., skip: f64::INFINITY, flash: at });
         self.open.insert(note, Open { ring: hit.0, a, at, skip, g });
         self.took.push((hit.0, a));
@@ -174,6 +178,7 @@ impl Rec {
         });
         let gone = (n0 - t.dots.len()) as u32;
         self.erased += gone;
+        self.reshaped |= gone > 0;
         gone > 0
     }
     /// End the take: held keys close now. Returns what to say.

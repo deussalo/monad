@@ -95,7 +95,8 @@ impl App {
             if e.on { if let Some(m) = r.note_on(&mut w, e.note, e.vel, e.at, vc) { self.note = Some((m, now)) } } else { r.note_off(&mut w, e.note, e.at) }
         }
         let heard = self.sh.heard();
-        if r.sweep(&mut w, heard) { drop(w); self.stage.notes_changed() }
+        r.sweep(&mut w, heard);
+        if std::mem::take(&mut r.reshaped) { drop(w); self.stage.notes_changed() }
     }
     /// The part an editor opens on: a reader, pad or box.
     fn sel_part(sel: Option<Sel>) -> Option<Part> {
