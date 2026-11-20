@@ -257,6 +257,8 @@ pub struct Stage {
     linking: Option<Sel>,
     pub sheet: Option<sheet::Sheet>,
     pub roll: Option<roll::Roll>,
+    /// How the next take records: add or replace, and its own quantize (off by default).
+    pub rec_opts: crate::rec::RecOpts,
     pub brush: sheet::Brush,
     sheet_fingers: BTreeMap<u64, sheet::Owner>,
     json: String,
@@ -299,7 +301,7 @@ impl Stage {
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, roll_content: 400.0,
         }
     }
 
@@ -379,6 +381,12 @@ impl Stage {
             return true;
         }
         false
+    }
+    /// Pins came or went from outside the roll (a take replacing them): its selection's indices no longer hold.
+    pub fn notes_changed(&mut self) {
+        if let Some(r) = &mut self.roll {
+            r.sel.clear();
+        }
     }
     /// Say the world was changed from outside the stage (a panel, a bezel): it becomes an undo step when quiet.
     pub fn mark_changed(&mut self) {

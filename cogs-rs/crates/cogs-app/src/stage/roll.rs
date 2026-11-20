@@ -33,6 +33,19 @@ pub const SNAPS: [(&str, f64, char, &str); 17] = [
     ("1/4 (beat)", 0.25, 'n', "1/4"), ("1/2 triplet", 1.0 / 3.0, 'n', "1/2T"), ("1/2", 0.5, 'n', "1/2"), ("whole", 1.0, 'n', "1/1"), ("bar", 1.0, 'b', "bar"),
 ];
 
+/// SNAPS[ix] in steps of disc c (0: off). A note value needs the disc's steps per beat: with a bpm lock, from the
+/// disc's real speed; without one, a revolution counts as a bar.
+pub fn snap_steps(bpm: f64, beats: f64, c: &Cog, ix: usize) -> f64 {
+    let Some(&(_, v, k, _)) = SNAPS.get(ix) else { return 0.0 };
+    let Some(t) = c.track.as_ref() else { return 0.0 };
+    let rpm = (c.w * 60.0 / TAU).abs();
+    let spb = if bpm != 0.0 && rpm > 1e-6 { t.div * rpm / bpm } else { t.div / beats };
+    match k {
+        's' => v,
+        'n' => v * 4.0 * spb,
+        _ => beats * spb,
+    }
+}
 fn tidy(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
@@ -125,6 +138,8 @@ pub struct Roll {
     keys: Option<u64>,
     /// The Euclid popover's pattern, ghosted on its ring: (ring, pulses, rotation).
     pub ghost: Option<(f64, i64, i64)>,
+    /// The last frame's time, for edge scrolling at a steady speed whatever the frame rate.
+    tick_t: f64,
 }
 
 impl Roll {
@@ -132,7 +147,7 @@ impl Roll {
         Roll {
             cog, zx: 1.0, zy: 1.0, sx: 0.0, sy: 0.0, sel: Vec::new(), snap: 5, vel: false, clip: Vec::new(), status: None, anchor: None,
             pen_len: HashMap::new(), press: None, marquee: None, grabbed: None, touches: BTreeMap::new(), two: None, pan: None, hold: None,
-            last_tap: None, second: None, lane_on: false, preview: None, preview_n: 0, keys: None, ghost: None,
+            last_tap: None, second: None, lane_on: false, preview: None, preview_n: 0, keys: None, ghost: None, tick_t: 0.0,
         }
     }
     /// A new disc: the same roll settings, a fresh selection.
@@ -182,15 +197,7 @@ impl Roll {
 
     // ---------- the disc's grid ----------
     fn snap_of(&self, w: &World, c: &Cog) -> f64 {
-        let (_, v, k, _) = SNAPS[self.snap];
-        let t = c.track.as_ref().unwrap();
-        let rpm = (c.w * 60.0 / TAU).abs();
-        let spb = if w.s.bpm != 0.0 && rpm > 1e-6 { t.div * rpm / w.s.bpm } else { t.div / w.s.beats };
-        match k {
-            's' => v,
-            'n' => v * 4.0 * spb,
-            _ => w.s.beats * spb,
-        }
+        snap_steps(w.s.bpm, w.s.beats, c, self.snap)
     }
     fn roll_u(c: &Cog, a: f64) -> f64 {
         wrap(-roll_dir(c) * a) / TAU
@@ -376,6 +383,27 @@ impl Roll {
         }
         self.settle(t);
         true
+    }
+    /// Quantize, as FL's: each selected note's start to the nearest snap (a step when snap is off); lengths stay.
+    pub fn quantize_sel(&mut self, w: &mut World) -> bool {
+        let Some(ci) = w.cog_ix(self.cog) else { return false };
+        let c = w.cogs[ci].clone();
+        let g = match self.snap_of(w, &c) { g if g > 0.0 => g, _ => 1.0 };
+        let t = w.cogs[ci].track.as_mut().unwrap();
+        let mut moved = false;
+        for &i in &self.sel {
+            let Some(d) = t.dots.get_mut(i) else { continue };
+            let x = Roll::roll_u(&c, d.a) * t.div;
+            let q = tidy((x / g).round() * g) % t.div;
+            if (q - x).abs() > 1e-6 {
+                d.a = Roll::col_angle(&c, q);
+                moved = true;
+            }
+        }
+        if moved {
+            self.settle(t);
+        }
+        moved
     }
     /// Duplicate, as FL's ctrl+B: a copy of the selection right after it, selected in its place.
     pub fn duplicate(&mut self, w: &mut World) -> bool {
@@ -580,8 +608,8 @@ impl Roll {
     fn mv(&mut self, w: &mut World, out: &mut Vec<StageOut>, g: &Geo, at: (f64, f64), now: f64) {
         let Some(ci) = w.cog_ix(self.cog) else { return };
         if let Some(m) = &mut self.marquee {
-            m.2 = at.0;
-            m.3 = at.1;
+            m.2 = at.0.clamp(0.0, g.div);
+            m.3 = at.1.clamp(0.0, g.rings as f64);
             let (x0, x1, y0, y1) = (m.0.min(m.2), m.0.max(m.2), m.1.min(m.3), m.1.max(m.3));
             let c = &w.cogs[ci];
             let n = c.track.as_ref().unwrap().dots.iter().filter(|d| Roll::in_box(c, d, x0, x1, y0, y1)).count();
@@ -745,8 +773,13 @@ impl Roll {
             _ => (false, None),
         }
     }
-    /// Holds and the like: called each frame.
-    pub fn tick(&mut self, now: f64, out: &mut Vec<StageOut>) {
+    /// Holds and edge scrolling: called each frame, with the strip's geometry when it is on screen.
+    pub fn tick(&mut self, w: &mut World, g: Option<&Geo>, now: f64, out: &mut Vec<StageOut>) {
+        let dt = (now - self.tick_t).clamp(0.0, 0.05);
+        self.tick_t = now;
+        if let Some(g) = g {
+            self.edge_scroll(w, g, dt, now, out);
+        }
         if let Some(h) = &self.hold {
             if now - h.t >= 0.38 {
                 let at = h.at;
@@ -757,6 +790,39 @@ impl Roll {
                 self.status = Some("select notes: 0".into());
                 out.push(StageOut::Buzz(10));
             }
+        }
+    }
+    /// A box, a note or a length dragged to the strip's edge (or past it: the keys, the lane, off the box) scrolls the
+    /// strip that way, faster the further in, and the gesture follows, so a box can take notes out of sight.
+    fn edge_scroll(&mut self, w: &mut World, g: &Geo, dt: f64, now: f64, out: &mut Vec<StageOut>) {
+        if self.press.is_none() || self.two.is_some() || self.pan.is_some() || self.touches.len() != 1 || dt <= 0.0 {
+            return;
+        }
+        let Some(&s) = self.touches.values().next() else { return };
+        const ZONE: f64 = 36.0;
+        const SPEED: f64 = 900.0;
+        let push = |v: f64, lo: f64, hi: f64| -> f64 {
+            if hi - lo < ZONE * 3.0 {
+                0.0
+            } else if v < lo + ZONE {
+                -((lo + ZONE - v) / ZONE).min(1.5)
+            } else if v > hi - ZONE {
+                ((v - (hi - ZONE)) / ZONE).min(1.5)
+            } else {
+                0.0
+            }
+        };
+        let (kx, ky) = (push(s.0, LABEL, g.rect.width() as f64), push(s.1, 0.0, g.grid_h()));
+        if kx == 0.0 && ky == 0.0 {
+            return;
+        }
+        let (sx, sy) = (self.sx, self.sy);
+        self.sx += kx * kx.abs() * SPEED * dt;
+        self.sy += ky * ky.abs() * SPEED * dt;
+        self.clamp_scroll(g);
+        if self.sx != sx || self.sy != sy {
+            let at = self.at(g, s);
+            self.mv(w, out, g, at, now);
         }
     }
     fn start_two(&mut self, w: &mut World, out: &mut Vec<StageOut>, g: &Geo, now: f64) {

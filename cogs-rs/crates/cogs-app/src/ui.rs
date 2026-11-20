@@ -70,14 +70,14 @@ impl App {
         let Ok(mut w) = self.sh.world.lock() else { return };
         if let Some(r) = self.rec.take() {
             self.sh.recording.store(false, Relaxed);
-            let n = r.n;
+            let n = r.n + r.erased;
             let at = w.clock.sim_t;
             let msg = r.stop(&mut w, at);
             drop(w);
             if n > 0 { self.stage.mark_changed() }
             self.note = Some((msg, now));
         } else {
-            match Rec::start(&mut w, self.stage.sel, keyboard) {
+            match Rec::start(&mut w, self.stage.sel, keyboard, self.stage.rec_opts) {
                 Ok((r, msg)) => { self.sh.midi_part.store(r.reader, Relaxed); self.rec = Some(r); self.sh.recording.store(true, Relaxed); self.note = Some((msg, now)) }
                 Err(e) => self.note = Some((e.into(), now)),
             }
@@ -94,6 +94,8 @@ impl App {
         for e in evs {
             if e.on { if let Some(m) = r.note_on(&mut w, e.note, e.vel, e.at, vc) { self.note = Some((m, now)) } } else { r.note_off(&mut w, e.note, e.at) }
         }
+        let heard = self.sh.heard();
+        if r.sweep(&mut w, heard) { drop(w); self.stage.notes_changed() }
     }
     /// The part an editor opens on: a reader, pad or box.
     fn sel_part(sel: Option<Sel>) -> Option<Part> {

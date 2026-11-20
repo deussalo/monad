@@ -82,6 +82,8 @@ pub enum Pop {
     Euclid,
     More,
 }
+/// Record quantize's choices, as indices into SNAPS: off first.
+const REC_QUANTS: [usize; 6] = [0, 4, 5, 8, 10, 12];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tool {
     Lane,
@@ -376,10 +378,11 @@ impl Stage {
             self.sheet = None;
             return;
         }
+        let rg = self.roll_geo(w);
         if let Some(r) = &mut self.roll {
             let now = self.now;
             let mut out = std::mem::take(&mut self.out);
-            r.tick(now, &mut out);
+            r.tick(w, rg.as_ref(), now, &mut out);
             if let Some(st) = &r.status {
                 self.readout = Some((st.clone(), f64::INFINITY));
             }
@@ -771,6 +774,17 @@ impl Stage {
                     Pop::Snap => {
                         title(ui, "snap");
                         let snap = self.roll.as_ref().map_or(5, |r| r.snap);
+                        let n = self.roll.as_ref().map_or(0, |r| r.sel.len());
+                        if n > 0 {
+                            let q = if snap == 0 { "step" } else { SNAPS[snap].3 };
+                            if ui.add_sized([width - 20.0, 40.0], egui::Button::new(format!("quantize {n} selected to {q}"))).clicked() {
+                                if let Some(r) = &mut self.roll {
+                                    changed |= r.quantize_sel(w);
+                                }
+                                close = true;
+                            }
+                            ui.add_space(4.0);
+                        }
                         egui::Grid::new("snaps").spacing([4.0, 4.0]).show(ui, |ui| {
                             for (i, s) in SNAPS.iter().enumerate() {
                                 if pick(ui, s.3, i == snap, 64.0) {
@@ -854,6 +868,29 @@ impl Stage {
                         }
                     }
                     Pop::More => {
+                        // recording: add to the pins or replace them as the reader passes, and its own quantize,
+                        // apart from the snap that places pins by hand
+                        title(ui, "record");
+                        ui.horizontal(|ui| {
+                            for (replace, name) in [(false, "add"), (true, "replace")] {
+                                if pick(ui, name, self.rec_opts.replace == replace, (width - 28.0) / 2.0) {
+                                    self.rec_opts.replace = replace;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        title(ui, "record quantize");
+                        egui::Grid::new("rec-quant").spacing([4.0, 4.0]).show(ui, |ui| {
+                            for (k, &i) in REC_QUANTS.iter().enumerate() {
+                                if pick(ui, SNAPS[i].3, self.rec_opts.quant == i, (width - 36.0) / 3.0) {
+                                    self.rec_opts.quant = i;
+                                }
+                                if k % 3 == 2 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
                         let readers: Vec<u32> = w.readers.iter().filter(|r| r.on == Some(id)).map(|r| r.id).collect();
                         for rid in readers {
                             if ui.add_sized([width - 20.0, 40.0], egui::Button::new(format!("edit reader {rid}'s patch"))).clicked() {

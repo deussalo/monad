@@ -117,6 +117,10 @@ impl WebApp {
         let h = js_heard();
         let target = if ready && h >= 0. { h } else { self.world.clock.sim_t + dt };
         if target > self.world.clock.sim_t { self.world.advance(target, &mut |_| {}); }
+        if let Some(r) = self.rec.as_mut() {
+            let heard = self.world.clock.sim_t;
+            if r.sweep(&mut self.world, heard) { self.stage.notes_changed(); self.checked = f64::NEG_INFINITY; }
+        }
         if let Some(b) = &self.balls { link::apply_balls(&mut self.world, b) }
     }
     /// Keep the worklet's machine in step with this one, and tell it the camera and what the keyboard plays.
@@ -150,13 +154,13 @@ impl WebApp {
     fn toggle_rec(&mut self, keyboard: bool, now: f64) {
         if let Some(r) = self.rec.take() {
             js_send(r#"{"type":"rec","on":false}"#);
-            let n = r.n;
+            let n = r.n + r.erased;
             let at = self.world.clock.sim_t;
             let msg = r.stop(&mut self.world, at);
             if n > 0 { self.stage.mark_changed() }
             self.note = Some((msg, now));
         } else {
-            match Rec::start(&mut self.world, self.stage.sel, keyboard) {
+            match Rec::start(&mut self.world, self.stage.sel, keyboard, self.stage.rec_opts) {
                 Ok((r, msg)) => { self.rec = Some(r); js_send(r#"{"type":"rec","on":true}"#); self.note = Some((msg, now)) }
                 Err(e) => self.note = Some((e.into(), now)),
             }
