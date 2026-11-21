@@ -499,7 +499,6 @@ fn voice_defs(kind: VoiceKind) -> Vec<(&'static str, &'static str, f64, f64, f64
         Wood => vec![("tune", "tune Hz", 500.0, 5000.0, 10.0), ("decay", "decay s", 0.01, 0.5, 0.005)],
         Cymbal => vec![("cutoff", "cutoff Hz", 1000.0, 12000.0, 10.0), ("tone", "tone", 0.0, 1.0, 0.01), ("decay", "decay s", 0.1, 4.0, 0.01)],
         Wave => vec![("note", "note", 12.0, 108.0, 1.0)],
-        Deck => vec![("start", "loop start s", 0.0, 600.0, 0.01), ("len", "loop s", 0.05, 60.0, 0.01)],
     }
 }
 pub fn voice_defs_pub(kind: VoiceKind) -> Vec<(&'static str, &'static str, f64, f64, f64)> {

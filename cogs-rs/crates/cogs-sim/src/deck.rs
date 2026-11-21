@@ -1,33 +1,59 @@
-//! Turntables as the sim sees them: a reader whose voice is a deck plays a loop of a sample, and where the disc stands
-//! under the reader is the playhead. One turn of the disc is one pass of the loop (cogs-dsp deck.rs plays it).
+//! Turntables as the sim sees them: a deck disc carries a record, a loop cut from a sample, and any reader over it is
+//! a stylus: where the disc stands under the reader is the playhead. One turn of the disc is one pass of the loop
+//! (cogs-dsp deck.rs plays it). Two readers on one deck are two needles on the same record.
 //!
-//! The deck's settings live in its voice: `sample` (the name it was loaded under; samples are kept in memory by the
-//! app, not in the save), `start` and `len` (the loop, in seconds of the sample), `hold` (stopped, loop a slice rather
-//! than fall silent), `dir` (which way of the disc's turning plays forward: 1 or -1) and `level`.
+//! The deck's settings live in its track's extra keys, under `deck`: `sample` (the file's name in the samples folder;
+//! the sound itself is never in the save), `start` and `len` (the loop, in seconds of the sample), `hold` (stopped, loop
+//! a slice rather than fall silent), `flip` (play forward when the disc turns backwards) and `level`.
 
 use crate::model::*;
 use crate::world::World;
+use serde_json::{json, Map, Value};
 use std::f64::consts::TAU;
 
-/// A deck's motion now: the loop phase in turns at sim time `t0`, and turns per second.
+/// A deck's motion now under one reader: the loop phase in turns at sim time `t0`, and turns per second.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f64 }
 
-/// A deck voice's settings, read from its `raw`.
+/// A deck disc's record.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DeckVoice { pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub dir: f64, pub level: f64 }
-impl DeckVoice {
-    pub fn of(v: &Voice) -> DeckVoice {
-        let f = |k: &str, d: f64| v.raw.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite()).unwrap_or(d);
-        DeckVoice {
-            sample: v.raw.get("sample").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            start: f("start", 0.0).max(0.0),
-            len: f("len", 2.0).max(0.02),
-            hold: v.raw.get("hold").and_then(|x| x.as_bool()).unwrap_or(false),
-            dir: if f("dir", 1.0) < 0.0 { -1.0 } else { 1.0 },
-            level: f("level", 0.8).clamp(0.0, 1.5),
+pub struct Deck { pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub flip: bool, pub level: f64 }
+impl Default for Deck {
+    fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8 } }
+}
+impl Deck {
+    pub fn from_json(v: &Value) -> Deck {
+        let d = Deck::default();
+        let f = |k: &str, d: f64| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite()).unwrap_or(d);
+        Deck {
+            sample: v.get("sample").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            start: f("start", d.start).max(0.0),
+            len: f("len", d.len).max(0.02),
+            hold: v.get("hold").and_then(|x| x.as_bool()).unwrap_or(false),
+            flip: v.get("flip").and_then(|x| x.as_bool()).unwrap_or(false),
+            level: f("level", d.level).clamp(0.0, 1.5),
         }
     }
+    pub fn to_json(&self) -> Value {
+        json!({"sample": self.sample, "start": self.start, "len": self.len, "hold": self.hold, "flip": self.flip, "level": self.level})
+    }
+    fn dir(&self) -> f64 { if self.flip { -1.0 } else { 1.0 } }
+}
+
+impl Cog {
+    /// Its record, if it is a deck disc.
+    pub fn deck(&self) -> Option<Deck> { self.track.as_ref()?.extra.get("deck").map(Deck::from_json) }
+    pub fn is_deck(&self) -> bool { self.track.as_ref().map_or(false, |t| t.extra.contains_key("deck")) }
+    /// Make it a deck disc with this record (a disc only; a plain cog has nowhere to keep one).
+    pub fn set_deck(&mut self, d: &Deck) {
+        if let Some(t) = self.track.as_mut() { t.extra.insert("deck".into(), d.to_json()); }
+    }
+}
+/// A fresh deck disc's track: one ring (the stylus line), no dots, the record.
+pub fn deck_track() -> Track {
+    let mut extra = Map::new();
+    extra.insert("deck".into(), Deck::default().to_json());
+    Track { range: 1.0, scale: 0, dots: Vec::new(), extra, ..Track::default() }
 }
 
 /// Where a reader meets the circle of radius r about (cx, cy): its world angle.
@@ -48,20 +74,19 @@ fn crossing(cx: f64, cy: f64, r: f64, rd: &Reader) -> Option<f64> {
 }
 
 impl World {
-    /// Each turntable reader on a disc, with where its loop is now and how fast it runs.
+    /// The deck disc a reader rests on, as an index into `cogs`.
+    pub fn reader_deck(&self, rd: &Reader) -> Option<usize> {
+        rd.on_ix.filter(|&i| i < self.cogs.len() && self.cogs[i].is_deck())
+    }
+    /// Each reader on a deck disc, with where its loop is now and how fast it runs.
     pub fn decks(&self, out: &mut impl FnMut(DeckMotion)) {
         for rd in &self.readers {
-            if rd.voice.kind != VoiceKind::Deck {
-                continue;
-            }
-            let Some(ci) = rd.on_ix.filter(|&i| i < self.cogs.len()) else { continue };
+            let Some(ci) = self.reader_deck(rd) else { continue };
             let c = &self.cogs[ci];
-            let rings = c.track.as_ref().map_or(1, |t| t.rings().max(1));
-            // the stylus: where the reader crosses the disc's middle ring, else the angle of the reader's middle (a reader
-            // short of that ring, or lying along a radius)
-            let phi = crossing(c.x, c.y, c.ring_r(((rings - 1) / 2) as f64), rd)
+            let dir = c.deck().map_or(1.0, |d| d.dir());
+            // the stylus: where the reader crosses the disc's middle radius, else the angle of the reader's middle
+            let phi = crossing(c.x, c.y, c.ring_r(0.0), rd)
                 .unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x));
-            let dir = DeckVoice::of(&rd.voice).dir;
             let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
             out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate });
         }

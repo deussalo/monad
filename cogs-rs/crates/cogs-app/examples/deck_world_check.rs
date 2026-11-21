@@ -1,4 +1,4 @@
-//! A turntable in a world, through the app's own audio path: the default machine's reader set to a deck playing a
+//! A turntable in a world, through the app's own audio path: the default machine's disc made a deck disc playing a
 //! 440 Hz sample, its loop as long as one turn of the disc takes, plays 440 Hz while the disc turns; paused, a vinyl
 //! deck goes quiet.
 //!   cargo run -p cogs-app --release --example deck_world_check
@@ -24,10 +24,15 @@ fn main() {
     let w = probe.cog(on).unwrap().w;
     let turn = TAU / w.abs();
     println!("disc {on} turns once in {turn:.3} s");
-    j["readers"][0]["voice"] = json!({"kind":"deck","sample":"tone","start":0.5,"len":turn,"hold":false,"dir": if w < 0. { -1 } else { 1 },"level":1});
+    // the disc under the reader becomes a deck disc; the reader stays as it was, a stylus now
+    j["readers"][0]["voice"]["level"] = json!(1);
+    for c in j["cogs"].as_array_mut().unwrap() { if c["id"].as_u64() == Some(on as u64) {
+        c["track"]["dots"] = json!([]);
+        c["track"]["deck"] = json!({"sample":"tone","start":0.5,"len":turn,"hold":false,"flip": w < 0.,"level":1});
+    } }
     let mut world = World::from_str(&j.to_string()).unwrap();
     world.set_paused(false);
-    println!("kind {:?} on_ix {:?}", world.readers[0].voice.kind, world.readers[0].on_ix);
+    println!("deck {:?} on_ix {:?}", world.cogs[world.readers[0].on_ix.unwrap()].deck(), world.readers[0].on_ix);
     world.decks(&mut |m| println!("deck {m:?}"));
     let back = World::from_str(&cogs::link::world_message(&world)).ok();
     println!("msg roundtrip ok: {}", back.is_some());
