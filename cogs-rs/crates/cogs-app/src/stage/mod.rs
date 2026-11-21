@@ -225,7 +225,7 @@ pub struct Stage {
     spins: Vec<Spin>,
     /// Fingers on decks, scratching: each its own, beside whatever else the other fingers do.
     hands: BTreeMap<u64, Hand>,
-    /// Any deck's face scratches (not only a selected one's); its label moves it.
+    /// Any deck scratches at a drag (not only a selected one); a selected one's label moves it.
     pub scratch_any: bool,
     /// The knob being turned: its cog and angle on screen.
     knob: Option<(u32, f64)>,
@@ -843,13 +843,15 @@ impl Stage {
         if self.hands.len() >= MAX_HANDS { return None }
         let rs = c.radius() * w.s.zoom;
         let cd = dist(self.to_screen(w, c.x, c.y), s);
-        if cd <= 22f64.max(rs * 0.3) || cd > rs { return None }
+        // a deck is the other way round from a part: a drag anywhere on it turns it; selected, its label moves it
+        let sel = self.is_sel(Sel::Cog(c.id)) || self.group.contains(&Sel::Cog(c.id));
+        if cd > rs || (sel && cd <= 22f64.max(rs * 0.3)) { return None }
         // the selected plate's speed knob is the knob's
         if self.knob_cog(w) == Some(c.id) {
             let (k, _) = self.knob_at(w, c.id, -std::f64::consts::FRAC_PI_2);
             if dist(s, k) < 26.0 { return None }
         }
-        if !self.scratch_any && !self.is_sel(Sel::Cog(c.id)) && !self.group.contains(&Sel::Cog(c.id)) { return None }
+        if !self.scratch_any && !sel { return None }
         Some(c.id)
     }
     fn hand_down(&mut self, w: &mut World, id: u64, c: u32, s: (f64, f64)) {
