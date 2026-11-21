@@ -38,7 +38,7 @@ fn main() {
     for hold in [false, true] {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0, pitch: 0.0 }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
         let x = run(&mut e, 1.0);
@@ -78,12 +78,45 @@ fn main() {
     for (semis, rate, want) in [(12.0f32, 0.5, 880.), (7.0, 0.5, 440. * 2f64.powf(7. / 12.)), (-12.0, 0.5, 220.), (-5.0, 0.25, 220. * 2f64.powf(-5. / 12.))] {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: semis }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: semis, mips: None }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate }) });
         let x = run(&mut e, 1.0);
         let s = &x[4800..];
         check(&format!("pitch {semis:+} st at {rate} turns/s"), (peak_hz(s) - want).abs() < want * 0.01 && rms(s) > 0.2, format!("{:.1} Hz (want {want:.1}), rms {:.3}", peak_hz(s), rms(s)));
+    }
+    // played fast, a high tone is shifted out of hearing, not folded back into it; slowed, no grit above it
+    let hi = {
+        let sr = 44100.; let n = (4. * sr) as usize;
+        let l: Vec<f32> = (0..n).map(|i| (0.5 * (i as f64 / sr * 15000. * std::f64::consts::TAU).sin()) as f32).collect();
+        Arc::new(Sample { r: l.clone(), l, sr })
+    };
+    let mut fast = [0.; 2];
+    for (k, mip) in [false, true].into_iter().enumerate() {
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        let mips = if mip { Some(Arc::new(cogs_dsp::Mips::build(&hi, 0.9, 3.1))) } else { None };
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 1.5 }) });
+        let x = run(&mut e, 0.5);
+        fast[k] = rms(&x[4800..]);
+    }
+    check("3x fast: a 15 kHz tone does not fold back", fast[1] < 0.01, format!("rms {:.4} (without the levels {:.4})", fast[1], fast[0]));
+    {
+        // the 15 kHz tone at a fifth of its speed: 3 kHz, and the interpolator's images about 8.82 kHz (a fifth of the
+        // sample's rate) either side of it, which the slowed sample does not hold
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.1 }) });
+        let x = run(&mut e, 1.0);
+        let s = &x[9600..33600];
+        let pow = |f: f64| { let w = std::f64::consts::TAU * f / SR; let c = 2. * w.cos(); let (mut a, mut b) = (0., 0.);
+            for &v in s { let y = v as f64 + c * a - b; b = a; a = y; } (a * a + b * b - c * a * b).sqrt() };
+        let img = (pow(5820.).max(pow(11820.)) / pow(3000.)).log10() * 20.;
+        check("0.2x slow: the interpolator's images held down", img < -25., format!("{img:.1} dB under the tone"));
     }
     if !ok { std::process::exit(1) }
     println!("all ok");

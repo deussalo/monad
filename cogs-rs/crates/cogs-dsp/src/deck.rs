@@ -23,7 +23,49 @@ impl Sample {
 
 /// A deck's settings: which sample, the loop (seconds into it), how it stops, and its level and pan.
 #[derive(Clone, Debug)]
-pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub hold: bool, pub level: f32, pub pan: f32, pub pitch: f32 }
+pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub hold: bool, pub level: f32, pub pan: f32, pub pitch: f32,
+    /// the loop at half, a quarter and an eighth of the sample's rate (`Mips::build`, off the audio thread): read
+    /// played fast, so what would fold back above the output's Nyquist is not there to fold
+    pub mips: Option<Arc<Mips>> }
+
+/// A stretch of a sample, low-passed and halved in rate, again and again: level i is at the sample's rate / 2^(i+1).
+#[derive(Debug)]
+pub struct Mips { pub from: f64, pub to: f64, levels: Vec<[Vec<f32>; 2]> }
+impl Mips {
+    /// The levels for the sample from `from` to `to` seconds (a loop and a little either side).
+    pub fn build(s: &Sample, from: f64, to: f64) -> Mips {
+        let n = s.l.len() as i64;
+        let (a, b) = (((from * s.sr).floor() as i64).clamp(0, n), ((to * s.sr).ceil() as i64).clamp(0, n));
+        let from = a as f64 / s.sr;
+        // a windowed sinc at a quarter of the rate (the half-rate's Nyquist, less a little for the transition)
+        const TAPS: i64 = 31;
+        let h: Vec<f64> = (0..TAPS).map(|k| {
+            let x = (k - TAPS / 2) as f64;
+            let fc = 0.22;
+            let sinc = if x == 0. { 2. * fc } else { (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x) };
+            let w = 0.42 - 0.5 * (std::f64::consts::TAU * k as f64 / (TAPS - 1) as f64).cos() + 0.08 * (2. * std::f64::consts::TAU * k as f64 / (TAPS - 1) as f64).cos();
+            sinc * w
+        }).collect();
+        let sum: f64 = h.iter().sum();
+        let down = |x: &[f32]| -> Vec<f32> {
+            let m = x.len() as i64;
+            (0..(m + 1) / 2).map(|i| {
+                let c = 2 * i;
+                let mut acc = 0.;
+                for k in 0..TAPS { let j = c + k - TAPS / 2; if j >= 0 && j < m { acc += h[k as usize] * x[j as usize] as f64 } }
+                (acc / sum) as f32
+            }).collect()
+        };
+        let mut levels: Vec<[Vec<f32>; 2]> = Vec::with_capacity(3);
+        let mut cur = [s.l[a as usize..b as usize].to_vec(), s.r[a as usize..b as usize].to_vec()];
+        for _ in 0..3 {
+            let nx = [down(&cur[0]), down(&cur[1])];
+            levels.push([nx[0].clone(), nx[1].clone()]);
+            cur = nx;
+        }
+        Mips { from, to: b as f64 / s.sr, levels }
+    }
+}
 
 /// The disc's motion under the reader: the loop phase (turns; its fraction is where in the loop) at frame `f0`, and
 /// turns per second from there (negative: backwards).
@@ -74,7 +116,11 @@ struct Deck {
     prog_new: bool, soft: f64,
     /// the level (follows the stylus's speed), and the pitch shifter's share (0 bypassed .. 1)
     lvl: f64, shift_mix: f64,
+    /// a low-pass that tracks the speed below the sample's own (the interpolator's images lie above what the slowed
+    /// sample holds): its state per channel, and its coefficients, made anew every LP_EVERY frames
+    lp: [[f64; 2]; 4], lp_a: [[f64; 3]; 2], lp_n: u32,
 }
+const LP_EVERY: u32 = 16;
 /// A curve to a touch point: from frame `fa`, `h` frames long, its cubic in u = 0..1, the point (frame, phase) and
 /// whether the finger lifts there, and whether its slope there was guessed (the point after was not yet known).
 #[derive(Clone, Copy)]
@@ -107,7 +153,7 @@ impl Decks {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
         if self.decks.len() == self.decks.capacity() { return None }
         self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
-            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0. });
+            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0 });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
@@ -155,6 +201,7 @@ impl Decks {
             let Some(set) = d.set.clone() else { continue };
             if d.prog.is_none() && !d.touching { continue }
             let smp = &*set.sample;
+            let mips = set.mips.as_deref();
             if smp.l.is_empty() || set.len <= 0. { continue }
             let (len, start) = (set.len, set.start);
             // silent and still: a stopped vinyl deck, settled, costs nothing
@@ -191,7 +238,9 @@ impl Decks {
                 if !want_shift && d.shift_mix < 1e-4 { d.shift_mix = 0. }
                 if want_shift && d.shift_mix > 1. - 1e-4 { d.shift_mix = 1. }
                 if want_shift && was_off { d.anchor = [d.ph; 2]; d.off = [0.; 2]; d.g = [0., 0.5] }
-                let plain = if d.shift_mix < 1. { read_loop(smp, start, len, xf, d.ph) } else { (0., 0.) };
+                let q_src = smp.sr / fs;
+                let rq = r * q_src;
+                let plain = if d.shift_mix < 1. { read_loop(smp, mips, rq, start, len, xf, d.ph) } else { (0., 0.) };
                 let (l, r_ch) = if d.shift_mix == 0. { plain } else {
                     // re-pitched: each grain reads on from its anchor at the ratio times the stylus's travel since;
                     // a raised cosine each, half a grain apart, so the two always sum to one
@@ -208,12 +257,35 @@ impl Decks {
                             d.off[i] = best_offset(smp, to_t(d.ph), to_t(qj)) / len;
                         }
                         let w = 0.5 - 0.5 * (std::f64::consts::TAU * d.g[i]).cos();
-                        let (gl, gr) = read_loop(smp, start, len, xf, d.anchor[i] + d.off[i] + ratio * (d.ph - d.anchor[i]));
+                        let (gl, gr) = read_loop(smp, mips, ratio * rq, start, len, xf, d.anchor[i] + d.off[i] + ratio * (d.ph - d.anchor[i]));
                         l += gl * w; r += gr * w;
                     }
                     let m = d.shift_mix;
                     (l * m + plain.0 * (1. - m), r * m + plain.1 * (1. - m))
                 };
+                // slower than as recorded: low-passed at what the slowed sample still holds, so the interpolator's
+                // images above it (grit on a slow drag) are not heard; at speed the cutoff sits near the top and is inaudible
+                if d.lp_n == 0 {
+                    let q_eff = rq.abs() * if d.shift_mix > 0.5 { ratio } else { 1. };
+                    // a 4-pole Butterworth: two 2-pole sections, damped 0.765 and 1.848
+                    let fc = (0.42 * q_eff * fs).clamp(30., 0.45 * fs);
+                    let g = (std::f64::consts::PI * fc / fs).tan();
+                    for (j, k) in [0.7654, 1.8478].into_iter().enumerate() {
+                        let a1 = 1. / (1. + g * (g + k));
+                        d.lp_a[j] = [a1, g * a1, g * g * a1];
+                    }
+                }
+                d.lp_n = (d.lp_n + 1) % LP_EVERY;
+                let lp = |st: &mut [f64; 2], a: [f64; 3], x: f64| {
+                    let v3 = x - st[1];
+                    let v1 = a[0] * st[0] + a[1] * v3;
+                    let v2 = st[1] + a[1] * st[0] + a[2] * v3;
+                    st[0] = 2. * v1 - st[0]; st[1] = 2. * v2 - st[1];
+                    v2
+                };
+                let a = d.lp_a;
+                let l = lp(&mut d.lp[0], a[0], l); let l = lp(&mut d.lp[2], a[1], l);
+                let r_ch = lp(&mut d.lp[1], a[0], r_ch); let r_ch = lp(&mut d.lp[3], a[1], r_ch);
                 // the level follows the stylus: a slow drag is quiet, a reversal dips through nothing by itself
                 let full = if r_n.abs() > STOPPED { r_n.abs().clamp(0.25, 1.) } else { 1. };
                 let q = (r.abs() / full).min(1.);
@@ -225,7 +297,7 @@ impl Decks {
                 if d.fade > 0. {
                     d.was += d.was_v / fs;
                     let wu = d.was - d.was.floor();
-                    let (ol, or) = read(smp, start + wu * len);
+                    let (ol, or) = read_q(smp, mips, d.was_v * len * q_src, start + wu * len);
                     let w = d.fade; d.fade = (d.fade - 1. / (JUMP * fs)).max(0.);
                     yl = yl * (1. - w) + ol * d.lvl * w; yr = yr * (1. - w) + or * d.lvl * w;
                 }
@@ -235,7 +307,7 @@ impl Decks {
                     if d.held > 1e-4 {
                         let slice = (len * HOLD_PART).max(0.03);
                         d.hold_t += ratio / fs; if d.hold_t >= slice { d.hold_t -= slice }
-                        let (hl, hr) = read(smp, d.hold_at + d.hold_t);
+                        let (hl, hr) = read_q(smp, mips, ratio * q_src, d.hold_at + d.hold_t);
                         // a short fade at the slice's ends, so the stutter does not click
                         let e = (d.hold_t / 0.003).min((slice - d.hold_t) / 0.003).min(1.);
                         yl = yl * (1. - d.held) + hl * e * d.held; yr = yr * (1. - d.held) + hr * e * d.held;
@@ -342,19 +414,54 @@ fn best_offset(s: &Sample, t: f64, t_ref: f64) -> f64 {
     for k in (c - 3)..=(c + 3) { let v = score(k); if v > best.1 { best = (k, v) } }
     best.0 as f64 / s.sr
 }
-fn read_loop(smp: &Sample, start: f64, len: f64, xf: f64, ph: f64) -> (f64, f64) {
+fn read_loop(smp: &Sample, mips: Option<&Mips>, q: f64, start: f64, len: f64, xf: f64, ph: f64) -> (f64, f64) {
     let u = ph - ph.floor();
     let at = start + u * len;
-    let (mut l, mut r) = read(smp, at);
+    let (mut l, mut r) = read_q(smp, mips, q, at);
     if u > 1. - xf {
         let w = (u - (1. - xf)) / xf;
-        let (l2, r2) = read(smp, at - len);
+        let (l2, r2) = read_q(smp, mips, q, at - len);
         let (a, b) = ((w * std::f64::consts::FRAC_PI_2).cos(), (w * std::f64::consts::FRAC_PI_2).sin());
         l = l * a + l2 * b; r = r * a + r2 * b;
     }
     (l, r)
 }
 
+/// The sample at `t` seconds read `q` source frames per output frame: past 1, from the levels that hold nothing the
+/// speed would fold back (two, blended by how far between them q is); else, or outside the levels, the sample itself.
+#[inline]
+fn read_q(s: &Sample, mips: Option<&Mips>, q: f64, t: f64) -> (f64, f64) {
+    let q = q.abs();
+    let Some(m) = mips else { return read(s, t) };
+    if q <= 1. || t < m.from || t >= m.to { return read(s, t) }
+    let lam = q.log2().min(m.levels.len() as f64);
+    let i = lam.floor() as usize;
+    let w = lam - i as f64;
+    let at = |lv: usize| -> (f64, f64) {
+        if lv == 0 { return read(s, t) }
+        let [l, r] = &m.levels[lv - 1];
+        let sr = s.sr / (1u32 << lv) as f64;
+        (herm(l, (t - m.from) * sr), herm(r, (t - m.from) * sr))
+    };
+    let a = at(i);
+    if w < 1e-6 || i >= m.levels.len() { return a }
+    let b = at(i + 1);
+    (a.0 + (b.0 - a.0) * w, a.1 + (b.1 - a.1) * w)
+}
+/// `v` at fractional frame `x` (cubic Hermite); outside it, silence.
+#[inline]
+fn herm(v: &[f32], x: f64) -> f64 {
+    let i = x.floor();
+    let fr = x - i;
+    let i = i as i64;
+    let n = v.len() as i64;
+    let at = |j: i64| if j >= 0 && j < n { v[j as usize] as f64 } else { 0. };
+    let (y0, y1, y2, y3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2. * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * fr + c2) * fr + c1) * fr + y1
+}
 /// The sample at `t` seconds (cubic Hermite between frames); outside the sample, silence.
 #[inline]
 fn read(s: &Sample, t: f64) -> (f64, f64) {

@@ -168,6 +168,10 @@ pub struct Render {
 }
 
 const MIDI_KEY: u32 = 0x4000_0000;
+/// Turntable loops get anti-alias levels up to this long (seconds), and the levels kept come to at most this many
+/// seconds of loop (about 0.9 x the loop's own memory each: 120 s of 44.1 kHz stereo is some 37 MB).
+const MIPS_MAX_LEN: f64 = 20.0;
+const MIPS_BUDGET: f64 = 120.0;
 
 /// Make the threads' plumbing and the engine (slow: wavetables and buffers; call it off the audio thread), and start
 /// the sync thread.
@@ -239,13 +243,15 @@ pub struct Sync {
     /// turntables: the settings sent (and the sample registry's version then), and the motion sent
     decks: HashMap<u32, (Deck, f64, u32)>,
     deck_pos: HashMap<u32, (f64, f64, f64)>,
+    /// each loop's anti-alias levels, by sample and loop (kept a while, so the audio thread never frees the last one)
+    mips: Vec<((usize, u64, u64), Arc<cogs_dsp::Mips>)>,
     /// what did not fit in the ring last step
     backlog: std::collections::VecDeque<Ctl>,
 }
 impl Sync {
     fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>) -> Self {
         Sync { tx, dead, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
-            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), backlog: Default::default() }
+            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), backlog: Default::default() }
     }
     /// Forget what was sent, so the next step sends everything again (a world replaced whole, whose voices' `ver`
     /// counts start over).
@@ -254,7 +260,7 @@ impl Sync {
         self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear();
     }
     pub fn step(&mut self, sh: &Shared) {
-        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, backlog } = self;
+        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, backlog } = self;
         let (vers, compiled, space, climax, master, bpm, listen_e, fields, motions) = (vers, compiled, space, climax, master, bpm, listen_e, fields, motions);
         {
         while dead.pop().is_ok() {}
@@ -314,7 +320,21 @@ impl Sync {
                 let set = smp.map(|sample| {
                     let secs = sample.secs();
                     let start = dv.start.min((secs - 0.02).max(0.));
-                    DeckSet { start, len: dv.len.min(secs - start).max(0.02), hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample }
+                    let len = dv.len.min(secs - start).max(0.02);
+                    // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
+                    let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
+                    // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)
+                    let m = if len > MIPS_MAX_LEN { None } else { Some(match mips.iter().find(|(k, _)| *k == key) {
+                        Some((_, m)) => m.clone(),
+                        None => {
+                            let m = Arc::new(cogs_dsp::Mips::build(&sample, start - 0.05 * len - 0.01, start + len + 0.05));
+                            mips.push((key, m.clone()));
+                            // the oldest go first, past the budget (seconds of loop kept); never the one just made
+                            while mips.len() > 1 && mips.iter().map(|(_, m)| m.to - m.from).sum::<f64>() > MIPS_BUDGET { mips.remove(0); }
+                            m
+                        }
+                    }) };
+                    DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m }
                 });
                 cmds.push(Ctl::Cmd(Cmd::Deck { part: r.id, set }));
                 decks.insert(r.id, (dv, level, sv));

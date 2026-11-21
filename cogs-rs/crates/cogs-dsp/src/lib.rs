@@ -31,7 +31,7 @@ pub use modal::{ModalVoice, Strike};
 pub use patch::{WavePatch, WAVE_PRESET_NAMES};
 pub use verb::{VerbParams, VERB_COLORS, VERB_DEFAULT, VERB_DEFS, VERB_MODES};
 pub use wave::{CompiledPatch, MotionProg};
-pub use deck::{DeckProg, DeckSet, Sample};
+pub use deck::{DeckProg, DeckSet, Mips, Sample};
 
 use std::sync::Arc;
 

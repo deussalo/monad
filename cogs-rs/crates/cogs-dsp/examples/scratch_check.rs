@@ -23,7 +23,7 @@ struct Run { ph: Vec<f64>, out: Vec<f32> }
 fn scratch(finger: &dyn Fn(f64) -> f64, secs: f64, ui_hz: f64, lift: Option<f64>, after: f64) -> Run {
     let mut e = Engine::new(SR as f32);
     let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-    e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0 }) });
+    e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
     // the motor plays it at its own speed first
     let f = e.frame() as f64;
     e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });

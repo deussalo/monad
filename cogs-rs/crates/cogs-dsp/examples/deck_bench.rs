@@ -8,10 +8,11 @@ fn main() {
     let n = (8. * 44100.) as usize;
     let l: Vec<f32> = (0..n).map(|i| ((i as f64 / 44100. * 220. * std::f64::consts::TAU).sin() * 0.3) as f32).collect();
     let smp = Arc::new(Sample { r: l.clone(), l, sr: 44100. });
+    let mips = Arc::new(cogs_dsp::Mips::build(&smp, 0.4, 2.6));
     for hand in [false, true] { for decks in [1usize, 12, 24, 32] {
         let mut e = Engine::new(sr as f32);
         for d in 0..decks as u32 {
-            e.command(Cmd::Deck { part: d, set: Some(DeckSet { sample: smp.clone(), start: 0.5, len: 2.0, hold: d % 2 == 0, level: 0.1, pan: 0., pitch: (d % 7) as f32 - 3. }) });
+            e.command(Cmd::Deck { part: d, set: Some(DeckSet { sample: smp.clone(), start: 0.5, len: 2.0, hold: d % 2 == 0, level: 0.1, pan: 0., pitch: (d % 7) as f32 - 3., mips: Some(mips.clone()) }) });
         }
         let (mut a, mut b) = (vec![0f32; 128], vec![0f32; 128]);
         let secs = 5.0;
