@@ -252,6 +252,11 @@ impl App {
             ui.label(format!("audio {} Hz · buffer {} ({:.1} ms)", sr as u32, m.buffer.load(Relaxed), m.buffer.load(Relaxed) as f32 / sr * 1000.0));
             ui.label(format!("output latency {:.1} ms · glitches {} · audio busy {}%", m.latency_us.load(Relaxed) as f32 / 1000.0, m.xruns.load(Relaxed), m.busy.load(Relaxed)));
             ui.label(format!("keys {} · machine notes {}", m.notes.load(Relaxed), m.events.load(Relaxed)));
+            // for a noise heard with nothing playing: what the app sends, and the output silenced after it
+            let pk = f32::from_bits(m.out_peak.load(Relaxed));
+            ui.label(format!("app output peak {}", if pk > 0. { format!("{:.1} dB", 20. * pk.log10()) } else { "silent (exact zero)".into() }));
+            let mut mute = m.test_mute.load(Relaxed);
+            if ui.checkbox(&mut mute, "silence the app's output (test)").changed() { m.test_mute.store(mute, Relaxed) }
         });
         if !open { self.panel = false }
     }

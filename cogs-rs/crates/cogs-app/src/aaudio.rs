@@ -406,7 +406,7 @@ pub fn bench() {
 
 struct Cb {
     out: Out<Live>, stats: Arc<Stats>, gain: f32, mark: Option<i64>, written: i64, sr: f64, format: i32, channels: usize,
-    burst: i32, capacity: i32, buffer: i32, xruns: i32, win_wall: u64, win_cpu: u64, win_peak: u32,
+    burst: i32, capacity: i32, buffer: i32, xruns: i32, win_wall: u64, win_cpu: u64, win_peak: u32, win_out: f32,
 }
 
 extern "C" fn on_error(_s: S, user: *mut c_void, e: i32) {
@@ -428,9 +428,11 @@ extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -
         ((c.written as f64 - played) / c.sr).max(0.)
     } else { c.buffer as f64 / c.sr };
     // Stop: down to silence in 10 ms, so it is not a click
-    let (mute, step) = (c.stats.mute.load(Relaxed), 1. / (c.sr as f32 * 0.01));
+    let test = c.out.src.as_ref().map_or(false, |l| l.sh.meters.test_mute.load(Relaxed));
+    let (mute, step) = (c.stats.mute.load(Relaxed) || test, 1. / (c.sr as f32 * 0.01));
     let mut g = c.gain;
-    let mut gain = |v: f32| { if mute { g = (g - step / ch as f32 / 2.).max(0.) } v * g };
+    let mut pk = 0f32;
+    let mut gain = |v: f32| { pk = pk.max(v.abs()); g = if mute { (g - step / ch as f32 / 2.).max(0.) } else { (g + step / ch as f32 / 2.).min(1.) }; v * g };
     if c.format == FORMAT_I16 {
         let out = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, n * ch) };
         let conv = |v: f32| (v.clamp(-1., 1.) * 32767.).round() as i16;
@@ -440,6 +442,7 @@ extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -
         c.out.render(n, ahead, wall0, |i, l, r| for k in 0..ch { out[i * ch + k] = gain(if k % 2 == 0 { l } else { r }) });
     }
     c.gain = g;
+    c.win_out = c.win_out.max(pk);
     // the frame where a hand-over met this stream: when it reaches the speaker, by this stream's own clock
     if let Some(i) = c.out.mark { c.mark = Some(c.written + i as i64) }
     if let (Some(m), true, true) = (c.mark, pos > 0, ts > 0) { c.stats.mark_ns.store((ts as f64 + (m - pos) as f64 / c.sr * 1e9).max(0.) as u64, Relaxed) }
@@ -467,6 +470,7 @@ extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -
     else if wall1 - c.win_wall >= 500_000_000 {
         if let Some(l) = &c.out.src {
             let m = &l.sh.meters;
+            m.out_peak.store(std::mem::take(&mut c.win_out).to_bits(), Relaxed);
             m.busy.store(((cpu1 - c.win_cpu) as f64 / (wall1 - c.win_wall) as f64 * 100.).round() as u32, Relaxed);
             m.busy_peak.store(c.win_peak, Relaxed);
             m.latency_us.store((c.out.latency * 1e6) as u32, Relaxed);
@@ -527,7 +531,7 @@ fn open(spec: &Spec) -> Result<Stream, String> { open_at(spec, 48000.) }
 fn open_at(spec: &Spec, sr_guess: f64) -> Result<Stream, String> {
     let stats = Arc::new(Stats::default());
     let mut cb = Box::new(Cb { out: Out::new(sr_guess), stats: stats.clone(), gain: 1., mark: None, written: 0, sr: sr_guess, format: 0, channels: 2,
-        burst: 0, capacity: 0, buffer: 0, xruns: 0, win_wall: 0, win_cpu: 0, win_peak: 0 });
+        burst: 0, capacity: 0, buffer: 0, xruns: 0, win_wall: 0, win_cpu: 0, win_peak: 0, win_out: 0. });
     unsafe {
         let mut b: B = std::ptr::null_mut();
         let r = AAudio_createStreamBuilder(&mut b);

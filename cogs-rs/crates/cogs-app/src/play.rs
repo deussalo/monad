@@ -42,6 +42,10 @@ pub struct Meters {
     pub late_notes: AtomicU64,
     /// The last block's peak, thousandths of full scale.
     pub peak_milli: AtomicU32,
+    /// The loudest sample in the last half second, as f32 bits: what the engine hands the output, before the device.
+    pub out_peak: AtomicU32,
+    /// A test: the output silenced at the very last stage, after the engine, so a noise that stays is not the app's samples.
+    pub test_mute: AtomicBool,
     /// The part the synth editor has open, plus one (0: none).
     pub watch: AtomicU32,
     /// Which part `mods` is about, plus one, and how many of them count.
