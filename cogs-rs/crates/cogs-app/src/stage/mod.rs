@@ -8,6 +8,7 @@
 //! and `StageOut::TogglePanel` are their hooks, and `Stage::bezel_rect` will reserve their hit area.
 
 pub mod bezel;
+pub mod deck;
 pub mod draw;
 pub mod edits;
 mod gesture;
@@ -111,6 +112,10 @@ pub enum StageOut {
     SaveFile { name: String, text: String },
     /// Ask for a cogs file to open; hand its text to `Stage::open_text`.
     OpenFile,
+    /// Choose the samples folder (the platform's folder picker); its files come back in `Stage::lib`.
+    SampleFolder,
+    /// Load this file of the samples folder into memory, for a turntable.
+    LoadSample(String),
 }
 
 /// What the app tells the stage each frame.
@@ -278,6 +283,10 @@ pub struct Stage {
     roll_content: f64,
     /// The voices' versions, summed: a change from outside the stage (the synth editor) is an edit of its own.
     voice_sig: u64,
+    /// The samples folder and what is loaded, from the app each frame.
+    pub lib: std::sync::Arc<deck::SampleLib>,
+    deck_drag: Option<deck::DeckDrag>,
+    deck_view: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -301,7 +310,7 @@ impl Stage {
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, roll_content: 400.0,
         }
     }
 
@@ -785,7 +794,7 @@ impl Stage {
     fn draw(&mut self, painter: &egui::Painter, w: &World) {
         painter.rect_filled(self.rect, 0.0, BG);
         let pen = self.pen(painter, w);
-        let mut marks = Marks { score_zoom: self.score_zoom(w), ..Marks::default() };
+        let mut marks = Marks { score_zoom: self.score_zoom(w), lib: Some(self.lib.clone()), ..Marks::default() };
         if let Some(Sel::Dot { cog, ring, a }) = self.sel {
             marks.dot = Some((cog, ring, a));
         }

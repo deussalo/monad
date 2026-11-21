@@ -221,6 +221,7 @@ impl eframe::App for WebApp {
                 StageOut::SaveFile { name, .. } => self.note = Some((format!("Saving {name} from the web build comes next."), now)),
                 StageOut::OpenFile => self.note = Some(("Opening files in the web build comes next.".into(), now)),
                 StageOut::Record => self.toggle_rec(connected, now),
+                StageOut::SampleFolder | StageOut::LoadSample(_) => self.note = Some(("Turntable samples in the web build come next.".into(), now)),
             }
         }
         if let Some(ed) = self.editor.as_mut() {

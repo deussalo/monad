@@ -64,6 +64,7 @@ impl Stage {
     /// The selection's editor: a disc's notes, a voice's patch, a cam's shape.
     pub fn editor_mode(&self, w: &World) -> Option<&'static str> {
         match self.sel? {
+            Sel::Cog(i) if w.cog(i).map_or(false, |c| c.is_deck()) => Some("deck"),
             Sel::Cog(i) if w.cog(i).map_or(false, |c| c.track.is_some()) => Some("notes"),
             Sel::Pad(_) | Sel::Reader(_) | Sel::Pit(_) => Some("patch"),
             Sel::Cam(_) => Some("shape"),
@@ -156,6 +157,7 @@ impl Stage {
         match b {
             Btn::Edit => match self.editor_mode(w) {
                 Some("notes") => self.open_notes(w),
+                Some("deck") => self.open_deck(w),
                 Some(m) => self.out.push(StageOut::OpenEditor(m)),
                 None => {}
             },
@@ -338,7 +340,7 @@ impl Stage {
         if ci == ai || c.jam || a.jam {
             return None;
         }
-        let word = |c: &cogs_sim::Cog| if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" };
+        let word = |c: &cogs_sim::Cog| if c.is_deck() { "deck" } else if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" };
         let name = format!("{} {}", word(a), a.id);
         let teeth = c.n / a.n;
         let snapped = cogs_sim::solve::SNAP_RATIOS.iter().any(|r| (r - teeth).abs() < 1e-9);
@@ -461,6 +463,7 @@ impl Stage {
                 match mode {
                     0 => format!("phase: {:.1}°", cogs_sim::wrap(w.render_th(ci)) * 180.0 / std::f64::consts::PI),
                     1 => format!("speed rpm: {:.1}", w.rpm(ci)),
+                    3 => format!("scratch rpm: {:.1}", self.spin.as_ref().map(|s| s.rpm).unwrap_or(0.0)),
                     _ => format!("scrub rpm: {:.1}", self.spin.as_ref().map(|s| s.rpm).unwrap_or(0.0)),
                 }
             }

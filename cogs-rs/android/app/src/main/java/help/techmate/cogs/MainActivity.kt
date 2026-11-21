@@ -107,11 +107,62 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
         try { startActivityForResult(i, 10) } catch (e: Exception) { Native.fileText(null, "no file picker: ${e.message}") }
     }
 
-    /** Called from Rust: pick an audio file for a turntable; its bytes go back through Native.sampleBytes. */
+    // ---- the samples folder: chosen once (the grant kept across launches), listed, and read a file at a time ----
+    private val prefs by lazy { getSharedPreferences("cogs", Context.MODE_PRIVATE) }
+    /** One reader thread: tracks are tens of megabytes, and two at once could run out of memory. */
+    private val sampleIo = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** The folder's files by name: their document ids. */
+    private val sampleIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val audioExt = Regex(".*\\.(wav|wave|mp3|ogg|oga|flac|m4a|mp4|aac|aif|aiff|caf)$", RegexOption.IGNORE_CASE)
+
+    /** Called from Rust: choose the samples folder. */
     @Suppress("unused")
-    fun openSample() = runOnUiThread {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
-        try { startActivityForResult(i, 12) } catch (e: Exception) { Native.sampleBytes(null, null, "no file picker: ${e.message}") }
+    fun pickSampleFolder() = runOnUiThread {
+        try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 13) } catch (e: Exception) { toast("no folder picker: ${e.message}") }
+    }
+    /** Called from Rust at launch: list the samples folder (Native.sampleList). */
+    @Suppress("unused")
+    fun listSamples() { sampleIo.execute { listSamplesNow() } }
+    private fun listSamplesNow() {
+        val s = prefs.getString("samples", null)
+        if (s == null) { Native.sampleList(null, ""); return }
+        try {
+            val tree = android.net.Uri.parse(s)
+            val root = android.provider.DocumentsContract.getTreeDocumentId(tree)
+            var folder = root.substringAfterLast(':').substringAfterLast('/').ifEmpty { "samples" }
+            contentResolver.query(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, root),
+                arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) folder = c.getString(0) ?: folder }
+            val kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, root)
+            val names = mutableListOf<String>()
+            sampleIds.clear()
+            contentResolver.query(kids, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE, android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val n = c.getString(0) ?: continue
+                    val mime = c.getString(1) ?: ""
+                    if (mime.startsWith("audio/") || audioExt.matches(n)) { names.add(n); sampleIds[n] = c.getString(2) }
+                }
+            }
+            names.sortBy { it.lowercase() }
+            Native.sampleList(folder, names.joinToString("\n"))
+        } catch (e: Throwable) {
+            Native.sampleList(null, "")
+            runOnUiThread { toast("samples folder: ${e.message}") }
+        }
+    }
+    /** Called from Rust: read one file of the samples folder; its bytes go to Native.sampleBytes. */
+    @Suppress("unused")
+    fun loadSample(name: String) {
+        sampleIo.execute {
+            try {
+                val tree = android.net.Uri.parse(prefs.getString("samples", null) ?: throw Exception("no samples folder"))
+                if (sampleIds.isEmpty()) listSamplesNow()
+                val id = sampleIds[name] ?: throw Exception("not in the samples folder")
+                val uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                Native.sampleBytes(name, bytes, null)
+            } catch (e: Throwable) { Native.sampleBytes(name, null, "could not read: ${e.message}") }
+        }
     }
 
     private var pendingSave: String? = null
@@ -186,18 +237,12 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
                 Native.fileText(text, null)
             } catch (e: Exception) { Native.fileText(null, "could not read the file: ${e.message}") }
         }
-        if (requestCode == 12) {
+        if (requestCode == 13) {
             val uri = data?.data
-            if (resultCode != RESULT_OK || uri == null) { Native.sampleBytes(null, null, null); return }
-            // read off the UI thread: a long track is tens of megabytes
-            Thread {
-                try {
-                    var name = uri.lastPathSegment ?: "sample"
-                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
-                    val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                    Native.sampleBytes(name, bytes, null)
-                } catch (e: Throwable) { Native.sampleBytes(null, null, "could not read the file: ${e.message}") }
-            }.start()
+            if (resultCode != RESULT_OK || uri == null) return
+            try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (e: Exception) { toast("the folder can't be kept: ${e.message}") }
+            prefs.edit().putString("samples", uri.toString()).apply()
+            listSamples()
         }
         if (requestCode == 11) {
             val uri = data?.data; val text = pendingSave; pendingSave = null

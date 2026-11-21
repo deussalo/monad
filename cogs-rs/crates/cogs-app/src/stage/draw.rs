@@ -27,12 +27,14 @@ pub fn roll_dir(c: &Cog) -> f64 {
 }
 
 /// What the drawing needs to know of the selection.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct Marks {
     /// A selected pin: (cog id, ring, angle).
     pub dot: Option<(u32, f64, f64)>,
     /// The zoom from which a disc face is a score to edit, and drawn as one (0: by ring spacing alone).
     pub score_zoom: f64,
+    /// The samples, for a deck disc's waveform (none: a picture, as on the shelf).
+    pub lib: Option<std::sync::Arc<super::deck::SampleLib>>,
 }
 
 pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
@@ -52,7 +54,9 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
         let (ca, sa) = (a.cos(), a.sin());
         pen.line(x + ca * (r - 3.0), y + sa * (r - 3.0), x + ca * (r + 3.0), y + sa * (r + 3.0), 1.0, ink);
     }
-    if let Some(t) = &c.track {
+    if c.is_deck() {
+        super::deck::draw_deck_face(pen, c, th, x, y, marks.lib.as_deref());
+    } else if let Some(t) = &c.track {
         draw_disc_face(pen, c, t, th, x, y, marks);
     }
     pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, FG);
@@ -507,10 +511,10 @@ pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32
 }
 
 // ---------- the shelf's pictures ----------
-pub const PARTS: [&str; 13] = ["motor", "cog", "disc", "arm", "belt", "pad", "string", "reader", "comb", "cam", "sphere", "probe", "field"];
+pub const PARTS: [&str; 14] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "string", "reader", "comb", "cam", "sphere", "probe", "field"];
 pub fn icon_scale(kind: &str) -> f64 {
     match kind {
-        "disc" => 0.235,
+        "disc" | "deck" => 0.235,
         "cog" | "motor" => 0.82,
         "pad" => 1.3,
         _ => 0.8,
@@ -535,6 +539,11 @@ pub fn model_cog(kind: &str) -> Cog {
             }
             c.track = Some(t);
         }
+        "deck" => {
+            c.n = 48.0;
+            c.th = 0.3;
+            c.track = Some(cogs_sim::deck_track());
+        }
         _ => {}
     }
     let _ = SCALES;
@@ -545,7 +554,7 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
     let px = pen.px();
     let m = Marks::default();
     match kind {
-        "motor" | "cog" | "disc" => {
+        "motor" | "cog" | "disc" | "deck" => {
             let c = model_cog(kind);
             draw_cog(pen, &c, c.th, &m);
         }

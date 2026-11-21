@@ -14,8 +14,10 @@ object Native {
     @JvmStatic external fun insets(top: Int, bottom: Int)
     /** The media output is Bluetooth (A2DP, LE audio, a hearing aid): no low-latency path there, so no trying for it. */
     @JvmStatic external fun route(bluetooth: Boolean)
-    /** An audio file the user picked for a turntable: its name and bytes (null: cancelled or unreadable, with why). */
+    /** A file of the samples folder, read for a turntable: its name and bytes (null bytes: unreadable, with why). */
     @JvmStatic external fun sampleBytes(name: String?, bytes: ByteArray?, error: String?)
+    /** The samples folder's name (null: none chosen, or no longer readable) and its audio files, one per line. */
+    @JvmStatic external fun sampleList(folder: String?, names: String)
     /** A file the user picked to open, as text (null: cancelled or unreadable, with why). */
     @JvmStatic external fun fileText(text: String?, error: String?)
 }

@@ -11,6 +11,9 @@ use crate::world::World;
 use serde_json::{json, Map, Value};
 use std::f64::consts::TAU;
 
+/// The radius the stylus reads at, as a part of the disc's.
+pub const GROOVE: f64 = 0.62;
+
 /// A deck's motion now under one reader: the loop phase in turns at sim time `t0`, and turns per second.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f64 }
@@ -85,7 +88,7 @@ impl World {
             let c = &self.cogs[ci];
             let dir = c.deck().map_or(1.0, |d| d.dir());
             // the stylus: where the reader crosses the disc's middle radius, else the angle of the reader's middle
-            let phi = crossing(c.x, c.y, c.ring_r(0.0), rd)
+            let phi = crossing(c.x, c.y, c.radius() * GROOVE, rd)
                 .unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x));
             let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
             out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate });

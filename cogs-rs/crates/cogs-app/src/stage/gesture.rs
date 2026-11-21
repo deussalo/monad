@@ -525,6 +525,10 @@ impl Stage {
         }
         if let Some(ci) = c {
             let cg = &w.cogs[ci];
+            // a hand on the record: a selected deck disc's face scratches it
+            if cg.is_deck() && self.is_sel(Sel::Cog(cg.id)) && cd > 22f64.max(rs * 0.2) {
+                return self.scratch_gesture(w, cg.id, s);
+            }
             if self.pins_live(w, cg) && self.is_sel(Sel::Cog(cg.id)) && cd > 22f64.max(rs * 0.2) && w.cell_at(ci, p.0, p.1).is_some() {
                 let cell0 = w.cell_at(ci, p.0, p.1);
                 return Gesture::Notes { id: cg.id, cell0, paint: None, mode: 0, sweep: (0.0, 0.0, -1) };
@@ -582,6 +586,19 @@ impl Stage {
         let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
         self.spin = Some(Spin { c: id, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
         Gesture::Knob { id, mode: 2, at, acc: 0.0, th0: 0.0, dial: 0.0 }
+    }
+    /// A hand on a turntable: the record follows the finger round, at the finger's speed, playing or paused; let go,
+    /// it springs back to its train's speed.
+    fn scratch_gesture(&mut self, w: &mut World, id: u32, s: (f64, f64)) -> Gesture {
+        let ci = w.cog_ix(id).unwrap();
+        let k = { let c = &w.cogs[ci]; self.to_screen(w, c.x, c.y) };
+        let at = (s.1 - k.1).atan2(s.0 - k.0);
+        self.buzz(6);
+        let was = self.spin.take().filter(|p| p.c == id);
+        let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
+        let rpm = was.as_ref().map(|p| p.rpm).unwrap_or(if w.cogs[ci].jam { 0.0 } else { w.rpm(ci) });
+        self.spin = Some(Spin { c: id, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
+        Gesture::Knob { id, mode: 3, at, acc: 0.0, th0: w.render_th(ci), dial: 0.0 }
     }
     fn group_gesture(&mut self, w: &mut World, s: (f64, f64)) -> Gesture {
         // seated readers in the group come free unless their disc moves too
@@ -912,6 +929,10 @@ impl Stage {
                                 p.samples.remove(0);
                             }
                         }
+                        // scratching: the record is where the finger has it, not only as fast
+                        if *mode == 3 {
+                            w.set_phase(ci, cogs_sim::wrap(*th0 + *acc));
+                        }
                     }
                 }
             }
@@ -1170,7 +1191,7 @@ impl Stage {
             Gesture::Knob { mode, .. } => {
                 self.knob = None;
                 self.crank = None;
-                if *mode == 2 {
+                if *mode >= 2 {
                     if let Some(p) = &mut self.spin {
                         p.held = false;
                     }
@@ -1305,7 +1326,7 @@ impl Stage {
             Gesture::Knob { mode, .. } => {
                 self.knob = None;
                 self.crank = None;
-                if *mode == 2 {
+                if *mode >= 2 {
                     if let Some(p) = &mut self.spin {
                         p.held = false;
                     }
@@ -1467,16 +1488,20 @@ impl Stage {
         }
         let z = w.s.zoom;
         match (*kind, *made) {
-            ("motor" | "cog" | "disc", None) => {
+            ("motor" | "cog" | "disc" | "deck", None) => {
                 let k = match *kind {
                     "motor" => CogKind::Motor,
-                    "disc" => CogKind::Disc,
+                    "disc" | "deck" => CogKind::Disc,
                     _ => CogKind::Cog,
                 };
-                *made = Some(PartRef::Cog(w.add_cog(k, p.0, p.1, z)));
+                let id = w.add_cog(k, p.0, p.1, z);
+                if *kind == "deck" {
+                    if let Some(c) = w.cog_mut(id) { c.track = Some(cogs_sim::deck_track()) }
+                }
+                *made = Some(PartRef::Cog(id));
                 self.buzz(6);
             }
-            ("motor" | "cog" | "disc", Some(PartRef::Cog(id))) => {
+            ("motor" | "cog" | "disc" | "deck", Some(PartRef::Cog(id))) => {
                 if let Some(ci) = w.cog_ix(id) {
                     w.place_cog(ci, p.0, p.1, z);
                 }

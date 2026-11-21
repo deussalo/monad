@@ -26,6 +26,8 @@ pub enum Key {
     Reader(u32, &'static str),
     Str(u32, &'static str),
     Track(u32, &'static str),
+    /// A deck disc's record: level, hold, flip.
+    Deck(u32, &'static str),
     Cam(u32, &'static str),
     Probe(u32, &'static str),
     Field(u32, &'static str),
@@ -74,6 +76,8 @@ pub enum Act {
     Share,
     /// Open the part's synth patch editor.
     Patch,
+    /// Open a deck's sheet: its sample and loop.
+    Deck,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +214,14 @@ pub fn get(w: &World, k: &Key) -> Val {
                 "hard" => num(s.hard),
                 "level" => num(s.level),
                 _ => num(s.vel_sense),
+            },
+            None => num(0.0),
+        },
+        Key::Deck(id, key) => match w.cog(*id).and_then(|c| c.deck()) {
+            Some(d) => match *key {
+                "hold" => num(d.hold as u8 as f64),
+                "flip" => num(d.flip as u8 as f64),
+                _ => num(d.level),
             },
             None => num(0.0),
         },
@@ -350,6 +362,18 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                     ("level", _) => s.level = x,
                     ("velSense", _) => s.vel_sense = x,
                     _ => {}
+                }
+            }
+        }
+        Key::Deck(id, key) => {
+            if let Some(c) = w.cog_mut(*id) {
+                if let Some(mut d) = c.deck() {
+                    match *key {
+                        "hold" => d.hold = x != 0.0,
+                        "flip" => d.flip = x != 0.0,
+                        _ => d.level = x,
+                    }
+                    c.set_deck(&d);
                 }
             }
         }
@@ -705,6 +729,18 @@ impl Stage {
                 ];
                 self.beside(w, (self.dot_at, self.dot_at), 0.0, None, sec, s, ("pin".into(), note_name(t.ring_note(rg as i64) as i64)))
             }),
+            Some(s @ Sel::Cog(i)) if w.cog(i).map_or(false, |c| c.is_deck()) => w.cog(i).map(|c| {
+                let k = |key| Key::Deck(i, key);
+                let d = c.deck().unwrap_or_default();
+                let sec = vec![
+                    Sector::action("wave", "sample & loop".into(), Act::Deck),
+                    Sector::num("level", "level", k("level"), 0.0, 1.5, 0.01),
+                    Sector::choice("hold", "hold", k("hold"), nums(&[0.0, 1.0]), Fmt::OnOff),
+                    Sector::choice("flip", "flip", k("flip"), nums(&[0.0, 1.0]), Fmt::OnOff),
+                ];
+                let name = if d.sample.is_empty() { "no sample".into() } else { d.sample.rsplit_once('.').map_or(d.sample.as_str(), |p| p.0).chars().take(12).collect() };
+                self.beside(w, ((c.x, c.y), (c.x, c.y)), c.radius(), None, sec, s, (format!("deck {i}"), name))
+            }),
             Some(s @ Sel::Cog(i)) => w.cog(i).filter(|c| c.track.is_some()).map(|c| {
                 let k = |key| Key::Track(i, key);
                 let t = c.track.as_ref().unwrap();
@@ -863,6 +899,10 @@ impl Stage {
                 Act::Patch => {
                     self.buzz(10);
                     self.out.push(StageOut::OpenEditor("patch"));
+                }
+                Act::Deck => {
+                    self.buzz(10);
+                    self.open_deck(w);
                 }
             }
         } else if let (Some(opts), Some(key)) = (&p.options, &p.key) {
@@ -1098,6 +1138,9 @@ fn icon_path(k: &str) -> &'static str {
         "shimmer" => "M12 2l2 7 7 3-7 3-2 7-2-7-7-3 7-3z",
         "freeze" => "M12 2v20M3.3 7l17.4 10M3.3 17L20.7 7",
         "tempo" => "M8 21l3-18h2l3 18zM12 16l6-10",
+        "wave" => "M2 12h2M5 9v6M8 5v14M11 8v8M14 3v18M17 7v10M20 10v4M22 12h0",
+        "hold" => "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M10 8v8M14 8v8",
+        "flip" => "M4 9h14l-4-4M20 15H6l4 4",
         "beats" => "M5 12h.01M10 12h.01M15 12h.01M20 12h.01",
         "comb" => "M3 5h18M5 5v14M9 5v12M13 5v10M17 5v8M21 5v6",
         "odds" => "M12 3a9 9 0 1 0 .01 0M12 3v9h9",

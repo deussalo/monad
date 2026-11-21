@@ -19,6 +19,8 @@ pub enum SheetKind {
     Panel,
     /// The notes a sphere's balls can be.
     Balls,
+    /// A turntable's sample and loop.
+    Deck,
 }
 
 pub struct Sheet {
@@ -28,6 +30,9 @@ pub struct Sheet {
     drag: Option<(f64, f64)>,
 }
 impl Sheet {
+    pub(super) fn new(kind: SheetKind) -> Sheet {
+        Sheet { kind, min: false, drag: None }
+    }
     pub(super) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -177,6 +182,7 @@ impl Stage {
             }
             SheetKind::Panel => (0.28 * self.ch).max(self.safe_top + 120.0),
             SheetKind::Balls => (self.ch - self.strip_h(SheetKind::Balls) - BALLS_HEAD - self.ball_rows as f64 * BALLS_ROW).max(self.safe_top + 60.0),
+            SheetKind::Deck => (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h()).max(self.safe_top + 60.0),
         };
         let strip = self.ch - self.strip_h(s.kind);
         let base = if s.min { strip } else { full };
@@ -186,7 +192,7 @@ impl Stage {
     fn strip_h(&self, k: SheetKind) -> f64 {
         match k {
             SheetKind::Notes => 1.0 + GRAB_H + HEAD_H + INTERACTION_H as f64 + self.safe_bot,
-            SheetKind::Panel | SheetKind::Balls => GRAB_H + INTERACTION_H as f64 + self.safe_bot,
+            SheetKind::Panel | SheetKind::Balls | SheetKind::Deck => GRAB_H + INTERACTION_H as f64 + self.safe_bot,
         }
     }
     /// The grab's band, in stage coordinates.
@@ -194,7 +200,7 @@ impl Stage {
         let s = self.sheet.as_ref()?;
         let top = self.sheet_top()?;
         Some(match s.kind {
-            SheetKind::Panel | SheetKind::Balls => (top, top + GRAB_H),
+            SheetKind::Panel | SheetKind::Balls | SheetKind::Deck => (top, top + GRAB_H),
             SheetKind::Notes => {
                 let y = if s.min { top } else { self.ch - self.strip_h(SheetKind::Notes) };
                 (y, y + GRAB_H)
@@ -374,6 +380,10 @@ impl Stage {
                 }
             }
         }
+        if kind == SheetKind::Deck && !matches!(self.sel, Some(Sel::Cog(i)) if w.cog(i).map_or(false, |c| c.is_deck())) {
+            self.sheet = None;
+            return;
+        }
         if kind == SheetKind::Balls && !matches!(self.sel, Some(Sel::Pit(i)) if w.pits.iter().any(|p| p.id == i)) {
             self.sheet = None;
             return;
@@ -404,6 +414,7 @@ impl Stage {
             SheetKind::Notes => self.show_notes(ui, w, top, min),
             SheetKind::Panel => self.show_panel(ui, w, top, min, extra),
             SheetKind::Balls => self.show_balls(ui, w, top, min),
+            SheetKind::Deck => self.show_deck(ui, w, top, min),
         }
         // the grab
         if let Some((a, _)) = self.grab_band() {
@@ -1181,7 +1192,7 @@ impl Stage {
         match self.sel {
             None => "selection".into(),
             Some(Sel::Cog(i)) => {
-                let k = w.cog(i).map(|c| if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" }).unwrap_or("cog");
+                let k = w.cog(i).map(|c| if c.is_deck() { "deck" } else if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" }).unwrap_or("cog");
                 format!("{k} {i}")
             }
             Some(s) => format!("{} {}", s.name(), super::shelf::sel_id(s)),
@@ -1226,7 +1237,13 @@ impl Stage {
                 }
                 let c = &w.cogs[ci];
                 ro_row(ui, "state", if c.jam { "JAM".into() } else if c.w != 0.0 { "turning".into() } else { "idle".into() });
-                if c.track.is_some() {
+                if c.is_deck() {
+                    ui.label("");
+                    if ui.button("sample & loop").clicked() {
+                        self.open_deck(w);
+                    }
+                    ui.end_row();
+                } else if c.track.is_some() {
                     for (key, lo, hi) in [("octave", 1.0, 7.0), ("range", 1.0, 3.0), ("div", 1.0, 96.0)] {
                         ch |= key_row(ui, if key == "div" { "steps" } else { key }, &Key::Track(id, key), w, lo, hi, 1.0);
                     }

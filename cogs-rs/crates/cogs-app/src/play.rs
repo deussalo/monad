@@ -133,8 +133,6 @@ pub struct Shared {
     pub samples: Mutex<HashMap<String, Arc<Sample>>>,
     /// Bumped on each load, so turntables naming a sample just loaded pick it up.
     pub samples_ver: AtomicU32,
-    /// Samples a deck names that are not loaded yet: the platform reads them from the samples folder and takes them off.
-    pub wanted: Mutex<Vec<String>>,
 }
 impl Shared {
     /// Keep a decoded sample under `name` (replacing one of that name) for turntables to play.
@@ -197,7 +195,7 @@ pub fn parts(world: World, sr: f32) -> (Arc<Shared>, Render, Sync) {
     let velcurve = world.s.vel_curve;
     let sh = Arc::new(Shared { world: Mutex::new(world), listen: Mutex::new(Listen::default()), meters: Meters::default(), midi_part: AtomicU32::new(0),
         velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), lookahead: AtomicU64::new(0),
-        recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0), wanted: Mutex::new(Vec::new()) });
+        recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0) });
     // Room for the busiest shipped world: every field with its reverb, and plenty of synth racks.
     let engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
     let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: 0., held: [0; 128],
@@ -313,7 +311,6 @@ impl Sync {
                 let level = dv.level * r.voice.level;
                 if decks.get(&r.id).map_or(false, |(d, l, v)| *d == dv && *l == level && *v == sv) { continue }
                 let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
-                if smp.is_none() && !dv.sample.is_empty() { if let Ok(mut q) = sh.wanted.lock() { if !q.contains(&dv.sample) { q.push(dv.sample.clone()) } } }
                 let set = smp.map(|sample| {
                     let secs = sample.secs();
                     let start = dv.start.min((secs - 0.02).max(0.));
