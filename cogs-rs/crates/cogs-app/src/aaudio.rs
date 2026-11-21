@@ -591,7 +591,7 @@ pub fn open_best(o: &Options, rate: Option<i32>) -> Option<Stream> {
             Err(e) => log::info!("audio open [{}]: failed: {e}", spec.label()),
             Ok(s) => {
                 log::info!("audio open [{}]: {}", spec.label(), s.info.line());
-                if s.info.good() { log::info!("audio chosen [{}]", spec.label()); return Some(s) }
+                if s.info.good() || BLUETOOTH.load(Relaxed) { log::info!("audio chosen [{}]", spec.label()); return Some(s) }
                 let cost = s.info.cost();
                 if best.map_or(true, |b| cost < b.1) { best = Some((spec, cost)) }
             }
@@ -693,7 +693,7 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
             cur.set_hold(holding);
             if holding != deep { deep = holding; if let Some((_, f, _)) = &worker { f.deep(holding, cur.info.rate) } }
             tune.step(t, cur, worker.as_ref().map(|w| (&*w.1, w.2)), holding);
-            if !o.fast || o.forced.is_some() || o.probe || cur.fast() { tries.clear(); continue }
+            if !o.fast || o.forced.is_some() || o.probe || cur.fast() || BLUETOOTH.load(Relaxed) { tries.clear(); continue }
             if away || tries.first().is_none_or(|x| *x > t) { continue }
             tries.remove(0);
             let Some(mut next) = open_fast(cur.info.rate, !o.nokick, &format!("retry at {t:.2} s")) else { continue };
@@ -765,6 +765,12 @@ impl Tune {
     }
 }
 static RESUMED: AtomicBool = AtomicBool::new(false);
+/// Media goes out over Bluetooth. There is no low-latency path there, and every stream opened and closed (the launch
+/// trials, the fast-path retries and their deep-buffer kick) starts and suspends the link: the speaker clicks each time.
+static BLUETOOTH: AtomicBool = AtomicBool::new(false);
+pub fn route(bluetooth: bool) {
+    if BLUETOOTH.swap(bluetooth, Relaxed) != bluetooth { log::info!("audio route: {}", if bluetooth { "Bluetooth" } else { "not Bluetooth" }) }
+}
 static AWAY: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 static FOCUSED: AtomicBool = AtomicBool::new(false);

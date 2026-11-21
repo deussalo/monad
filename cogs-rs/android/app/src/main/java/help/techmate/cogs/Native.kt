@@ -12,6 +12,8 @@ object Native {
     @JvmStatic external fun control(what: Int)
     /** The window's top and bottom insets in pixels: cutout, status bar, navigation bar. */
     @JvmStatic external fun insets(top: Int, bottom: Int)
+    /** The media output is Bluetooth (A2DP, LE audio, a hearing aid): no low-latency path there, so no trying for it. */
+    @JvmStatic external fun route(bluetooth: Boolean)
     /** A file the user picked to open, as text (null: cancelled or unreadable, with why). */
     @JvmStatic external fun fileText(text: String?, error: String?)
 }

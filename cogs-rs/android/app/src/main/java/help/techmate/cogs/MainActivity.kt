@@ -7,6 +7,9 @@ import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
@@ -33,6 +36,13 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         System.loadLibrary("cogs")
+        // before the native side opens its first stream: on Bluetooth it takes the first one granted, with no trials
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        Native.route(bluetoothOut(am))
+        am.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = Native.route(bluetoothOut(am))
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = Native.route(bluetoothOut(am))
+        }, null)
         super.onCreate(savedInstanceState)
         window.decorView.setOnApplyWindowInsetsListener { v, ins ->
             if (Build.VERSION.SDK_INT >= 30) {
@@ -71,7 +81,15 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
         // the first time the user can actually see the app: until then it makes no sound and starts no service
         if (hasFocus && !hadFocus) { hadFocus = true; Native.lifecycle(5) }
     }
-    override fun onStart() { super.onStart(); Native.lifecycle(3) }
+    override fun onStart() { super.onStart(); Native.route(bluetoothOut(getSystemService(Context.AUDIO_SERVICE) as AudioManager)); Native.lifecycle(3) }
+    /** Media goes to Bluetooth whenever a Bluetooth output is connected. */
+    private fun bluetoothOut(am: AudioManager): Boolean {
+        val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        if (Build.VERSION.SDK_INT >= 28) bt.add(AudioDeviceInfo.TYPE_HEARING_AID)
+        if (Build.VERSION.SDK_INT >= 31) { bt.add(AudioDeviceInfo.TYPE_BLE_HEADSET); bt.add(AudioDeviceInfo.TYPE_BLE_SPEAKER) }
+        if (Build.VERSION.SDK_INT >= 33) bt.add(AudioDeviceInfo.TYPE_BLE_BROADCAST)
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in bt }
+    }
     override fun onStop() { Native.lifecycle(4); super.onStop() }
 
     /** Called from Rust, on its thread. */

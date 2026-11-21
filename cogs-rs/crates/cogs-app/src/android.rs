@@ -27,6 +27,10 @@ pub extern "system" fn Java_help_techmate_cogs_Native_playing(_env: JNIEnv, _c: 
     sh.and_then(|s| s.world.lock().ok().map(|w| !w.clock.paused)).unwrap_or(false) as jboolean
 }
 
+/// The media output is Bluetooth, from the activity at launch and whenever outputs come or go.
+#[no_mangle]
+pub extern "system" fn Java_help_techmate_cogs_Native_route(_env: JNIEnv, _c: JClass, bluetooth: jboolean) { aaudio::route(bluetooth != 0) }
+
 /// The notification's and media session's buttons: 1 play, 2 pause, 3 stop.
 #[no_mangle]
 pub extern "system" fn Java_help_techmate_cogs_Native_control(_env: JNIEnv, _c: JClass, what: jint) { aaudio::control(what) }
