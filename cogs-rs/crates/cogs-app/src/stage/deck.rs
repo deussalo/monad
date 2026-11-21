@@ -23,7 +23,7 @@ impl Peaks {
             let b = i * k / n;
             bins[b] = bins[b].max(l.abs()).max(r.abs());
         }
-        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(cogs_dsp::onset::detect(s).into_iter().map(|o| o.t).collect()) }
+        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(cogs_dsp::onset::detect(s).into_iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()) }
     }
     /// The transient nearest t (seconds), if the sample has any.
     pub fn nearest_onset(&self, t: f64) -> Option<f64> {
