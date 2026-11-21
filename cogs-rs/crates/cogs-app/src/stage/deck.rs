@@ -266,6 +266,8 @@ impl Stage {
         let view = self.deck_view.filter(|_| self.deck_drag.is_some()).unwrap_or_else(|| detail_view(&d, secs));
         self.deck_view = Some(view);
         let p = ui.painter().clone();
+        let heads = if d.sample.is_empty() { Vec::new() } else { w.deck_playheads(ci) };
+        if !heads.is_empty() { ui.ctx().request_repaint() }
         for (r, v) in [(over, (0.0, secs.max(1e-3))), (detail, view)] {
             p.rect_filled(r, 6.0, DEEP);
             let Some(pk) = &pk else {
@@ -289,6 +291,11 @@ impl Stage {
                     p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(2.0, HOT));
                     if r == detail { p.rect_filled(Rect::from_center_size(pos2(xx, if k == 0 { r.top() + 9.0 } else { r.bottom() - 9.0 }), vec2(12.0, 18.0)), 3.0, HOT); }
                 }
+            }
+            // where each stylus is now
+            for &t in &heads {
+                let xx = tx(t);
+                if xx >= r.left() && xx <= r.right() { p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(2.0, FG)); }
             }
             if r == detail {
                 p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, fmt_t(v.0), FontId::proportional(10.0), DIM);

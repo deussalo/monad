@@ -148,6 +148,17 @@ impl World {
             out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate, held: self.deck_held.contains(&c.id) });
         }
     }
+    /// Where each reader on deck c is in its sample now, as drawn (seconds into the sample, in the loop).
+    pub fn deck_playheads(&self, c: usize) -> Vec<f64> {
+        let Some(cg) = self.cogs.get(c) else { return Vec::new() };
+        let Some(d) = cg.deck() else { return Vec::new() };
+        let th = self.render_th(c);
+        self.readers.iter().filter(|rd| self.reader_deck(rd) == Some(c)).map(|rd| {
+            let phi = crossing(cg.x, cg.y, cg.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cg.y).atan2((rd.x1 + rd.x2) / 2.0 - cg.x));
+            let ph = d.dir() * (th - phi) / TAU;
+            d.start + (ph - ph.floor()) * d.len
+        }).collect()
+    }
     /// Cue k of deck c: its loop now, played from its start at once (the record turned so the first reader is at the
     /// loop's seam, as heard: the audio jumps there with a short crossfade).
     pub fn deck_cue(&mut self, c: usize, k: usize) -> bool {
