@@ -361,6 +361,7 @@ name = "cogs-worklet"
 version = "0.1.0"
 dependencies = [
  "cogs-app",
+ "cogs-dsp",
 ]
 
 [[package]]

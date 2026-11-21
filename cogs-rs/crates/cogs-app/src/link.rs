@@ -62,6 +62,8 @@ impl AudioSide {
         let Ok(m) = serde_json::from_str::<Value>(text) else { return };
         let f = |k: &str| m.get(k).and_then(|v| v.as_f64()).unwrap_or(0.);
         match m.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            // a turntable's sample no deck names any more
+            "unsample" => if let (Some(n), Ok(mut m)) = (m.get("name").and_then(|v| v.as_str()), self.sh.samples.lock()) { m.remove(n); },
             "world" => {
                 if let Some(j) = m.get("world") {
                     let turns: Vec<(u32, f64)> = m.get("turns").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|p| Some((p.get(0)?.as_u64()? as u32, p.get(1)?.as_f64()?))).collect()).unwrap_or_default();

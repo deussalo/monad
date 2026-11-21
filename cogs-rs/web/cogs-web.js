@@ -38,7 +38,7 @@
           const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm } });
           n.port.onmessage = e => {
             const s = dec.decode(e.data);
-            if (s.startsWith('{"type":"ready"')) { this.live = true; return; }
+            if (s.startsWith('{"type":"ready"')) { this.live = true; this.flushSamples(); return; }
             try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; this.last = m; } catch (err) {}
             this.inbox.push(s); if (this.inbox.length > 64) this.inbox.splice(0, this.inbox.length - 64);
           };
@@ -48,6 +48,77 @@
         } catch (e) { this.err = String(e && e.message || e); }
       })();
     },
+    // ---- turntable samples: a folder chosen once (Chrome on a computer: remembered across visits), or picked files ----
+    smp: { files: new Map(), lists: [], done: [], pend: [], dir: null, grant: false },
+    samplesList() { return this.smp.lists.shift(); },
+    sampleDone() { return this.smp.done.shift(); },
+    audioName: n => /\.(wav|wave|mp3|ogg|oga|opus|flac|m4a|mp4|aac|aif|aiff|webm)$/i.test(n),
+    idb(mode, f) {
+      return new Promise((ok, no) => {
+        const rq = indexedDB.open('cogs', 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore('kv');
+        rq.onerror = () => no(rq.error);
+        rq.onsuccess = () => { const tx = rq.result.transaction('kv', mode), st = tx.objectStore('kv'), r = f(st); tx.oncomplete = () => ok(r && r.result); tx.onerror = () => no(tx.error); };
+      });
+    },
+    async listDir(h) {
+      const files = new Map();
+      for await (const [name, e] of h.entries()) if (e.kind === 'file' && this.audioName(name)) files.set(name, e);
+      this.smp.files = files; this.smp.dir = h; this.smp.grant = true;
+      this.smp.lists.push(JSON.stringify({ folder: h.name, files: [...files.keys()].sort((a, b) => a.toLowerCase() < b.toLowerCase() ? -1 : 1) }));
+    },
+    async initSamples() {
+      if (!window.showDirectoryPicker || !window.indexedDB) return this.smp.lists.push(JSON.stringify({ folder: null, files: [] }));
+      try {
+        const h = await this.idb('readonly', st => st.get('samples'));
+        if (!h) return this.smp.lists.push(JSON.stringify({ folder: null, files: [] }));
+        this.smp.dir = h;
+        if (await h.queryPermission({ mode: 'read' }) === 'granted') return this.listDir(h);
+        // the browser asks again on each visit: the next tap on the folder button grants it
+        this.smp.lists.push(JSON.stringify({ folder: h.name + ' (tap to allow)', files: [] }));
+      } catch (e) { this.smp.lists.push(JSON.stringify({ folder: null, files: [] })); }
+    },
+    async pickFolder() {
+      try {
+        if (window.showDirectoryPicker) {
+          const old = this.smp.dir;
+          if (old && !this.smp.grant && await old.requestPermission({ mode: 'read' }) === 'granted') return this.listDir(old);
+          const h = await showDirectoryPicker({ id: 'cogs-samples', mode: 'read' });
+          try { await this.idb('readwrite', st => st.put(h, 'samples')); } catch (e) {}
+          return this.listDir(h);
+        }
+        // no folder picker (phones, Firefox, Safari): pick the files; they last until the page closes
+        const inp = document.createElement('input');
+        inp.type = 'file'; inp.multiple = true; inp.accept = 'audio/*';
+        inp.onchange = () => {
+          for (const f of inp.files) this.smp.files.set(f.name, f);
+          this.smp.lists.push(JSON.stringify({ folder: 'picked files', files: [...this.smp.files.keys()].sort() }));
+        };
+        inp.click();
+      } catch (e) { if (e.name !== 'AbortError') this.smp.done.push(JSON.stringify({ name: '', err: 'samples folder: ' + e.message })); }
+    },
+    async loadSample(name) {
+      const fail = err => this.smp.done.push(JSON.stringify({ name, err }));
+      try {
+        const e = this.smp.files.get(name); if (!e) return fail('not in the samples folder');
+        const file = e.getFile ? await e.getFile() : e;
+        const buf = await file.arrayBuffer();
+        const sr = this.ctx ? this.ctx.sampleRate : 48000;
+        const ab = await new OfflineAudioContext(2, 1, sr).decodeAudioData(buf);
+        const n = Math.min(ab.length, Math.floor(360 * ab.sampleRate));
+        const l = ab.getChannelData(0).slice(0, n), r = (ab.numberOfChannels > 1 ? ab.getChannelData(1) : ab.getChannelData(0)).slice(0, n);
+        const K = Math.min(4096, n || 1), bins = new Array(K).fill(0);
+        for (let i = 0; i < n; i++) { const b = Math.floor(i * K / n), v = Math.max(Math.abs(l[i]), Math.abs(r[i])); if (v > bins[b]) bins[b] = v; }
+        this.smp.pend.push({ name: enc.encode(name), sr: ab.sampleRate, l, r });
+        this.flushSamples();
+        this.smp.done.push(JSON.stringify({ name, secs: n / ab.sampleRate, bins: bins.map(v => +v.toFixed(3)) }));
+      } catch (err) { fail('can\'t read it: ' + (err && err.message || err)); }
+    },
+    flushSamples() {
+      if (!this.live) return;
+      for (const s of this.smp.pend.splice(0)) this.node.port.postMessage(s, [s.l.buffer, s.r.buffer]);
+    },
+    unloadSample(name) { this.smp.pend = this.smp.pend.filter(s => dec.decode(s.name) !== name); this.send(JSON.stringify({ type: 'unsample', name })); },
     midi(st, d1, d2) { if ((st & 0xf0) === 0x90 && d2 > 0) this.keys++; this.send(`{"type":"midi","d":[${st},${d1},${d2}]}`); },
     // BLE-MIDI packets: a header byte, then timestamped messages; running status and several messages per packet allowed
     bleMidi(d) {
@@ -100,6 +171,7 @@
   // a mouse that never let go, so every later tap was a second finger. Touch alone speaks for fingers.
   for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'])
     addEventListener(ev, e => { if (e.pointerType === 'touch') e.stopPropagation(); }, { capture: true });
+  cogs.initSamples();
   (async () => {
     await wasm_bindgen(inline ? { module_or_path: b64(inline['cogs_bg.wasm']) } : { module_or_path: 'cogs_bg.wasm' });
     wasm_bindgen.start('cogs');

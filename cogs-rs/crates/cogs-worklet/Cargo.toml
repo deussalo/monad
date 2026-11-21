@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cogs-app = { path = "../cogs-app", default-features = false }
+cogs-dsp = { path = "../cogs-dsp" }

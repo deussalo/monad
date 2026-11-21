@@ -2,7 +2,7 @@
 //! audio readouts) until the real panels are ported. Selecting a part with a synth points the keyboard at it.
 use crate::midi::Midi;
 use crate::play::Shared;
-use crate::stage::{deck::{Peaks, SampleLib}, Sel, Stage, StageIo, StageOut};
+use crate::stage::{deck::{Peaks, SampleHost}, Sel, Stage, StageIo, StageOut};
 use crate::wave_ui::{EditorOut, WaveEditor};
 use cogs_sim::Part;
 use crate::rec::{self, Rec};
@@ -44,8 +44,7 @@ pub struct App {
     pub pick_folder: Option<Box<dyn Fn()>>,
     /// Read one file of the samples folder; it comes back decoded through SAMPLE_IN.
     pub load_sample: Option<Box<dyn Fn(&str)>>,
-    lib: SampleLib,
-    lib_dirty: bool,
+    samples: SampleHost,
     pub save_file: Option<Box<dyn Fn(&str, &str)>>,
     /// Back with nothing left to close: send the app to the background.
     pub leave: Option<Box<dyn Fn()>>,
@@ -53,7 +52,7 @@ pub struct App {
 
 impl App {
     pub fn new(sh: Arc<Shared>, status: Arc<Mutex<String>>, connect: Box<dyn Fn()>) -> Self {
-        App { sh, status, connect, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, editor: None, data: None, save_at: None, rec: None, can_record: false, foreign: Default::default(), offs: Vec::new(), open_file: None, pick_folder: None, load_sample: None, lib: SampleLib::default(), lib_dirty: true, save_file: None, leave: None }
+        App { sh, status, connect, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, editor: None, data: None, save_at: None, rec: None, can_record: false, foreign: Default::default(), offs: Vec::new(), open_file: None, pick_folder: None, load_sample: None, samples: SampleHost::default(), save_file: None, leave: None }
     }
     /// The part a selection plays from the keyboard: a reader, pad or box; a plate means its reader.
     fn keyboard_part(w: &World, sel: Option<Sel>) -> Option<u32> {
@@ -116,35 +115,16 @@ impl App {
     /// the ones none names any more, let go (a loaded track is tens of megabytes).
     fn step_samples(&mut self, w: &World, now: f64) {
         if let Some((folder, files)) = SAMPLE_LIST.lock().ok().and_then(|mut l| l.take()) {
-            self.lib.can_pick = self.pick_folder.is_some();
-            self.lib.folder = folder; self.lib.files = files; self.lib.failed.clear(); self.lib_dirty = true;
+            self.samples.listed(folder, files, self.pick_folder.is_some());
         }
         let ins: Vec<_> = SAMPLE_IN.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
         for (name, r) in ins {
-            self.lib.loading.remove(&name);
-            match r {
-                Ok(p) => { self.lib.failed.remove(&name); self.lib.peaks.insert(name, p); }
-                Err(e) => { if !name.is_empty() { self.lib.failed.insert(name.clone(), e.clone()); } self.note = Some((if name.is_empty() { e } else { format!("{name}: {e}") }, now)); }
-            }
-            self.lib_dirty = true;
+            if let Some(m) = self.samples.loaded(name, r) { self.note = Some((m, now)) }
         }
-        let named: std::collections::HashSet<String> = w.cogs.iter().filter_map(|c| c.deck()).map(|d| d.sample).filter(|s| !s.is_empty()).collect();
-        if let Some(load) = &self.load_sample {
-            for n in &named {
-                let l = &mut self.lib;
-                if l.peaks.contains_key(n) || l.loading.contains(n) || l.failed.contains_key(n) || !l.files.iter().any(|f| f == n) { continue }
-                l.loading.insert(n.clone());
-                load(n);
-                self.lib_dirty = true;
-            }
-        }
-        let gone: Vec<String> = self.lib.peaks.keys().filter(|k| !named.contains(*k)).cloned().collect();
-        if !gone.is_empty() {
-            if let Ok(mut m) = self.sh.samples.lock() { for k in &gone { m.remove(k); } }
-            for k in &gone { self.lib.peaks.remove(k); }
-            self.lib_dirty = true;
-        }
-        if std::mem::take(&mut self.lib_dirty) { self.stage.lib = Arc::new(self.lib.clone()) }
+        let sh = self.sh.clone();
+        let mut load = |n: &str| if let Some(f) = &self.load_sample { f(n) };
+        let mut unload = |n: &str| if let Ok(mut m) = sh.samples.lock() { m.remove(n); };
+        if let Some(l) = self.samples.step(w, &mut load, &mut unload) { self.stage.lib = l }
     }
     /// The world into the app's storage, written whole then renamed, so a kill mid-write keeps the last one.
     fn save_world(&self) {
@@ -233,11 +213,7 @@ impl eframe::App for App {
                     }
                 }
                 StageOut::SampleFolder => match &self.pick_folder { Some(f) => f(), None => self.note = Some(("No folder picker here.".into(), ctx.input(|i| i.time))) },
-                StageOut::LoadSample(n) => {
-                    if !self.lib.peaks.contains_key(&n) && !self.lib.loading.contains(&n) {
-                        if let Some(f) = &self.load_sample { self.lib.failed.remove(&n); self.lib.loading.insert(n.clone()); f(&n); self.lib_dirty = true }
-                    }
-                }
+                StageOut::LoadSample(n) => if let Some(f) = &self.load_sample { self.samples.want(&n, &mut |n| f(n)) },
                 StageOut::OpenFile => match &self.open_file { Some(f) => f(), None => self.note = Some(("No file picker here.".into(), ctx.input(|i| i.time))) },
                 _ => {}
             }

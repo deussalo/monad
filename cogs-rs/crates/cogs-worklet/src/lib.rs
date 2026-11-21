@@ -45,3 +45,22 @@ pub extern "C" fn cogs_outbox_len() -> usize { side().outbox().map_or(0, |s| s.l
 pub extern "C" fn cogs_outbox_ptr() -> *const u8 { side().outbox().map_or(std::ptr::null(), |s| s.as_ptr()) }
 #[no_mangle]
 pub extern "C" fn cogs_outbox_clear() { side().clear_outbox() }
+
+/// A turntable's sample from the page, `frames` long: write its left channel at the pointer returned, its right at
+/// `cogs_sample_right()`, its name through `cogs_inbox`, then call `cogs_sample_add`.
+static mut SAMPLE: (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn cogs_sample_alloc(frames: usize) -> *mut f32 {
+    unsafe { SAMPLE = (vec![0.; frames], vec![0.; frames]); SAMPLE.0.as_mut_ptr() }
+}
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn cogs_sample_right() -> *mut f32 { unsafe { SAMPLE.1.as_mut_ptr() } }
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn cogs_sample_add(name_len: usize, sr: f64) {
+    let (l, r) = unsafe { std::mem::take(&mut SAMPLE) };
+    let name = unsafe { String::from_utf8_lossy(&INBOX[..name_len.min(INBOX.len())]).into_owned() };
+    side().sh.add_sample(&name, cogs_dsp::Sample { l, r, sr });
+}

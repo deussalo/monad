@@ -31,6 +31,20 @@ extern "C" {
     fn js_status() -> String;
     #[wasm_bindgen(js_namespace = cogs, js_name = buzz)]
     fn js_buzz(ms: u32);
+    /// Choose the samples folder (or, where the browser has no folder picker, some audio files).
+    #[wasm_bindgen(js_namespace = cogs, js_name = pickFolder)]
+    fn js_pick_folder();
+    /// Read, decode and send one of the folder's files to the worklet; the outcome comes from `sampleDone`.
+    #[wasm_bindgen(js_namespace = cogs, js_name = loadSample)]
+    fn js_load_sample(name: &str);
+    #[wasm_bindgen(js_namespace = cogs, js_name = unloadSample)]
+    fn js_unload_sample(name: &str);
+    /// The folder's listing when it changed: `{"folder":name|null,"files":[..]}`.
+    #[wasm_bindgen(js_namespace = cogs, js_name = samplesList)]
+    fn js_samples_list() -> Option<String>;
+    /// A load's outcome: `{"name","secs","bins":[..]}` or `{"name","err"}`.
+    #[wasm_bindgen(js_namespace = cogs, js_name = sampleDone)]
+    fn js_sample_done() -> Option<String>;
 }
 
 /// Start the app in the canvas with this id.
@@ -70,6 +84,7 @@ pub struct WebApp {
     /// The part the worklet has been asked to watch, and where it last said that part's modulated knobs are.
     watched: Option<u32>,
     mods: Vec<(u16, f32)>,
+    samples: crate::stage::deck::SampleHost,
 }
 
 impl WebApp {
@@ -77,7 +92,7 @@ impl WebApp {
         let world = World::from_str(crate::WORLDS[0].1).unwrap_or_else(|_| World::demo());
         WebApp { world, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, sent: Value::Null, checked: f64::NEG_INFINITY,
             ready: false, wall: None, state: Value::Null, balls: None, part: u32::MAX, listen: String::new(), listen_at: f64::NEG_INFINITY, rec: None, can_record: false, offs: Vec::new(),
-            editor: None, foreign: Default::default(), watched: None, mods: Vec::new() }
+            editor: None, foreign: Default::default(), watched: None, mods: Vec::new(), samples: Default::default() }
     }
     fn keyboard_part(w: &World, sel: Option<Sel>) -> Option<u32> {
         match sel? {
@@ -182,6 +197,31 @@ impl WebApp {
     }
 }
 
+impl WebApp {
+    /// The samples: the page's listing and loads in, what the decks name asked for, what none names let go.
+    fn step_samples(&mut self, now: f64) {
+        while let Some(s) = js_samples_list() {
+            let Ok(v) = serde_json::from_str::<Value>(&s) else { continue };
+            let files = v.get("files").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            self.samples.listed(v.get("folder").and_then(|f| f.as_str()).map(String::from), files, true);
+        }
+        while let Some(s) = js_sample_done() {
+            let Ok(v) = serde_json::from_str::<Value>(&s) else { continue };
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let r = match v.get("err").and_then(|x| x.as_str()) {
+                Some(e) => Err(e.to_string()),
+                None => Ok(crate::stage::deck::Peaks {
+                    secs: v.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.),
+                    bins: std::sync::Arc::new(v.get("bins").and_then(|b| b.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.) as f32).collect()).unwrap_or_default()),
+                }),
+            };
+            if let Some(m) = self.samples.loaded(name, r) { self.note = Some((m, now)) }
+        }
+        if !self.samples.lib.can_pick { self.samples.listed(None, Vec::new(), true) }
+        if let Some(l) = self.samples.step(&self.world, &mut |n| js_load_sample(n), &mut |n| js_unload_sample(n)) { self.stage.lib = l }
+    }
+}
+
 impl Default for WebApp { fn default() -> Self { Self::new() } }
 
 impl eframe::App for WebApp {
@@ -189,6 +229,7 @@ impl eframe::App for WebApp {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.advance(now);
+        self.step_samples(now);
         let status = js_status();
         let connected = status.contains("keyboard:");
         let io = StageIo { heard: self.world.clock.sim_t, safe_top: 8.0, safe_bottom: 8.0, busy: self.panel || self.editor.is_some(), recording: self.rec.is_some(), can_record: self.can_record,
@@ -221,7 +262,8 @@ impl eframe::App for WebApp {
                 StageOut::SaveFile { name, .. } => self.note = Some((format!("Saving {name} from the web build comes next."), now)),
                 StageOut::OpenFile => self.note = Some(("Opening files in the web build comes next.".into(), now)),
                 StageOut::Record => self.toggle_rec(connected, now),
-                StageOut::SampleFolder | StageOut::LoadSample(_) => self.note = Some(("Turntable samples in the web build come next.".into(), now)),
+                StageOut::SampleFolder => js_pick_folder(),
+                StageOut::LoadSample(n) => self.samples.want(&n, &mut |n| js_load_sample(n)),
             }
         }
         if let Some(ed) = self.editor.as_mut() {

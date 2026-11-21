@@ -63,6 +63,60 @@ impl SampleLib {
     }
 }
 
+/// The app's side of the samples, the same on every platform: the folder's listing and each load's outcome come in;
+/// the samples the decks name are asked for, and the ones none names any more let go (a track is tens of megabytes).
+#[derive(Default)]
+pub struct SampleHost { pub lib: SampleLib, dirty: bool }
+impl SampleHost {
+    pub fn listed(&mut self, folder: Option<String>, files: Vec<String>, can_pick: bool) {
+        self.lib.can_pick = can_pick;
+        self.lib.folder = folder;
+        self.lib.files = files;
+        self.lib.failed.clear();
+        self.dirty = true;
+    }
+    /// A load came back; on failure, what to tell the user.
+    pub fn loaded(&mut self, name: String, r: Result<Peaks, String>) -> Option<String> {
+        self.lib.loading.remove(&name);
+        self.dirty = true;
+        match r {
+            Ok(p) => { self.lib.failed.remove(&name); self.lib.peaks.insert(name, p); None }
+            Err(e) => {
+                let msg = if name.is_empty() { e.clone() } else { format!("{name}: {e}") };
+                if !name.is_empty() { self.lib.failed.insert(name, e); }
+                Some(msg)
+            }
+        }
+    }
+    /// Load this one now (a file just chosen), unless it is in memory or on its way.
+    pub fn want(&mut self, name: &str, load: &mut dyn FnMut(&str)) {
+        if name.is_empty() || self.lib.peaks.contains_key(name) || self.lib.loading.contains(name) { return }
+        self.lib.failed.remove(name);
+        self.lib.loading.insert(name.into());
+        self.dirty = true;
+        load(name);
+    }
+    /// Each frame: load what the decks name and the folder has; let go of what no deck names. The stage's copy, when
+    /// anything changed.
+    pub fn step(&mut self, w: &World, load: &mut dyn FnMut(&str), unload: &mut dyn FnMut(&str)) -> Option<Arc<SampleLib>> {
+        let named: HashSet<String> = w.cogs.iter().filter_map(|c| c.deck()).map(|d| d.sample).filter(|s| !s.is_empty()).collect();
+        for n in &named {
+            let l = &mut self.lib;
+            if l.peaks.contains_key(n) || l.loading.contains(n) || l.failed.contains_key(n) || !l.files.iter().any(|f| f == n) { continue }
+            l.loading.insert(n.clone());
+            load(n);
+            self.dirty = true;
+        }
+        let gone: Vec<String> = self.lib.peaks.keys().filter(|k| !named.contains(*k)).cloned().collect();
+        for k in gone {
+            unload(&k);
+            self.lib.peaks.remove(&k);
+            self.dirty = true;
+        }
+        if std::mem::take(&mut self.dirty) { Some(Arc::new(self.lib.clone())) } else { None }
+    }
+}
+
 /// The radius the stylus reads at, as a part of the disc's (cogs-sim deck.rs reads there too).
 pub const GROOVE: f64 = cogs_sim::deck::GROOVE;
 
