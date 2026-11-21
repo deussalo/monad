@@ -298,10 +298,11 @@ impl Decks {
                 let at = start + u * len;
                 // re-pitched only near the train's own speed, with no hand on it: a scratch is heard as it is cut
                 let near_train = !d.touching && r * r_n > 0. && (0.5..2.).contains(&(r / r_n));
-                // keylocked: stretched to the stylus's speed at the pitch's own, near the train's speed and forwards;
-                // at exactly the pitch's speed a plain read is already right
+                // keylocked: stretched to the stylus's speed at the pitch's own, near the train's speed, either way
+                // round (backwards, each grain reads the loop backwards); at exactly the pitch's speed forwards a
+                // plain read is already right
                 let kl_on = set.keylock && d.kl.is_some();
-                let want_kl = kl_on && near_train && r > STOPPED && (r - ratio).abs() > 1e-4 * ratio;
+                let want_kl = kl_on && near_train && r.abs() > STOPPED && (r - ratio).abs() > 1e-4 * ratio;
                 let want_shift = shift && near_train && !kl_on;
                 let was_off = d.shift_mix == 0.;
                 d.shift_mix += ((want_shift as u8 as f64) - d.shift_mix) * xf_a;
@@ -317,8 +318,9 @@ impl Decks {
                 let keyed = if d.kl_mix > 0. {
                     let k = d.kl.as_mut().expect("keylock mix without a stretcher");
                     if kl_was_off { k.reset() }
-                    // the grain's read: the pitch's ratio of the sample's own rate, in loop turns per output frame
-                    let st = ratio * q_src / (smp.sr * len);
+                    // the grain's read: the pitch's ratio of the sample's own rate, in loop turns per output frame, the
+                    // way the stylus goes
+                    let st = ratio * q_src / (smp.sr * len) * if r < 0. { -1. } else { 1. };
                     let ons: &[crate::onset::Onset] = set.onsets.as_deref().map_or(&[], |v| v.as_slice());
                     let rd = |ph: f64| read_loop(smp, mips, ratio * q_src, start, len, xf, ph);
                     Some(k.tick(d.ph, v / fs, st, start, len, ons, &rd))

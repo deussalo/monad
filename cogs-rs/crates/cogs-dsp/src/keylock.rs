@@ -177,6 +177,7 @@ impl Keylock {
         let tc = tg + half;
         let mut c = p + v * half;
         // an attack in the window holds the grains about it at the pitch's own speed, so it sounds as it was played
+        // (forwards only: backwards an attack is a swell, nothing to keep sharp)
         let mut locked = false;
         if v > 0. && st > 0. {
             let m = n as f64 / 8.;

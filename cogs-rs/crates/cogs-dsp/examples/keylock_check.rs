@@ -49,6 +49,37 @@ fn main() {
         check(&format!("keylock, pitch {semis:+} at {:.1}x", rate / 0.5), (peak_hz(s) - want).abs() < want * 0.005 && (rms(s) - 0.25).abs() < 0.03 && dip(s) > 0.8,
             format!("{:.1} Hz (want {want:.1}), rms {:.3}, quietest 5 ms {:.2}", peak_hz(s), rms(s), dip(s)));
     }
+    // backwards (a disc turning back, or flipped): still at its pitch, at full level
+    for (semis, rate, want) in [(0.0f32, -0.35, 440.), (0.0, -0.7, 440.), (0.0, -0.5, 440.), (7.0, -0.4, 440. * 2f64.powf(7. / 12.))] {
+        let mut e = engine();
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { pitch: semis, keylock: true, ..DeckSet::plain(tone(), 1.0, 2.0) }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate }) });
+        let x = run(&mut e, 1.5);
+        let s = &x[9600..];
+        check(&format!("keylock backwards, pitch {semis:+} at {:.1}x", rate / 0.5), (peak_hz(s) - want).abs() < want * 0.005 && (rms(s) - 0.25).abs() < 0.03 && dip(s) > 0.8,
+            format!("{:.1} Hz (want {want:.1}), rms {:.3}, quietest 5 ms {:.2}", peak_hz(s), rms(s), dip(s)));
+    }
+    // backwards it really runs backwards: a rising sweep falls, at the sample's own pitches
+    {
+        let sr = 44100.;
+        let n = (4. * sr) as usize;
+        // 300 Hz to 900 Hz over the loop (1 s .. 3 s), steady either side
+        let mut ph = 0f64;
+        let l: Vec<f32> = (0..n).map(|i| { let t = i as f64 / sr; let f = 300. + 600. * ((t - 1.) / 2.).clamp(0., 1.); ph += f * std::f64::consts::TAU / sr; (0.5 * ph.sin()) as f32 }).collect();
+        let smp = Arc::new(Sample { r: l.clone(), l, sr });
+        let mut e = engine();
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { keylock: true, ..DeckSet::plain(smp, 1.0, 2.0) }) });
+        let f = e.frame() as f64;
+        // from 0.9 of the loop backwards at 0.7x: the sweep's 840 Hz falling at 0.7 x 300 Hz a second
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0.9, rate: -0.35 }) });
+        let x = run(&mut e, 1.6);
+        let (a, b) = (peak_hz(&x[9600..19200]), peak_hz(&x[57600..67200]));
+        // at 0.3 s and 1.3 s in: the disc at 0.9 - 0.35*0.3 and 0.9 - 0.35*1.3 turns
+        let want = |s: f64| 300. + 600. * (0.9 - 0.35 * s);
+        check("keylock backwards: a rising sweep falls", (a - want(0.3)).abs() < 25. && (b - want(1.3)).abs() < 25.,
+            format!("{a:.0} Hz then {b:.0} Hz (want {:.0} then {:.0})", want(0.3), want(1.3)));
+    }
     // off: the pitch follows the disc as before
     {
         let mut e = engine();
