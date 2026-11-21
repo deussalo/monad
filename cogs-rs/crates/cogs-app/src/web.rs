@@ -135,7 +135,12 @@ impl WebApp {
                 }
                 if let Some(evs) = v.get("rec").and_then(|x| x.as_array()) { self.take_rec(evs, now); }
                 if let (Some(t), Some(seq)) = (v.get("taps"), v.get("gseq").and_then(|x| x.as_u64())) {
-                    if let Some(sp) = crate::glow::Spectra::from_json(t, seq as u32) { self.stage.glow.feed(&sp, now) }
+                    if let Some(sp) = crate::glow::Spectra::from_json(t, seq as u32) {
+                        // the worklet's sim time is ahead of what is heard (its output queue): the light waits that long
+                        let ahead = v.get("t").and_then(|x| x.as_f64()).map_or(0., |st| st - self.world.clock.sim_t);
+                        self.stage.glow.delay = ahead.clamp(0., 0.5);
+                        self.stage.glow.feed(&sp, now)
+                    }
                 }
                 self.state = v;
             }

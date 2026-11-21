@@ -4,7 +4,8 @@
 //!
 //! cargo run -p cogs-app --release --example glow_film -- [--world 0|1|2|PATH] [--secs 20] [--fps 30] [--size 720x1560]
 //!   [--ppp 2] [--out /tmp/glow.mp4] [--ffmpeg /srv/rig/tools/ffmpeg] [--zoom-out 0.3] [--no-glow] [--still SECS:PNG]
-//!   [--glow DIR] [--dump-glow DIR]
+//!   [--glow DIR] [--dump-glow DIR] [--theme ember|ice|rose]
+//! COGS_GLOW_BYTES=1 pretends half-float buffers are missing (the 8-bit fallback).
 //! --glow DIR takes the glow's look from DIR without a rebuild: params.json (GlowParams' knobs, any subset) and
 //! emit.frag, blur.frag, comp.frag (each optional; see the uniforms in stage/glow.rs). --dump-glow DIR writes the
 //! built-in ones there (a starting point) and exits. A shader that fails to compile stops the film with its log.
@@ -90,6 +91,7 @@ fn main() {
         eprintln!("glow from {d}: {}", stage.glow.params.to_json());
     }
     if args.iter().any(|a| a == "--no-glow") { stage.glow.params.on = false }
+    if let Some(th) = arg(&args, "--theme") { stage.glow.params.theme(th) }
     let ctx = egui::Context::default();
     let n_frames = (secs * fps) as usize;
     let mut buf = vec![0u8; (pw * ph * 4) as usize];

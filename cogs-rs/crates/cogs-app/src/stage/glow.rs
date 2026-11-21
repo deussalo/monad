@@ -1,15 +1,19 @@
 //! The stage's background glow: every sounding part breathes a cloud of light into the ground behind the machine,
 //! shaped and coloured by its own spectrum (a plain analyser per part, cogs_dsp::tap).
 //!
-//! How it is drawn (all cheap, at a fraction of the screen's resolution, under everything else on the stage):
-//! 1. **Emit + trail** (one pass, ping-ponged): last frame's light, advected a little by a slow swirl and drift, spread
-//!    to its neighbours and faded, plus this frame's emission. Each source emits its analyser wrapped round itself:
-//!    the angle about the part picks the band (low at the top, mirrored left and right), the band's level pushes the
-//!    light out from the part's rim, and the band's colour comes from the palette.
-//! 2. **Blur**: a separable gaussian, horizontal then vertical.
-//! 3. **Composite**: added over the stage's ground, tone-mapped so it never clips.
+//! How it is drawn (cheap: the state at a quarter of the screen's resolution, under everything else on the stage):
+//! 1. **Emit + trail** (one pass, ping-ponged, RGBA16F): a ripple tank (r height, g velocity: hits launch rings at
+//!    each part's rim, held tones keep them breathing, parts damp them inside, the screen's edge absorbs), a metaball
+//!    potential (b: each part's blob, merging with its neighbours) and which palette colour a place is lit with (a,
+//!    from each part's spectrum, mids and highs lifted).
+//! 2. **Blur**: a separable gaussian.
+//! 3. **Composite**, at full resolution: the waves lit at their crests, the merged blobs' neon contour, and each
+//!    part's analyser drawn fresh as a sharp radial trace round its rim; tone-mapped by the peak channel, added over
+//!    the ground. Colours come only from the theme's three (`low`, `mid`, `high`; two when mid = high).
 //!
-//! Everything tweakable is in `GlowParams`.
+//! The look's shaders and knobs live in stage/glow/ (made with the glow_film example's --glow; the ten variations it
+//! was chosen from are in /srv/rig/glow-variations). Where half floats can't be drawn to, the plain look
+//! (`Shaders::plain`, which keeps no signed state) stands in.
 use cogs_sim::World;
 use eframe::egui;
 use eframe::egui_glow;
@@ -65,7 +69,16 @@ pub struct GlowParams {
     pub x: [f32; 8],
 }
 impl Default for GlowParams {
+    /// The shipped look's knobs (stage/glow/params.json) over the plain ones.
     fn default() -> Self {
+        let mut p = GlowParams::plain();
+        if let Ok(j) = serde_json::from_str(include_str!("glow/params.json")) { p.merge_json(&j) }
+        p
+    }
+}
+impl GlowParams {
+    /// The knobs the plain look (`Shaders::plain`) was made with.
+    pub fn plain() -> Self {
         GlowParams {
             on: true, downscale: 4.0, half_life: 0.45, diffuse: 0.35, swirl: 14.0, swirl_scale: 40.0, drift: [0.0, -4.0], expand: 6.0,
             blur: 3.0, spread: 1.6, gain: 0.55, gamma: 1.6, core: 0.25, min_r: 18.0,
@@ -77,6 +90,10 @@ impl Default for GlowParams {
 
 impl GlowParams {
     /// The knobs from JSON (`{"half_life": 0.6, "low": [1, 0.2, 0.4], ...}`), each missing one left as it is.
+    /// A theme from THEMES by name (unknown: unchanged).
+    pub fn theme(&mut self, name: &str) {
+        if let Some((_, j)) = THEMES.iter().find(|(n, _)| *n == name) { if let Ok(v) = serde_json::from_str(j) { self.merge_json(&v) } }
+    }
     pub fn merge_json(&mut self, j: &serde_json::Value) {
         let f = |k: &str, v: &mut f32| if let Some(x) = j.get(k).and_then(|x| x.as_f64()) { *v = x as f32 };
         let a = |k: &str, v: &mut [f32]| if let Some(x) = j.get(k).and_then(|x| x.as_array()) { for (d, s) in v.iter_mut().zip(x) { if let Some(s) = s.as_f64() { *d = s as f32 } } };
@@ -100,7 +117,20 @@ impl GlowParams {
 /// are put in front). Replaceable at run time (`GlowLayer::set_shaders`), so a look can be tried without a rebuild.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shaders { pub emit: String, pub blur: String, pub comp: String }
-impl Default for Shaders { fn default() -> Self { Shaders { emit: FS_EMIT.into(), blur: FS_BLUR.into(), comp: FS_COMP.into() } } }
+impl Default for Shaders {
+    fn default() -> Self { Shaders { emit: include_str!("glow/emit.frag").into(), blur: include_str!("glow/blur.frag").into(), comp: include_str!("glow/comp.frag").into() } }
+}
+impl Shaders {
+    /// The first look (a halo per part, trailed and blurred): no signed state, so it works on 8-bit buffers.
+    pub fn plain() -> Self { Shaders { emit: FS_EMIT.into(), blur: FS_BLUR.into(), comp: FS_COMP.into() } }
+}
+
+/// The glow's themes: name and its palette knobs (merged over the params). The first is the look's own.
+pub const THEMES: [(&str, &str); 3] = [
+    ("ember", r#"{"low": [1.0, 0.42, 0.16], "mid": [0.16, 0.82, 0.86], "high": [0.72, 0.84, 1.0]}"#),
+    ("ice", include_str!("glow/themes/ice.json")),
+    ("rose", include_str!("glow/themes/rose.json")),
+];
 
 /// One source as drawn this frame, in screen points.
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +142,10 @@ struct Smooth { level: f32, bands: [f32; BANDS], target: Tap, seen: f64 }
 /// The stage's glow: fed spectra, it keeps each part's smoothed analyser and paints the layer.
 pub struct GlowLayer {
     pub params: GlowParams,
+    /// Seconds the analyses are held before they show: how far the audio runs ahead of the speaker, so the light
+    /// lands with the sound.
+    pub delay: f64,
+    held: std::collections::VecDeque<(f64, Spectra)>,
     smooth: HashMap<u32, Smooth>,
     seq: u32,
     last_t: Option<f64>,
@@ -123,7 +157,7 @@ pub struct GlowLayer {
 impl Default for GlowLayer { fn default() -> Self { GlowLayer::new() } }
 
 impl GlowLayer {
-    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
+    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), delay: 0., held: Default::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
     pub fn shaders(&self) -> &Shaders { &self.shaders }
     /// New shaders: compiled on the next paint.
     pub fn set_shaders(&mut self, s: Shaders) { self.shaders = Arc::new(s) }
@@ -132,6 +166,17 @@ impl GlowLayer {
     pub fn feed(&mut self, s: &Spectra, now: f64) {
         if s.seq == self.seq { return }
         self.seq = s.seq;
+        if self.held.len() > 64 { self.held.pop_front(); }
+        self.held.push_back((now, s.clone()));
+    }
+    fn release(&mut self, now: f64) {
+        while let Some((t, _)) = self.held.front() {
+            if now - t < self.delay { break }
+            let (t, s) = self.held.pop_front().unwrap();
+            self.apply(&s, t + self.delay);
+        }
+    }
+    fn apply(&mut self, s: &Spectra, now: f64) {
         for t in &s.taps {
             let e = self.smooth.entry(t.id).or_insert(Smooth { level: 0., bands: [0.; BANDS], target: *t, seen: now });
             e.target = *t; e.seen = now;
@@ -143,6 +188,7 @@ impl GlowLayer {
     }
 
     fn step(&mut self, now: f64) {
+        self.release(now);
         let dt = self.last_t.map_or(1. / 60., |t| (now - t).clamp(0., 0.1)) as f32;
         self.last_t = Some(now);
         let (ka, kr) = (1. - (-dt / self.params.attack.max(1e-3)).exp(), 1. - (-dt / self.params.release.max(1e-3)).exp());
@@ -223,7 +269,7 @@ void main() {
 ///   half_life), `u_diffuse`, `u_swirl`, `u_swirl_scale`, `u_drift`, `u_expand`, `u_spread`, `u_gain`, `u_gamma`,
 ///   `u_core`, `u_low`/`u_mid`/`u_high` (palette), `u_x[8]` (free knobs)
 /// - blur: `u_src` (the image), `u_step` (one tap's offset in uv), `u_pass` (0-based), `u_x[8]`
-/// - comp: `u_src` (the blurred light), `u_trail` (the unblurred trail), `u_exposure`, `u_x[8]`, and as emit has them
+/// - comp: `u_light` (the blurred light; plain looks may call it `u_src`, it is texture unit 0), `u_trail` (the unblurred trail), `u_exposure`, `u_x[8]`, and as emit has them
 ///   `u_bands`, `u_n`, `u_src[i]` (buffer pixels: `v_uv * u_size` is this pixel there), `u_low`/`u_mid`/`u_high`,
 ///   `u_gain`, `u_gamma`, `u_spread`, `u_core`. Comp runs at the screen's full resolution, so lines drawn here are
 ///   sharp. Its output is added (ONE, ONE) over the stage's ground: alpha is ignored.
@@ -274,7 +320,7 @@ void main() {
         float dist = length(d);
         float reach = s.z * (1.0 + u_spread);
         if (dist > reach * 1.2) continue;
-        // the angle picks the band: low at the top, high at the bottom, the same both sides
+        // the angle picks the band: low at the bottom, high at the top, the same both sides
         float a = atan(d.x, -d.y);
         float f = abs(a) / 3.1415927;
         float row = (float(i) + 0.5) / 32.0;
@@ -349,6 +395,8 @@ struct GlowGl {
     blur: Option<glow::Program>,
     comp: Option<glow::Program>,
     reproject: Option<glow::Program>,
+    /// the plain look stands in (no half floats)
+    plain: bool,
     last_view: Option<(f32, f32, f32)>,
     bands: Option<glow::Texture>,
     /// trail ping-pong, then two blur targets
@@ -387,7 +435,7 @@ impl GlowGl {
         for t in self.tg { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
-        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: true, last_t: None };
+        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, plain: false, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None };
         let r = (|| -> Result<(), String> {
             g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
             g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
@@ -450,6 +498,18 @@ impl GlowGl {
         let p = &f.p;
         let (w, h) = (((vp.width_px as f32) / p.downscale).ceil().max(1.) as i32, ((vp.height_px as f32) / p.downscale).ceil().max(1.) as i32);
         if self.size != (w, h) || self.tg.is_empty() { self.resize(gl, w, h); if !self.ok { return } }
+        // no half floats: the shipped look keeps signed state (waves) that bytes can't hold; the plain look stands in
+        if !self.half && !self.plain && *self.shaders != Shaders::plain() {
+            self.plain = true;
+            let pl = Shaders::plain();
+            match (program(gl, &pl.emit), program(gl, &pl.blur), program(gl, &pl.comp)) {
+                (Ok(e), Ok(b), Ok(c)) => {
+                    for p in [self.emit.replace(e), self.blur.replace(b), self.comp.replace(c)].into_iter().flatten() { gl.delete_program(p) }
+                    log::warn!("glow: no half-float buffers, the plain look stands in");
+                }
+                _ => { self.ok = false; self.error = Some("no half floats, and the plain look would not compile".into()); return }
+            }
+        }
         let dt = self.last_t.map_or(1. / 60., |t| (f.t - t).clamp(0., 0.1));
         self.last_t = Some(f.t);
         // sources in buffer pixels, y up (GL), and their bands as a texture: one row each
@@ -560,7 +620,9 @@ impl GlowGl {
         gl.blend_func_separate(glow::ONE, glow::ONE, glow::ZERO, glow::ONE);
         let pc = self.comp.unwrap();
         gl.use_program(Some(pc));
-        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_src").as_ref(), 0);
+        // the blurred light is on unit 0, where an unset sampler reads (older looks name it u_src, which the
+        // sources array now is)
+        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_light").as_ref(), 0);
         gl.uniform_1_i32(gl.get_uniform_location(pc, "u_trail").as_ref(), 1);
         gl.uniform_1_f32(gl.get_uniform_location(pc, "u_exposure").as_ref(), p.exposure);
         gl.uniform_1_f32_slice(gl.get_uniform_location(pc, "u_x").as_ref(), &p.x);
