@@ -24,7 +24,7 @@ pub mod solve;
 pub mod voice;
 pub mod world;
 
-pub use deck::{deck_track, Deck, DeckMotion};
+pub use deck::{deck_track, Deck, DeckMotion, DeckTouch, TOUCH_AHEAD};
 pub use edit::{CogKind, PartRef};
 pub use model::*;
 pub use motion::{Motion, MotionFrom};

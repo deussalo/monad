@@ -225,6 +225,8 @@ pub struct Stage {
     spins: Vec<Spin>,
     /// Fingers on decks, scratching: each its own, beside whatever else the other fingers do.
     hands: BTreeMap<u64, Hand>,
+    /// Decks a finger has just let go of, and where: the audio hears the lift at the next frame.
+    lifted: Vec<(u32, f64)>,
     /// Any deck scratches at a drag (not only a selected one); a selected one's label moves it.
     pub scratch_any: bool,
     /// The knob being turned: its cog and angle on screen.
@@ -318,7 +320,7 @@ impl Stage {
     pub fn new() -> Stage {
         Stage {
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
-            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
+            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
@@ -764,6 +766,7 @@ impl Stage {
         self.step_frame(w);
         self.step_camera(w);
         self.step_spin(w);
+        self.step_hands(w);
         self.step_holds(w);
         self.step_shelf();
     }
@@ -788,6 +791,8 @@ impl Stage {
                 p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
                 p.rpm += p.v * h;
             }
+            // a finger at rest on a record holds it still (a phone sends no moves for a finger that stops)
+            if p.held && deck && p.samples.last().map_or(true, |s| t - s.0 > 0.03) { p.rpm = 0.0; p.v = 0.0 }
             let done = !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5;
             if deck {
                 w.deck_hand(ci, if done { None } else { Some(p.rpm) });
@@ -854,6 +859,19 @@ impl Stage {
         if !self.scratch_any && !sel { return None }
         Some(c.id)
     }
+    /// Each frame, every finger on a deck: the record where the finger has it (drawn), and that place to the audio,
+    /// which plays the finger's path through these points; and each just lifted, let go there.
+    fn step_hands(&mut self, w: &mut World) {
+        for (c, a) in std::mem::take(&mut self.lifted) {
+            if let Some(ci) = w.cog_ix(c) { w.deck_touch(ci, a, true) }
+        }
+        for h in self.hands.values() {
+            let Some(ci) = w.cog_ix(h.c) else { continue };
+            let a = h.th0 + h.acc;
+            w.set_phase(ci, cogs_sim::wrap(a));
+            w.deck_touch(ci, a, false);
+        }
+    }
     fn hand_down(&mut self, w: &mut World, id: u64, c: u32, s: (f64, f64)) {
         let Some(ci) = w.cog_ix(c) else { return };
         let k = { let cg = &w.cogs[ci]; self.to_screen(w, cg.x, cg.y) };
@@ -881,6 +899,7 @@ impl Stage {
     fn hand_up(&mut self, id: u64) {
         if let Some(h) = self.hands.remove(&id) {
             self.let_go(h.c);
+            self.lifted.push((h.c, h.th0 + h.acc));
             if h.far < 0.05 && self.now - h.t0 < 0.35 {
                 self.select(Some(Sel::Cog(h.c)));
             }

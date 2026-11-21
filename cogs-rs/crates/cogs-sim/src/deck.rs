@@ -17,7 +17,17 @@ pub const GROOVE: f64 = 0.62;
 
 /// A deck's motion now under one reader: the loop phase in turns at sim time `t0`, and turns per second.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f64 }
+pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f64, pub held: bool }
+
+/// Where a finger has a deck's record under one reader: the loop phase (turns, unwrapped along the finger's travel) to
+/// be heard at sim time `t`; `release` as it lifts. Queued in `World::touches` for the audio side to take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeckTouch { pub reader: u32, pub t: f64, pub ph: f64, pub release: bool }
+/// How far ahead of the audio a finger's place is stamped (seconds): about one UI frame and one audio block, so the
+/// next point is nearly always there before the record reaches the last one.
+pub const TOUCH_AHEAD: f64 = 0.025;
+/// At most this many touch points wait for the audio side (a stalled audio thread drops the oldest).
+const TOUCH_QUEUE: usize = 256;
 
 /// A deck disc's record.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +106,21 @@ impl World {
             let phi = crossing(c.x, c.y, c.radius() * GROOVE, rd)
                 .unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x));
             let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
-            out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate });
+            out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate, held: self.deck_held.contains(&c.id) });
         }
+    }
+    /// A finger has deck c at angle `a` (radians, as drawn, unwrapped along its travel), or lets go of it there: each
+    /// reader on it hears that place a touch delay from now.
+    pub fn deck_touch(&mut self, c: usize, a: f64, release: bool) {
+        let Some(cg) = self.cogs.get(c) else { return };
+        let (id, dir, cx, cy, rad) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.x, cg.y, cg.radius());
+        let t = self.clock.sim_t + TOUCH_AHEAD;
+        for rd in &self.readers {
+            if self.reader_deck(rd) != Some(c) { continue }
+            let phi = crossing(cx, cy, rad * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cy).atan2((rd.x1 + rd.x2) / 2.0 - cx));
+            if self.touches.len() >= TOUCH_QUEUE { self.touches.remove(0); }
+            self.touches.push(DeckTouch { reader: rd.id, t, ph: dir * (a - phi) / TAU, release });
+        }
+        if release { self.deck_held.retain(|&x| x != id) } else if !self.deck_held.contains(&id) { self.deck_held.push(id) }
     }
 }

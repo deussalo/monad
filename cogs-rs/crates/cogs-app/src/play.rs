@@ -321,6 +321,8 @@ impl Sync {
             }
             decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); } keep });
             w.decks(&mut |m| {
+                // a hand on it: the audio plays the finger's points (Render takes them), not the disc's program
+                if m.held { deck_pos.remove(&m.reader); return }
                 // send only when the disc has not done what was last said: a new speed, or a jump (a hand on it)
                 if let Some(&(t0, ph0, rate)) = deck_pos.get(&m.reader) {
                     let said = ph0 + rate * (m.t0 - t0);
@@ -480,7 +482,15 @@ impl Render {
         let end = f0 + n as u64;
         let want = end + self.sh.lookahead.load(Relaxed);
         let sh = self.sh.clone();
-        let world = sh.world.try_lock();
+        let mut world = sh.world.try_lock();
+        // fingers on decks: each place as the frame it is to be heard at, the world's time now sitting on the horizon
+        if let Ok(w) = world.as_mut() {
+            let h = self.horizon.max(f0) as f64;
+            let t_h = w.clock.sim_t;
+            for p in w.touches.drain(..) {
+                self.engine.command(Cmd::DeckTouch { part: p.reader, f: (h + (p.t - t_h) * self.sr).max(f0 as f64), ph: p.ph, release: p.release });
+            }
+        }
         match world {
             Ok(mut w) if !w.clock.paused => {
                 let t0 = w.clock.sim_t;

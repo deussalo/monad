@@ -31,6 +31,9 @@ pub struct World {
     pub stats: Stats,
     pub(crate) scratch: crate::sim::Scratch,
     pub(crate) rng: u64,
+    /// Fingers on decks: where each has its record, for the audio side to take (`deck_touch`), and the decks held.
+    pub touches: Vec<crate::deck::DeckTouch>,
+    pub deck_held: Vec<u32>,
 }
 
 // ---------- the room ----------
