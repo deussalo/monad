@@ -649,6 +649,7 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
         let (mut reopen_at, mut settle_until) = (0f64, 0f64);
         // the stall watchdog: the running stream's callback count, and when it last moved
         let (mut cb_seen, mut cb_moved, mut cb_stream) = (0u64, 0f64, 0usize);
+        let mut bad_seen = 0u64;
         // after a clean stretch the buffers come back down, a step at a time; a glitch soon after a step makes that the floor
         let mut tune = Tune::default();
         // out of sight and paused: the stream closed, everything idle
@@ -681,6 +682,8 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
                 log::info!("audio waking at {t:.2} s");
             }
             if parked { cb_stream = 0; continue }
+            let bad = sh.meters.bad_blocks.load(Relaxed);
+            if bad != bad_seen { log::warn!("audio: {} blocks went to NaN at {t:.2} s (silenced, voices stopped)", bad - bad_seen); bad_seen = bad }
             // started but silent, with no error: no callback for a second. Count it, and open another kind of stream.
             if let Some(s) = running.as_ref() {
                 let (id, n) = (Arc::as_ptr(&s.stats) as usize, s.stats.callbacks.load(Relaxed));

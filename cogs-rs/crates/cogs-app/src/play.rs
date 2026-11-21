@@ -40,6 +40,8 @@ pub struct Meters {
     pub owed_max_us: AtomicU32,
     /// Machine notes that reached the engine after their own frame had gone (the world was held too long).
     pub late_notes: AtomicU64,
+    /// Blocks whose sound went to NaN or infinity (silenced, every voice stopped).
+    pub bad_blocks: AtomicU64,
     /// The last block's peak, thousandths of full scale.
     pub peak_milli: AtomicU32,
     /// The loudest sample in the last half second, as f32 bits: what the engine hands the output, before the device.
@@ -544,6 +546,12 @@ impl Render {
             }
         }
         self.engine.process(l, r);
+        // a sound gone to NaN or infinity would stay silent (or worse) from then on: silence it, stop every voice, count it
+        if l.iter().chain(r.iter()).any(|v| !v.is_finite()) {
+            for v in l.iter_mut().chain(r.iter_mut()) { if !v.is_finite() { *v = 0. } }
+            self.engine.command(Cmd::Panic);
+            self.sh.meters.bad_blocks.fetch_add(1, Relaxed);
+        }
         for p in self.engine.retired() { let _ = self.dead.push(p); }
         // the registry still holds each sample, so letting go of the engine's copy frees nothing here
         for _ in self.engine.retired_samples() {}
