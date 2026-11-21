@@ -524,6 +524,27 @@ impl World {
     }
     /// Run a change that may alter speeds. `solve` keeps what is drawn in place by itself, so this only runs it; it is
     /// kept as the name for "this change of speed takes effect where the cogs are drawn".
+    /// A hand on deck c at this speed (None: let go): only the record changes speed, so no solve is needed while it
+    /// is held; letting go solves, to take up the train's speed. Kept where it is drawn, as `solve` keeps plates.
+    pub fn deck_hand(&mut self, c: usize, rpm: Option<f64>) {
+        let Some(r) = rpm else {
+            self.cogs[c].scrub = None;
+            self.solve();
+            return;
+        };
+        let lead = self.clock.sim_t - self.clock.view;
+        let cg = &mut self.cogs[c];
+        cg.scrub = Some(r);
+        let w1 = if cg.jam { 0.0 } else { r * TAU / 60.0 };
+        let dw = w1 - cg.w;
+        cg.w = w1;
+        if dw != 0.0 && lead.is_finite() && lead != 0.0 {
+            let th = cg.th + dw * lead;
+            let k = (th / TAU).floor();
+            cg.th = th - k * TAU;
+            cg.turns += k;
+        }
+    }
     pub fn retimed(&mut self, f: impl FnOnce(&mut World)) {
         f(self);
     }

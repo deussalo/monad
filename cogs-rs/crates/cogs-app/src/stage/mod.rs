@@ -32,6 +32,8 @@ const FLY_DUR: f64 = 0.38;
 pub const SHELF_H: f32 = 76.0;
 pub const INTERACTION_H: f32 = 36.0;
 const KNOB_R: f64 = 11.0;
+/// Decks scratched at once, at most.
+pub const MAX_HANDS: usize = 16;
 const UNSEAT_PX: f64 = 36.0;
 const SPREAD_DEAD: f64 = 10.0;
 const ZERO_CATCH: f64 = 0.07;
@@ -771,8 +773,11 @@ impl Stage {
         const SPIN_DAMP: f64 = 0.8;
         let t = self.now;
         let mut spins = std::mem::take(&mut self.spins);
+        // decks under hands change only their own speed; everything else (the speed knob) solves the train, once
+        let mut solve = false;
         spins.retain_mut(|p| {
             let Some(ci) = w.cog_ix(p.c) else { return false };
+            let deck = w.cogs[ci].is_deck();
             let dt = (t - p.t).clamp(0.0, 0.1);
             p.t = t;
             let goal = if p.held { drag_rpm(p, t) } else { set_rpm(w, ci) };
@@ -783,20 +788,18 @@ impl Stage {
                 p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
                 p.rpm += p.v * h;
             }
-            if !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5 {
-                w.retimed(|w| {
-                    w.cogs[ci].scrub = None;
-                    w.solve();
-                });
-                return false;
+            let done = !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5;
+            if deck {
+                w.deck_hand(ci, if done { None } else { Some(p.rpm) });
+            } else {
+                w.cogs[ci].scrub = if done { None } else { Some(p.rpm) };
+                solve = true;
             }
-            let rpm = p.rpm;
-            w.retimed(|w| {
-                w.cogs[ci].scrub = Some(rpm);
-                w.solve();
-            });
-            true
+            !done
         });
+        if solve {
+            w.retimed(|w| w.solve());
+        }
         self.spins = spins;
     }
     pub(super) fn spin_of(&self, c: u32) -> Option<&Spin> {
@@ -836,6 +839,8 @@ impl Stage {
         let ci = w.pick_cog(p.0, p.1, true, 0.0)?;
         let c = &w.cogs[ci];
         if !c.is_deck() || self.hands.values().any(|h| h.c == c.id) { return None }
+        // past this many hands at once a finger does what it would elsewhere
+        if self.hands.len() >= MAX_HANDS { return None }
         let rs = c.radius() * w.s.zoom;
         let cd = dist(self.to_screen(w, c.x, c.y), s);
         if cd <= 22f64.max(rs * 0.3) || cd > rs { return None }

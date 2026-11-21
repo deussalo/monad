@@ -153,7 +153,7 @@ pub struct EngineConfig {
     pub drum_voices: usize,
 }
 /// Turntables at once.
-pub const DECKS: usize = 16;
+pub const DECKS: usize = 32;
 impl Default for EngineConfig {
     fn default() -> Self { EngineConfig { parts: 48, rack_delays: 12, rack_verbs: 6, field_verbs: 4, modal_voices: 64, drum_voices: 48 } }
 }
