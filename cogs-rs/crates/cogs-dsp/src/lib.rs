@@ -22,6 +22,7 @@ pub mod modal;
 pub mod drums;
 pub mod fields;
 pub mod master;
+pub mod deck;
 
 pub use climax::{ClimaxParams, CLIMAX_DEFAULT, CLIMAX_DEFS};
 pub use drums::{DrumKind, DrumVoice};
@@ -30,6 +31,7 @@ pub use modal::{ModalVoice, Strike};
 pub use patch::{WavePatch, WAVE_PRESET_NAMES};
 pub use verb::{VerbParams, VERB_COLORS, VERB_DEFAULT, VERB_DEFS, VERB_MODES};
 pub use wave::{CompiledPatch, MotionProg};
+pub use deck::{DeckProg, DeckSet, Sample};
 
 use std::sync::Arc;
 
@@ -128,6 +130,10 @@ pub enum Cmd {
     FieldHit { at: u64, slot: u8, q: f32, amt: f32 },
     /// Which part's patch the editor watches (its modulated knobs: `Engine::watched`).
     Watch { part: Option<u32> },
+    /// A turntable reader's sample, loop and stop mode; None: the part plays no sample.
+    Deck { part: u32, set: Option<DeckSet> },
+    /// The disc's motion under a turntable reader (deck.rs); None stops it.
+    DeckPos { part: u32, prog: Option<DeckProg> },
     /// Every voice off at once.
     Panic,
 }
@@ -146,6 +152,8 @@ pub struct EngineConfig {
     pub modal_voices: usize,
     pub drum_voices: usize,
 }
+/// Turntables at once.
+pub const DECKS: usize = 16;
 impl Default for EngineConfig {
     fn default() -> Self { EngineConfig { parts: 48, rack_delays: 12, rack_verbs: 6, field_verbs: 4, modal_voices: 64, drum_voices: 48 } }
 }
@@ -163,6 +171,7 @@ pub struct Engine {
     wave: wave::WaveSynth,
     modal: modal::Modal,
     drums: drums::Drums,
+    decks: deck::Decks,
     fields: fields::Fields,
     room: verb::Verb,
     climax: climax::Climax,
@@ -193,6 +202,7 @@ impl Engine {
             wave: wave::WaveSynth::new(fs, cfg.parts, cfg.rack_delays, cfg.rack_verbs),
             modal: modal::Modal::new(fs, cfg.modal_voices, BLOCK),
             drums: drums::Drums::new(fs, cfg.drum_voices, BLOCK),
+            decks: deck::Decks::new(fs, DECKS),
             fields: fields::Fields::new(fs, cfg.field_verbs, BLOCK),
             room: verb::Verb::new(fs, &space.verb),
             climax: climax::Climax::new(fs),
@@ -218,6 +228,10 @@ impl Engine {
     /// Replaced patches, kept so their memory is not freed on the audio thread: drain them (and drop them elsewhere)
     /// now and then. Past 64 waiting, a replaced patch is dropped where it is.
     pub fn retired(&mut self) -> std::vec::Drain<'_, Arc<CompiledPatch>> { self.retired.drain(..) }
+    /// Replaced samples, as `retired`.
+    pub fn retired_samples(&mut self) -> std::vec::Drain<'_, Arc<Sample>> { self.decks.retired.drain(..) }
+    /// Turntables with a sample loaded.
+    pub fn decks(&self) -> usize { self.decks.active() }
     /// The watched part's modulated knobs, where its newest note has them (normalised 0..1), into out; how many.
     pub fn watched(&self, out: &mut [(u16, f64)]) -> usize { self.wave.watched_into(out) }
     /// Where a field slot's parameters are now (0 at the rim, 1 at the centre).
@@ -239,7 +253,9 @@ impl Engine {
     pub fn command(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Patch { part, patch } => { let old = self.wave.set_patch(part, patch); self.retire(old); }
-            Cmd::RemovePart { part } => { let old = self.wave.remove_part(part); self.retire(old); }
+            Cmd::RemovePart { part } => { let old = self.wave.remove_part(part); self.retire(old); self.decks.remove(part); }
+            Cmd::Deck { part, set } => self.decks.set(part, set),
+            Cmd::DeckPos { part, prog } => self.decks.prog(part, prog),
             Cmd::Note { at, part, key, midi, amp, vel, pan, hold, dark, sends } => self.wave.note(wave::NoteMsg { at: at as f64, part, key,
                 midi: (midi as f64).clamp(0., 127.), amp: amp as f64, vel: vel as f64, pan: pan as f64, hold: hold as f64, dark: dark as f64, sends }),
             Cmd::Off { at, key } => { self.wave.off(at as f64, key); self.modal.damp(at, key); }
@@ -263,7 +279,7 @@ impl Engine {
             Cmd::Field { slot, params } => self.fields.set(slot as usize, params),
             Cmd::FieldHit { at, slot, q, amt } => self.fields.hit(at, slot as usize, q as f64, amt as f64),
             Cmd::Watch { part } => self.wave.watch = part,
-            Cmd::Panic => { self.wave.panic(); self.modal.panic(); self.drums.panic(); }
+            Cmd::Panic => { self.wave.panic(); self.modal.panic(); self.drums.panic(); self.decks.panic(); }
         }
     }
     fn space_master(&mut self, level: f64) { self.master_level = level.clamp(0., 1.5); self.master_target_set(); }
@@ -289,6 +305,7 @@ impl Engine {
         // the engine's input: the wave synth (after its racks) and the drum bus
         self.wave.process(frame, n, dl, dr, &mut self.aux);
         self.drums.process(frame, n, dl, dr, &mut self.aux);
+        self.decks.process(frame, n, dl, dr);
         let mut in_e = 0f64; for s in 0..n { in_e += (dl[s] * dl[s]) as f64; }
         let voices = self.modal.process(frame, n, dl, dr, &mut self.aux);
         // the room: the dry at its level and the reverb's wet; idle once the tail has outlived its input

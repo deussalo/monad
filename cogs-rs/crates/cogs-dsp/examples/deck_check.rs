@@ -1,0 +1,70 @@
+//! The turntable through the engine: a 440 Hz sample's loop at one turn per loop plays 440 Hz, half speed 220 Hz,
+//! backwards still 440 Hz, a stopped vinyl deck is silent and a stopped hold deck keeps sounding; a scrub sent as a run
+//! of new positions plays without clicks.
+//!   cargo run -p cogs-dsp --release --example deck_check
+use cogs_dsp::{Cmd, DeckProg, DeckSet, Engine, Sample};
+use std::sync::Arc;
+
+const SR: f64 = 48000.;
+fn sample() -> Arc<Sample> {
+    let sr = 44100.;
+    let n = (4. * sr) as usize;
+    let l: Vec<f32> = (0..n).map(|i| (0.5 * (i as f64 / sr * 440. * std::f64::consts::TAU).sin()) as f32).collect();
+    Arc::new(Sample { r: l.clone(), l, sr })
+}
+fn run(e: &mut Engine, secs: f64) -> Vec<f32> {
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0f32; 128], vec![0f32; 128]);
+    for _ in 0..(secs * SR / 128.) as usize { e.process(&mut l, &mut r); out.extend_from_slice(&l); }
+    out
+}
+fn hz(x: &[f32]) -> f64 { x.windows(2).filter(|p| (p[0] >= 0.) != (p[1] >= 0.)).count() as f64 / 2. / (x.len() as f64 / SR) }
+fn rms(x: &[f32]) -> f64 { (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt() }
+/// the largest jump between samples, against what a 440 Hz sine at this level steps by
+fn worst_step(x: &[f32]) -> f64 { x.windows(2).map(|p| (p[1] - p[0]).abs() as f64).fold(0., f64::max) }
+
+fn main() {
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool, info: String| { println!("{} {name}: {info}", if pass { "ok  " } else { "FAIL" }); ok &= pass };
+    for hold in [false, true] {
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0 }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
+        let x = run(&mut e, 1.0);
+        if !hold { check("one turn per loop: as recorded", (hz(&x[4800..]) - 440.).abs() < 5., format!("{:.1} Hz, rms {:.3}", hz(&x[4800..]), rms(&x[4800..]))) }
+        if !hold {
+            let f = e.frame() as f64;
+            e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0.5, rate: 0.25 }) });
+            let x = run(&mut e, 1.0);
+            check("half speed: an octave down", (hz(&x[4800..]) - 220.).abs() < 5., format!("{:.1} Hz", hz(&x[4800..])));
+            let f = e.frame() as f64;
+            e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0.75, rate: -0.5 }) });
+            let x = run(&mut e, 1.0);
+            check("backwards: same pitch", (hz(&x[4800..]) - 440.).abs() < 5., format!("{:.1} Hz", hz(&x[4800..])));
+            // a scrub: a new position every 10 ms along a wobble, as a finger sends them
+            let mut steps = 0f64;
+            let mut worst = 0f64;
+            for k in 0..100 {
+                let t = k as f64 * 0.01;
+                let ph = 0.3 + 0.05 * (t * 6.).sin();
+                let rate = 0.05 * 6. * (t * 6.).cos();
+                let f = e.frame() as f64;
+                e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: ph, rate }) });
+                let x = run(&mut e, 0.01);
+                worst = worst.max(worst_step(&x)); steps += 1.;
+            }
+            let _ = steps;
+            check("scrub: no clicks", worst < 0.2, format!("largest step {worst:.3}"));
+        }
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0.2, rate: 0.0 }) });
+        let x = run(&mut e, 1.0);
+        let tail = &x[24000..];
+        if hold { check("stopped hold deck: keeps sounding", rms(tail) > 0.1 && (hz(tail) - 440.).abs() < 20., format!("rms {:.3}, {:.1} Hz", rms(tail), hz(tail))) }
+        else { check("stopped vinyl deck: silent", rms(tail) < 1e-3, format!("rms {:.2e}", rms(tail))) }
+    }
+    if !ok { std::process::exit(1) }
+    println!("all ok");
+}
