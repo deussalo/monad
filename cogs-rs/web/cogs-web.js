@@ -110,16 +110,21 @@
         const K = Math.min(4096, n || 1), bins = new Array(K).fill(0);
         for (let i = 0; i < n; i++) { const b = Math.floor(i * K / n), v = Math.max(Math.abs(l[i]), Math.abs(r[i])); if (v > bins[b]) bins[b] = v; }
         // its transients, before the sound is handed to the worklet (which may take the buffers)
-        let onsets = [];
-        try { onsets = Array.from(wasm_bindgen.onsets(l, r, ab.sampleRate)); } catch (e) { console.warn('onsets', e); }
-        this.smp.pend.push({ name: enc.encode(name), sr: ab.sampleRate, l, r });
+        // (four numbers each: where a loop snaps, for the sheet; then start, strength and high-band rise, for keylock)
+        let onsets = [], ons = new Float64Array(0);
+        try {
+          const q = wasm_bindgen.onsets(l, r, ab.sampleRate);
+          ons = new Float64Array(q.length / 4 * 3);
+          for (let i = 0; i < q.length / 4; i++) { onsets.push(q[4 * i]); ons[3 * i] = q[4 * i + 1]; ons[3 * i + 1] = q[4 * i + 2]; ons[3 * i + 2] = q[4 * i + 3]; }
+        } catch (e) { console.warn('onsets', e); }
+        this.smp.pend.push({ name: enc.encode(name), sr: ab.sampleRate, l, r, ons });
         this.flushSamples();
         this.smp.done.push(JSON.stringify({ name, secs: n / ab.sampleRate, bins: bins.map(v => +v.toFixed(3)), onsets }));
       } catch (err) { fail('can\'t read it: ' + (err && err.message || err)); }
     },
     flushSamples() {
       if (!this.live) return;
-      for (const s of this.smp.pend.splice(0)) this.node.port.postMessage(s, [s.l.buffer, s.r.buffer]);
+      for (const s of this.smp.pend.splice(0)) this.node.port.postMessage(s, [s.l.buffer, s.r.buffer, s.ons.buffer]);
     },
     unloadSample(name) { this.smp.pend = this.smp.pend.filter(s => dec.decode(s.name) !== name); this.send(JSON.stringify({ type: 'unsample', name })); },
     midi(st, d1, d2) { if ((st & 0xf0) === 0x90 && d2 > 0) this.keys++; this.send(`{"type":"midi","d":[${st},${d1},${d2}]}`); },

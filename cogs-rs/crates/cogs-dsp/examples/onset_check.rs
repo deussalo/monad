@@ -41,6 +41,8 @@ fn main() {
             _ => missed += 1,
         }
     }
+    let hfs: Vec<i32> = got.iter().map(|o| (o.hf * 10.).round() as i32).collect();
+    println!("  drum hf x10: {hfs:?}");
     let extra = got.len() as i64 - (want.len() - missed) as i64;
     println!("{} onsets for {} hits: {missed} missed, {extra} extra, worst start {:.2} ms; {:.1} ms for {:.0} s of audio",
         got.len(), want.len(), worst * 1000., el * 1000., n as f64 / sr);
@@ -66,7 +68,7 @@ fn main() {
             ph += freqs[k] * std::f64::consts::TAU / sr; x[i] = (0.4 * ph.sin()) as f32 }
         let got = onset::detect(&Sample { r: x.clone(), l: x, sr });
         let hit = want.iter().filter(|w| got.iter().any(|o| (o.t - **w).abs() < 0.02)).count();
-        println!("pitch steps: {hit}/{} found, {} onsets", want.len(), got.len());
+        println!("pitch steps: {hit}/{} found, {} onsets; hf {:?}", want.len(), got.len(), got.iter().map(|o| (o.hf * 10.).round() as i32).collect::<Vec<_>>());
         println!("  want {:?}\n  got {:?}", want.iter().map(|w| (w * 1000.).round() / 1000.).collect::<Vec<_>>(), got.iter().map(|o| ((o.t * 1000.).round() / 1000., (o.strength * 100.).round() / 100.)).collect::<Vec<_>>());
         ok &= hit + 1 >= want.len() && got.len() <= want.len() + 2;
     }

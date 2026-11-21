@@ -68,8 +68,9 @@ pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEn
             match (crate::sample::decode(b, &n), sh) {
                 (Ok(s), Some(sh)) => {
                     log::info!("sample {n}: {:.1} s at {} Hz", s.secs(), s.sr);
-                    let p = crate::stage::deck::Peaks::of(&s);
-                    sh.add_sample(&n, s);
+                    let ons = cogs_dsp::onset::detect(&s);
+                    let p = crate::stage::deck::Peaks::with_onsets(&s, &ons);
+                    sh.add_sample_with(&n, s, ons);
                     Ok(p)
                 }
                 // what this cannot decode (Opus, HE-AAC) the phone's own decoders are asked next: say so
@@ -120,8 +121,9 @@ pub extern "system" fn Java_help_techmate_cogs_Native_pcmEnd(mut env: JNIEnv, _c
                 l.shrink_to_fit(); r.shrink_to_fit();
                 let s = cogs_dsp::Sample { l, r, sr };
                 log::info!("sample {n} (phone decoder): {:.1} s at {} Hz", s.secs(), s.sr);
-                let p = crate::stage::deck::Peaks::of(&s);
-                sh.add_sample(&n, s);
+                let ons = cogs_dsp::onset::detect(&s);
+                    let p = crate::stage::deck::Peaks::with_onsets(&s, &ons);
+                sh.add_sample_with(&n, s, ons);
                 Ok(p)
             }
             None => Err("the sound is not running".into()),

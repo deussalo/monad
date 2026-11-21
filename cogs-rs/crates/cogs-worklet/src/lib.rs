@@ -57,10 +57,21 @@ pub extern "C" fn cogs_sample_alloc(frames: usize) -> *mut f32 {
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn cogs_sample_right() -> *mut f32 { unsafe { SAMPLE.1.as_mut_ptr() } }
+/// The next sample's attacks, `n` of them, three numbers each (start seconds, strength, high-band rise): written at
+/// the pointer returned before `cogs_sample_add`. None given, it has none (they are never found here, on the audio
+/// thread).
+static mut ONSETS: Vec<f64> = Vec::new();
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn cogs_onsets_alloc(n: usize) -> *mut f64 {
+    unsafe { ONSETS = vec![0.; 3 * n]; ONSETS.as_mut_ptr() }
+}
 #[no_mangle]
 #[allow(static_mut_refs)]
 pub extern "C" fn cogs_sample_add(name_len: usize, sr: f64) {
     let (l, r) = unsafe { std::mem::take(&mut SAMPLE) };
+    let q = unsafe { std::mem::take(&mut ONSETS) };
+    let ons = q.chunks_exact(3).map(|c| cogs_dsp::onset::Onset { t: c[0], strength: c[1] as f32, hf: c[2] as f32 }).collect();
     let name = unsafe { String::from_utf8_lossy(&INBOX[..name_len.min(INBOX.len())]).into_owned() };
-    side().sh.add_sample(&name, cogs_dsp::Sample { l, r, sr });
+    side().sh.add_sample_with(&name, cogs_dsp::Sample { l, r, sr }, ons);
 }

@@ -14,6 +14,7 @@
 
 use crate::wave::Aux;
 use crate::{Sends, BLOCK, FIELD_SLOTS};
+use crate::keylock::Keylock;
 use std::sync::Arc;
 
 /// A sample in memory, de-interleaved, at its own rate.
@@ -32,11 +33,14 @@ pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub 
     /// the DJ filter (-1 low-pass .. 0 off .. 1 high-pass) and its resonance (0 .. 1)
     pub filter: f32, pub res: f32,
     /// the isolator's band gains, linear: under 250 Hz, between, over 2.5 kHz (0 kills the band)
-    pub eq: [f32; 3] }
+    pub eq: [f32; 3],
+    /// keylock: the sound keeps its pitch (the sample's own, or `pitch`) whatever the disc's speed; and the sample's
+    /// attacks (`onset::detect`, off the audio thread), which keylock keeps crisp
+    pub keylock: bool, pub onsets: Option<Arc<Vec<crate::onset::Onset>>> }
 impl DeckSet {
     /// A deck playing `sample`'s loop from `start`, `len` long, nothing else set.
     pub fn plain(sample: Arc<Sample>, start: f64, len: f64) -> DeckSet {
-        DeckSet { sample, start, len, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }
+        DeckSet { sample, start, len, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3], keylock: false, onsets: None }
     }
 }
 
@@ -137,6 +141,8 @@ struct Deck {
     /// the isolator's two splits and the DJ filter, each a state-variable filter per channel; the filter's knob as
     /// it glides
     eq_f: [[Svf; 6]; 2], eq_mix: f64, flt: [Svf; 2], flt_x: f64,
+    /// keylock's stretcher (from the pool, while the deck lives) and its share (0 plain .. 1)
+    kl: Option<Box<Keylock>>, kl_mix: f64,
 }
 
 /// A state-variable filter (trapezoidal, so it can be swept freely): its two integrators.
@@ -180,11 +186,16 @@ pub struct Decks {
     follow: f64,
     /// replaced samples, kept so their memory is not freed on the audio thread
     pub(crate) retired: Vec<Arc<Sample>>,
+    /// keylock stretchers, made with the engine, lent to decks as they come
+    kl_pool: Vec<Box<Keylock>>,
 }
+/// How many decks can be keylocked at once (each stretcher holds about 120 KB).
+const KEYLOCKS: usize = 12;
 
 impl Decks {
     pub fn new(fs: f64, max: usize) -> Self {
-        Decks { fs, decks: Vec::with_capacity(max), follow: 1. - (-1. / (0.004 * fs)).exp(), retired: Vec::with_capacity(32) }
+        let kl_pool = (0..KEYLOCKS).map(|i| Box::new(Keylock::new(fs, i as f64 / KEYLOCKS as f64))).collect();
+        Decks { fs, decks: Vec::with_capacity(max), follow: 1. - (-1. / (0.004 * fs)).exp(), retired: Vec::with_capacity(32), kl_pool }
     }
     /// A deck's playhead (loop turns, unwrapped), for tests.
     pub fn phase(&self, part: u32) -> Option<f64> { self.decks.iter().find(|d| d.part == part).map(|d| d.ph) }
@@ -195,7 +206,8 @@ impl Decks {
     fn slot(&mut self, part: u32) -> Option<&mut Deck> {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
         if self.decks.len() == self.decks.capacity() { return None }
-        self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
+        let kl = self.kl_pool.pop();
+        self.decks.push(Deck { kl, kl_mix: 0., part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
             touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0. });
         self.decks.last_mut()
     }
@@ -230,7 +242,11 @@ impl Decks {
         if let Some(d) = self.slot(part) { d.sends = sends }
     }
     pub fn remove(&mut self, part: u32) {
-        if let Some(i) = self.decks.iter().position(|d| d.part == part) { let d = self.decks.swap_remove(i); self.retire(d.set) }
+        if let Some(i) = self.decks.iter().position(|d| d.part == part) {
+            let mut d = self.decks.swap_remove(i);
+            if let Some(k) = d.kl.take() { self.kl_pool.push(k) }
+            self.retire(d.set)
+        }
     }
     pub fn panic(&mut self) { for d in &mut self.decks { d.prog = None; d.gate = 0.; d.held = 0.; d.touching = false; d.t_len = 0; d.seg = None; d.lvl = 0. } }
 
@@ -281,7 +297,12 @@ impl Decks {
                 let u = d.ph - d.ph.floor();
                 let at = start + u * len;
                 // re-pitched only near the train's own speed, with no hand on it: a scratch is heard as it is cut
-                let want_shift = shift && !d.touching && r * r_n > 0. && (0.5..2.).contains(&(r / r_n));
+                let near_train = !d.touching && r * r_n > 0. && (0.5..2.).contains(&(r / r_n));
+                // keylocked: stretched to the stylus's speed at the pitch's own, near the train's speed and forwards;
+                // at exactly the pitch's speed a plain read is already right
+                let kl_on = set.keylock && d.kl.is_some();
+                let want_kl = kl_on && near_train && r > STOPPED && (r - ratio).abs() > 1e-4 * ratio;
+                let want_shift = shift && near_train && !kl_on;
                 let was_off = d.shift_mix == 0.;
                 d.shift_mix += ((want_shift as u8 as f64) - d.shift_mix) * xf_a;
                 if !want_shift && d.shift_mix < 1e-4 { d.shift_mix = 0. }
@@ -289,8 +310,21 @@ impl Decks {
                 if want_shift && was_off { d.anchor = [d.ph; 2]; d.off = [0.; 2]; d.g = [0., 0.5] }
                 let q_src = smp.sr / fs;
                 let rq = r * q_src;
-                let plain = if d.shift_mix < 1. { read_loop(smp, mips, rq, start, len, xf, d.ph) } else { (0., 0.) };
-                let (l, r_ch) = if d.shift_mix == 0. { plain } else {
+                let kl_was_off = d.kl_mix == 0.;
+                d.kl_mix += ((want_kl as u8 as f64) - d.kl_mix) * xf_a;
+                if !want_kl && d.kl_mix < 1e-4 { d.kl_mix = 0. }
+                if want_kl && d.kl_mix > 1. - 1e-4 { d.kl_mix = 1. }
+                let keyed = if d.kl_mix > 0. {
+                    let k = d.kl.as_mut().expect("keylock mix without a stretcher");
+                    if kl_was_off { k.reset() }
+                    // the grain's read: the pitch's ratio of the sample's own rate, in loop turns per output frame
+                    let st = ratio * q_src / (smp.sr * len);
+                    let ons: &[crate::onset::Onset] = set.onsets.as_deref().map_or(&[], |v| v.as_slice());
+                    let rd = |ph: f64| read_loop(smp, mips, ratio * q_src, start, len, xf, ph);
+                    Some(k.tick(d.ph, v / fs, st, start, len, ons, &rd))
+                } else { None };
+                let plain = if d.shift_mix < 1. && d.kl_mix < 1. { read_loop(smp, mips, rq, start, len, xf, d.ph) } else { (0., 0.) };
+                let (l, r_ch) = if d.kl_mix == 1. { (0., 0.) } else if d.shift_mix == 0. { plain } else {
                     // re-pitched: each grain reads on from its anchor at the ratio times the stylus's travel since;
                     // a raised cosine each, half a grain apart, so the two always sum to one
                     let (mut l, mut r) = (0., 0.);
@@ -312,10 +346,21 @@ impl Decks {
                     let m = d.shift_mix;
                     (l * m + plain.0 * (1. - m), r * m + plain.1 * (1. - m))
                 };
+                // into and out of keylock: the two sounds at different pitches are unrelated, so an equal-power fade;
+                // at nearly the same pitch they line up, so a straight one (no bump in level)
+                let (l, r_ch) = match keyed {
+                    None => (l, r_ch),
+                    Some(k) if d.kl_mix == 1. => k,
+                    Some(k) => {
+                        let m = d.kl_mix;
+                        let (a, b) = if (r - ratio).abs() > 0.02 { ((m * std::f64::consts::FRAC_PI_2).sin(), (m * std::f64::consts::FRAC_PI_2).cos()) } else { (m, 1. - m) };
+                        (k.0 * a + l * b, k.1 * a + r_ch * b)
+                    }
+                };
                 // slower than as recorded: low-passed at what the slowed sample still holds, so the interpolator's
                 // images above it (grit on a slow drag) are not heard; at speed the cutoff sits near the top and is inaudible
                 if d.lp_n == 0 {
-                    let q_eff = rq.abs() * if d.shift_mix > 0.5 { ratio } else { 1. };
+                    let q_eff = if d.kl_mix > 0.5 { ratio * q_src } else { rq.abs() * if d.shift_mix > 0.5 { ratio } else { 1. } };
                     // a 4-pole Butterworth: two 2-pole sections, damped 0.765 and 1.848
                     let fc = (0.42 * q_eff * fs).clamp(30., 0.45 * fs);
                     let g = (std::f64::consts::PI * fc / fs).tan();

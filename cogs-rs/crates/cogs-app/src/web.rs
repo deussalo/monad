@@ -47,11 +47,13 @@ extern "C" {
     fn js_sample_done() -> Option<String>;
 }
 
-/// A decoded sample's transients (seconds), for the page to send back with its peaks.
+/// A decoded sample's transients, four numbers each: where a loop snaps (seconds, for the page to send back with its
+/// peaks), then the attack's start, strength and high-band rise (for the worklet, with the sound, for keylock).
 #[wasm_bindgen]
 pub fn onsets(l: &[f32], r: &[f32], sr: f64) -> Vec<f64> {
     let s = cogs_dsp::Sample { l: l.to_vec(), r: r.to_vec(), sr };
-    cogs_dsp::onset::detect(&s).into_iter().map(|o| ((o.t - cogs_dsp::onset::LEAD).max(0.0) * 1e5).round() / 1e5).collect()
+    cogs_dsp::onset::detect(&s).into_iter()
+        .flat_map(|o| [((o.t - cogs_dsp::onset::LEAD).max(0.0) * 1e5).round() / 1e5, o.t, o.strength as f64, o.hf as f64]).collect()
 }
 
 /// Start the app in the canvas with this id.

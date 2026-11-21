@@ -13,6 +13,9 @@ class CogsProcessor extends AudioWorkletProcessor {
       if (b && b.l instanceof Float32Array) {
         const n = b.l.length, pl = x.cogs_sample_alloc(n), pr = x.cogs_sample_right();
         new Float32Array(x.memory.buffer, pl, n).set(b.l); new Float32Array(x.memory.buffer, pr, n).set(b.r);
+        // its attacks, found on the page (start, strength, high-band rise each), so the audio thread need not
+        const m = b.ons ? b.ons.length / 3 : 0;
+        if (m > 0) new Float64Array(x.memory.buffer, x.cogs_onsets_alloc(m), 3 * m).set(b.ons);
         const q = x.cogs_inbox(b.name.length); new Uint8Array(x.memory.buffer, q, b.name.length).set(b.name); x.cogs_sample_add(b.name.length, b.sr);
         return;
       }

@@ -15,9 +15,11 @@
 use crate::deck::Sample;
 use realfft::RealFftPlanner;
 
-/// An attack: where it starts (seconds) and how strong it is (the onset function's rise over its local mean).
+/// An attack: where it starts (seconds), how strong it is (the onset function's rise over its local mean), and how
+/// much its sound above 1.5 kHz rises there (nepers: ln of the energy's rise over two 5 ms steps), which tells a hit
+/// or a consonant (several) from a note change or a chord's beating (under one).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Onset { pub t: f64, pub strength: f32 }
+pub struct Onset { pub t: f64, pub strength: f32, pub hf: f32 }
 
 /// How far before an onset a loop start snaps (seconds): the seam crossfades material from before the start, so a
 /// little lead keeps the whole attack.
@@ -150,6 +152,27 @@ fn refine(x: &[f32], sr: f64, t: f64, lo: usize) -> usize {
     on
 }
 
+/// The rise above 1.5 kHz at sample i: the high band's energy in three 5 ms steps (the one before i and two after),
+/// each step's rise in nepers summed.
+fn hf_rise(x: &[f32], sr: f64, i: usize) -> f32 {
+    let w = ((0.005 * sr) as usize).max(16);
+    if i < 2 * w || i + 2 * w > x.len() { return 0. }
+    let a = (-std::f64::consts::TAU * 1500. / sr).exp();
+    // a one-pole low-pass run in from a little before, the high band what it leaves
+    let mut lp = 0f64;
+    let mut e = [0f64; 3];
+    for j in i - 2 * w..i + 2 * w {
+        let v = x[j] as f64;
+        lp = v + (lp - v) * a;
+        if j < i - w { continue }
+        let b = (j + w - i) / w;
+        let hp = v - lp;
+        e[b.min(2)] += hp * hp;
+    }
+    let l = e.map(|v| (v / w as f64 + 1e-10).ln());
+    ((l[1] - l[0]).max(0.) + (l[2] - l[1]).max(0.)) as f32
+}
+
 pub fn detect(s: &Sample) -> Vec<Onset> {
     let n = s.l.len().min(s.r.len());
     if n < N_FFT || s.sr <= 0. { return Vec::new() }
@@ -163,7 +186,7 @@ pub fn detect(s: &Sample) -> Vec<Onset> {
         // the hard cut at a sample's end splatters like an attack; nothing starts that late anyway
         if i + (0.03 * sr) as usize >= n { continue }
         lo = i + (0.005 * sr) as usize;
-        out.push(Onset { t: i as f64 / sr, strength: st });
+        out.push(Onset { t: i as f64 / sr, strength: st, hf: hf_rise(&x, sr, i) });
     }
     out
 }

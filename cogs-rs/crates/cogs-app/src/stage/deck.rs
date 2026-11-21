@@ -14,7 +14,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>>, /** where its transients start (seconds) */ pub onsets: Arc<Vec<f64>> }
 impl Peaks {
-    pub fn of(s: &cogs_dsp::Sample) -> Peaks {
+    pub fn of(s: &cogs_dsp::Sample) -> Peaks { Self::with_onsets(s, &cogs_dsp::onset::detect(s)) }
+    /// As `of`, with the sample's transients already found.
+    pub fn with_onsets(s: &cogs_dsp::Sample, ons: &[cogs_dsp::onset::Onset]) -> Peaks {
         const N: usize = 4096;
         let n = s.l.len().max(1);
         let mut bins = vec![0f32; N.min(n)];
@@ -23,7 +25,7 @@ impl Peaks {
             let b = i * k / n;
             bins[b] = bins[b].max(l.abs()).max(r.abs());
         }
-        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(cogs_dsp::onset::detect(s).into_iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()) }
+        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(ons.iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()) }
     }
     /// The transient nearest t (seconds), if the sample has any.
     pub fn nearest_onset(&self, t: f64) -> Option<f64> {
@@ -376,6 +378,8 @@ impl Stage {
                 // turned on: onto the transient nearest where it is
                 if d.snap { if let Some(t) = pk.as_ref().and_then(|p| p.nearest_onset(d.start)) { d.start = t.min((secs - d.len).max(0.0)) } }
             }
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new("key").selected(d.keylock).min_size(vec2(56.0, 36.0))).on_hover_text("keylock: the pitch stays put whatever the disc's speed").clicked() { d.keylock = !d.keylock }
             ui.add_space(8.0);
             if ui.add_enabled(turn > 0.0, egui::Button::new("loop = one turn").min_size(vec2(0.0, 36.0))).clicked() {
                 d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
