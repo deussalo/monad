@@ -58,7 +58,7 @@ pub extern "system" fn Java_help_techmate_cogs_Native_fileText(mut env: JNIEnv, 
 /// A file of the samples folder, read for a turntable: decoded here, on the thread that read it, into the session's
 /// samples; the UI is told (its picture, or why not) through `ui::SAMPLE_IN`.
 #[no_mangle]
-pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEnv, _c: JClass, name: JString, bytes: jni::objects::JByteArray, error: JString) {
+pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEnv, _c: JClass, name: JString, bytes: jni::objects::JByteArray, error: JString) -> jboolean {
     let get = |env: &mut JNIEnv, s: &JString| if s.is_null() { None } else { env.get_string(s).ok().map(String::from) };
     let (n, e) = (get(&mut env, &name).unwrap_or_default(), get(&mut env, &error));
     let data = if bytes.is_null() { None } else { env.convert_byte_array(&bytes).ok() };
@@ -72,7 +72,8 @@ pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEn
                     sh.add_sample(&n, s);
                     Ok(p)
                 }
-                (Err(e), _) => Err(e),
+                // what this cannot decode (Opus, HE-AAC) the phone's own decoders are asked next: say so
+                (Err(e), _) => { log::info!("sample {n}: {e}; trying the phone's decoder"); return 0 }
                 (_, None) => Err("the sound is not running".into()),
             }
         }
@@ -80,6 +81,53 @@ pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEn
         _ => Err("could not read the file".into()),
     };
     if let Ok(mut f) = ui::SAMPLE_IN.lock() { f.push((n, r)) }
+    1
+}
+
+/// A sample the phone's own decoder (MediaCodec) is turning into 16-bit PCM, arriving in chunks: its name, rate,
+/// channels, and the two channels so far.
+static PCM: Mutex<Option<(String, f64, usize, Vec<f32>, Vec<f32>)>> = Mutex::new(None);
+#[no_mangle]
+pub extern "system" fn Java_help_techmate_cogs_Native_pcmBegin(mut env: JNIEnv, _c: JClass, name: JString, rate: jint, channels: jint) {
+    let n: String = env.get_string(&name).map(String::from).unwrap_or_default();
+    if let Ok(mut p) = PCM.lock() { *p = Some((n, rate.max(1) as f64, channels.max(1) as usize, Vec::new(), Vec::new())) }
+}
+/// More interleaved frames; false once the sample is as long as a sample may be (stop decoding).
+#[no_mangle]
+pub extern "system" fn Java_help_techmate_cogs_Native_pcmChunk(env: JNIEnv, _c: JClass, data: jni::objects::JShortArray, len: jint) -> jboolean {
+    let Ok(mut g) = PCM.lock() else { return 0 };
+    let Some((_, sr, ch, l, r)) = g.as_mut() else { return 0 };
+    let mut buf = vec![0i16; len.max(0) as usize];
+    if env.get_short_array_region(&data, 0, &mut buf).is_err() { return 0 }
+    let max = (crate::sample::MAX_SECS * *sr) as usize;
+    for f in buf.chunks_exact(*ch) {
+        if l.len() >= max { return 0 }
+        l.push(f[0] as f32 / 32768.);
+        r.push(if *ch > 1 { f[1] } else { f[0] } as f32 / 32768.);
+    }
+    1
+}
+/// The decode is over: keep the sample, or say why there is none.
+#[no_mangle]
+pub extern "system" fn Java_help_techmate_cogs_Native_pcmEnd(mut env: JNIEnv, _c: JClass, error: JString) {
+    let err: Option<String> = if error.is_null() { None } else { env.get_string(&error).ok().map(String::from) };
+    let Some((n, sr, _, mut l, mut r)) = PCM.lock().ok().and_then(|mut p| p.take()) else { return };
+    let res = match err {
+        Some(e) => Err(e),
+        None if l.is_empty() => Err("it decoded to nothing".into()),
+        None => match SHARED.lock().ok().and_then(|g| g.clone()) {
+            Some(sh) => {
+                l.shrink_to_fit(); r.shrink_to_fit();
+                let s = cogs_dsp::Sample { l, r, sr };
+                log::info!("sample {n} (phone decoder): {:.1} s at {} Hz", s.secs(), s.sr);
+                let p = crate::stage::deck::Peaks::of(&s);
+                sh.add_sample(&n, s);
+                Ok(p)
+            }
+            None => Err("the sound is not running".into()),
+        },
+    };
+    if let Ok(mut f) = ui::SAMPLE_IN.lock() { f.push((n, res)) }
 }
 
 /// The samples folder's name (null: none chosen, or it can no longer be read) and its audio files, one per line.

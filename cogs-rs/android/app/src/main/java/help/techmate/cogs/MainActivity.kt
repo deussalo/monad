@@ -108,12 +108,72 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
     }
 
     // ---- the samples folder: chosen once (the grant kept across launches), listed, and read a file at a time ----
+    /** Decode with MediaExtractor and MediaCodec into 16-bit PCM, handed to Rust a buffer at a time. */
+    private fun decodeWithPhone(name: String, uri: android.net.Uri) {
+        val ex = android.media.MediaExtractor()
+        var codec: android.media.MediaCodec? = null
+        var begun = false
+        try {
+            ex.setDataSource(this, uri, null)
+            val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+                ?: throw Exception("no audio in it")
+            ex.selectTrack(track)
+            val fmt = ex.getTrackFormat(track)
+            val mime = fmt.getString(android.media.MediaFormat.KEY_MIME)!!
+            val c = android.media.MediaCodec.createDecoderByType(mime); codec = c
+            c.configure(fmt, null, null, 0)
+            c.start()
+            var rate = fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)
+            var ch = fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+            val info = android.media.MediaCodec.BufferInfo()
+            var inDone = false
+            var buf = ShortArray(0)
+            while (true) {
+                if (!inDone) {
+                    val i = c.dequeueInputBuffer(10000)
+                    if (i >= 0) {
+                        val n = ex.readSampleData(c.getInputBuffer(i)!!, 0)
+                        if (n < 0) { c.queueInputBuffer(i, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                        else { c.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                    }
+                }
+                val o = c.dequeueOutputBuffer(info, 10000)
+                if (o == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val of = c.outputFormat
+                    rate = of.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE); ch = of.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                    if (of.containsKey(android.media.MediaFormat.KEY_PCM_ENCODING) && of.getInteger(android.media.MediaFormat.KEY_PCM_ENCODING) != android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        throw Exception("the phone's decoder gives a PCM this can't take")
+                } else if (o >= 0) {
+                    if (!begun) { Native.pcmBegin(name, rate, ch); begun = true }
+                    if (info.size > 0) {
+                        val sb = c.getOutputBuffer(o)!!.order(java.nio.ByteOrder.nativeOrder()).asShortBuffer()
+                        val n = info.size / 2
+                        if (buf.size < n) buf = ShortArray(n)
+                        sb.get(buf, 0, n)
+                        if (!Native.pcmChunk(buf, n)) { c.releaseOutputBuffer(o, false); break }
+                    }
+                    c.releaseOutputBuffer(o, false)
+                    if (info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                }
+            }
+            if (!begun) Native.pcmBegin(name, rate, ch)
+            Native.pcmEnd(null)
+        } catch (e: Throwable) {
+            if (!begun) Native.pcmBegin(name, 48000, 2)
+            Native.pcmEnd("can't decode it: ${e.message}")
+        } finally {
+            try { codec?.stop() } catch (e: Throwable) {}
+            try { codec?.release() } catch (e: Throwable) {}
+            ex.release()
+        }
+    }
+
     private val prefs by lazy { getSharedPreferences("cogs", Context.MODE_PRIVATE) }
     /** One reader thread: tracks are tens of megabytes, and two at once could run out of memory. */
     private val sampleIo = java.util.concurrent.Executors.newSingleThreadExecutor()
     /** The folder's files by name: their document ids. */
     private val sampleIds = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private val audioExt = Regex(".*\\.(wav|wave|mp3|ogg|oga|flac|m4a|mp4|aac|aif|aiff|caf)$", RegexOption.IGNORE_CASE)
+    private val audioExt = Regex(".*\\.(wav|wave|mp3|ogg|oga|flac|opus|m4a|mp4|aac|aif|aiff|caf|webm|mka|3gp|amr)$", RegexOption.IGNORE_CASE)
 
     /** Called from Rust: choose the samples folder. */
     @Suppress("unused")
@@ -159,8 +219,11 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
                 if (sampleIds.isEmpty()) listSamplesNow()
                 val id = sampleIds[name] ?: throw Exception("not in the samples folder")
                 val uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                Native.sampleBytes(name, bytes, null)
+                var bytes: ByteArray? = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                val done = Native.sampleBytes(name, bytes, null)
+                bytes = null
+                // Opus, HE-AAC and the rest the app's decoder lacks: the phone's own
+                if (!done) decodeWithPhone(name, uri)
             } catch (e: Throwable) { Native.sampleBytes(name, null, "could not read: ${e.message}") }
         }
     }

@@ -15,7 +15,11 @@ object Native {
     /** The media output is Bluetooth (A2DP, LE audio, a hearing aid): no low-latency path there, so no trying for it. */
     @JvmStatic external fun route(bluetooth: Boolean)
     /** A file of the samples folder, read for a turntable: its name and bytes (null bytes: unreadable, with why). */
-    @JvmStatic external fun sampleBytes(name: String?, bytes: ByteArray?, error: String?)
+    @JvmStatic external fun sampleBytes(name: String?, bytes: ByteArray?, error: String?): Boolean
+    /** A sample from the phone's own decoder: its start, interleaved 16-bit frames (false: long enough, stop), its end. */
+    @JvmStatic external fun pcmBegin(name: String, rate: Int, channels: Int)
+    @JvmStatic external fun pcmChunk(data: ShortArray, len: Int): Boolean
+    @JvmStatic external fun pcmEnd(error: String?)
     /** The samples folder's name (null: none chosen, or no longer readable) and its audio files, one per line. */
     @JvmStatic external fun sampleList(folder: String?, names: String)
     /** A file the user picked to open, as text (null: cancelled or unreadable, with why). */
