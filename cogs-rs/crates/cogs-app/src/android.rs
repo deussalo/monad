@@ -201,6 +201,23 @@ fn android_main(app: AndroidApp) {
     if opts.bench { aaudio::bench() }
     if opts.probe { aaudio::probe("early", &opts) }
     let data = app.internal_data_path();
+    // a panic ends the app (panic = abort): say where in the log, and keep it for the next launch to show
+    if let Some(d) = data.clone() {
+        let file = d.join("crash.txt");
+        if let Ok(last) = std::fs::read_to_string(&file) {
+            log::warn!("the last run ended in a panic: {last}");
+            if let Ok(mut s) = status.lock() { *s = format!("Last run crashed: {}", last.lines().next().unwrap_or("")) }
+            let _ = std::fs::remove_file(&file);
+        }
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            let line = format!("{info} (thread {thread}, {})", env!("CARGO_PKG_VERSION"));
+            log::error!("panic: {line}");
+            let _ = std::fs::write(&file, &line);
+            prev(info);
+        }));
+    }
     // The world as it was left; the first launch (or a save that no longer loads) starts on the default world.
     let saved = data.as_ref().and_then(|d| std::fs::read_to_string(d.join("world.json")).ok()).and_then(|s| cogs_sim::World::from_str(&s).ok());
     // `world=N` in the launch options starts on a shipped world, for testing

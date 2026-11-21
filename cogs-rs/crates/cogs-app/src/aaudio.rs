@@ -586,7 +586,9 @@ fn open_fast(rate: i32, kick: bool, why: &str) -> Option<Stream> {
 
 /// Try the requests in order and keep the best grant, stopping at a good one. `rate`: insist on this rate.
 pub fn open_best(o: &Options, rate: Option<i32>) -> Option<Stream> {
-    let list: Vec<Spec> = match o.forced { Some(s) => vec![s], None => ORDER.to_vec() };
+    let stalls = STALLS.load(Relaxed);
+    let list: Vec<Spec> = match o.forced { Some(s) if stalls == 0 => vec![s], _ => ORDER.to_vec() };
+    let list: Vec<Spec> = list.into_iter().filter(|s| stalls == 0 || s.sharing != EXCLUSIVE).map(|s| if stalls >= 2 { Spec { perf: PERF_NONE, ..s } } else { s }).collect();
     // each trial is closed before the next, so that one held open cannot change what the next is granted
     let mut best: Option<(Spec, f64)> = None;
     for mut spec in list {
@@ -601,7 +603,7 @@ pub fn open_best(o: &Options, rate: Option<i32>) -> Option<Stream> {
             }
         }
     }
-    if o.fast && o.forced.is_none() && !o.nokick && o.delay_ms.is_none() {
+    if o.fast && o.forced.is_none() && !o.nokick && o.delay_ms.is_none() && stalls < 2 {
         if let Some(s) = open_fast(rate.unwrap_or(0), true, "launch") { return Some(s) }
     }
     let (spec, _) = best?;
@@ -645,6 +647,8 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
         let mut tries: Vec<f64> = o.delay_ms.iter().map(|d| *d as f64 / 1000.).chain([1., 2., 4., 8.].into_iter().filter(|x| *x >= earliest)).collect();
         tries.sort_by(f64::total_cmp); tries.dedup();
         let (mut reopen_at, mut settle_until) = (0f64, 0f64);
+        // the stall watchdog: the running stream's callback count, and when it last moved
+        let (mut cb_seen, mut cb_moved, mut cb_stream) = (0u64, 0f64, 0usize);
         // after a clean stretch the buffers come back down, a step at a time; a glitch soon after a step makes that the floor
         let mut tune = Tune::default();
         // out of sight and paused: the stream closed, everything idle
@@ -676,7 +680,19 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
                 parked = false; stopping = false; sh.idle.store(false, Relaxed); reopen_at = 0.;
                 log::info!("audio waking at {t:.2} s");
             }
-            if parked { continue }
+            if parked { cb_stream = 0; continue }
+            // started but silent, with no error: no callback for a second. Count it, and open another kind of stream.
+            if let Some(s) = running.as_ref() {
+                let (id, n) = (Arc::as_ptr(&s.stats) as usize, s.stats.callbacks.load(Relaxed));
+                if id != cb_stream || n != cb_seen { cb_stream = id; cb_seen = n; cb_moved = t }
+                else if t - cb_moved > STALL_AFTER && !s.stats.dead.load(Relaxed) {
+                    let k = STALLS.fetch_add(1, Relaxed) + 1;
+                    log::warn!("audio stream stalled at {t:.2} s (no callback for {:.1} s, stall {k}) on {}: reopening{}", t - cb_moved, s.info.line(),
+                        if k >= 2 { " without exclusive or fast streams" } else { " without exclusive streams" });
+                    s.stats.dead.store(true, Relaxed);
+                    reopen_at = 0.;
+                }
+            }
             // gone (headphones, Bluetooth, a route change), or never opened: open again, with the machine where it was
             if running.as_ref().map_or(true, |s| s.stats.dead.load(Relaxed)) {
                 if let Some(s) = running.take() { log::warn!("audio stream lost at {t:.2} s, reopening"); if let Some(l) = s.take_live() { live = Some(l) } }
@@ -697,7 +713,7 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
             cur.set_hold(holding);
             if holding != deep { deep = holding; if let Some((_, f, _)) = &worker { f.deep(holding, cur.info.rate) } }
             tune.step(t, cur, worker.as_ref().map(|w| (&*w.1, w.2)), holding);
-            if !o.fast || o.forced.is_some() || o.probe || cur.fast() || BLUETOOTH.load(Relaxed) { tries.clear(); continue }
+            if !o.fast || o.forced.is_some() || o.probe || cur.fast() || BLUETOOTH.load(Relaxed) || STALLS.load(Relaxed) >= 2 { tries.clear(); continue }
             if away || tries.first().is_none_or(|x| *x > t) { continue }
             tries.remove(0);
             let Some(mut next) = open_fast(cur.info.rate, !o.nokick, &format!("retry at {t:.2} s")) else { continue };
@@ -772,6 +788,12 @@ static RESUMED: AtomicBool = AtomicBool::new(false);
 /// Media goes out over Bluetooth. There is no low-latency path there, and every stream opened and closed (the launch
 /// trials, the fast-path retries and their deep-buffer kick) starts and suspends the link: the speaker clicks each time.
 static BLUETOOTH: AtomicBool = AtomicBool::new(false);
+/// Streams that went silent with no error (no callbacks), this run: after one, no exclusive (MMAP) stream is asked for;
+/// after two, no fast track either. A phone's audio service can leave such a stream wedged until it restarts, while
+/// ordinary shared streams still play.
+static STALLS: AtomicU32 = AtomicU32::new(0);
+/// How long a started stream may go without a callback before it counts as stalled (seconds).
+const STALL_AFTER: f64 = 1.0;
 pub fn route(bluetooth: bool) {
     if BLUETOOTH.swap(bluetooth, Relaxed) != bluetooth { log::info!("audio route: {}", if bluetooth { "Bluetooth" } else { "not Bluetooth" }) }
 }
