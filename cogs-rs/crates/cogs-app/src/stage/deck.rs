@@ -2,7 +2,6 @@
 //! samples folder as the stage knows it, and the deck sheet: the folder's files to choose from, the loop picked on the
 //! sample's waveform (the whole sample above, the loop close up below, its ends dragged), vinyl or hold, flip, level.
 
-use super::draw::*;
 use super::pen::*;
 use super::sheet::SheetKind;
 use super::*;

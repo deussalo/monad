@@ -185,7 +185,7 @@ struct GripState {
 /// A finger scratching a deck: which, the finger's last angle about the hub, how far it has turned, and the record's
 /// angle when it took hold.
 #[derive(Clone, Copy, Debug)]
-struct Hand { c: u32, at: f64, acc: f64, th0: f64 }
+struct Hand { c: u32, at: f64, acc: f64, th0: f64, t0: f64, far: f64 }
 
 /// The speed knob being scrubbed: a hand on a turntable, sprung toward the drag's speed.
 struct Spin {
@@ -223,7 +223,7 @@ pub struct Stage {
     spins: Vec<Spin>,
     /// Fingers on decks, scratching: each its own, beside whatever else the other fingers do.
     hands: BTreeMap<u64, Hand>,
-    /// Any deck's face scratches (not only a selected one's).
+    /// Any deck's face scratches (not only a selected one's); its label moves it.
     pub scratch_any: bool,
     /// The knob being turned: its cog and angle on screen.
     knob: Option<(u32, f64)>,
@@ -316,7 +316,7 @@ impl Stage {
     pub fn new() -> Stage {
         Stage {
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
-            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), scratch_any: false, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
+            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
@@ -799,7 +799,7 @@ impl Stage {
         });
         self.spins = spins;
     }
-    pub(crate) fn spin_of(&self, c: u32) -> Option<&Spin> {
+    pub(super) fn spin_of(&self, c: u32) -> Option<&Spin> {
         self.spins.iter().find(|p| p.c == c)
     }
     fn spin_mut(&mut self, c: u32) -> Option<&mut Spin> {
@@ -839,6 +839,11 @@ impl Stage {
         let rs = c.radius() * w.s.zoom;
         let cd = dist(self.to_screen(w, c.x, c.y), s);
         if cd <= 22f64.max(rs * 0.3) || cd > rs { return None }
+        // the selected plate's speed knob is the knob's
+        if self.knob_cog(w) == Some(c.id) {
+            let (k, _) = self.knob_at(w, c.id, -std::f64::consts::FRAC_PI_2);
+            if dist(s, k) < 26.0 { return None }
+        }
         if !self.scratch_any && !self.is_sel(Sel::Cog(c.id)) && !self.group.contains(&Sel::Cog(c.id)) { return None }
         Some(c.id)
     }
@@ -847,7 +852,7 @@ impl Stage {
         let k = { let cg = &w.cogs[ci]; self.to_screen(w, cg.x, cg.y) };
         let at = (s.1 - k.1).atan2(s.0 - k.0);
         self.hold_spin(w, c);
-        self.hands.insert(id, Hand { c, at, acc: 0.0, th0: w.render_th(ci) });
+        self.hands.insert(id, Hand { c, at, acc: 0.0, th0: w.render_th(ci), t0: self.now, far: 0.0 });
         self.buzz(6);
     }
     fn hand_move(&mut self, w: &mut World, id: u64, s: (f64, f64)) {
@@ -859,14 +864,19 @@ impl Stage {
         let a = (s.1 - k.1).atan2(s.0 - k.0);
         h.acc += wrap_pi(a - h.at);
         h.at = a;
+        h.far = h.far.max(h.acc.abs());
         let (c, acc, th0) = (h.c, h.acc, h.th0);
         self.spin_sample(c, acc);
         // the record is where the finger has it, not only as fast
         w.set_phase(ci, cogs_sim::wrap(th0 + acc));
     }
+    /// A finger off a deck: the record springs back to its train's speed. A tap (hardly turned, quickly) selects it.
     fn hand_up(&mut self, id: u64) {
         if let Some(h) = self.hands.remove(&id) {
             self.let_go(h.c);
+            if h.far < 0.05 && self.now - h.t0 < 0.35 {
+                self.select(Some(Sel::Cog(h.c)));
+            }
         }
     }
 
