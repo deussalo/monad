@@ -109,9 +109,12 @@
         const l = ab.getChannelData(0).slice(0, n), r = (ab.numberOfChannels > 1 ? ab.getChannelData(1) : ab.getChannelData(0)).slice(0, n);
         const K = Math.min(4096, n || 1), bins = new Array(K).fill(0);
         for (let i = 0; i < n; i++) { const b = Math.floor(i * K / n), v = Math.max(Math.abs(l[i]), Math.abs(r[i])); if (v > bins[b]) bins[b] = v; }
+        // its transients, before the sound is handed to the worklet (which may take the buffers)
+        let onsets = [];
+        try { onsets = Array.from(wasm_bindgen.onsets(l, r, ab.sampleRate)); } catch (e) { console.warn('onsets', e); }
         this.smp.pend.push({ name: enc.encode(name), sr: ab.sampleRate, l, r });
         this.flushSamples();
-        this.smp.done.push(JSON.stringify({ name, secs: n / ab.sampleRate, bins: bins.map(v => +v.toFixed(3)) }));
+        this.smp.done.push(JSON.stringify({ name, secs: n / ab.sampleRate, bins: bins.map(v => +v.toFixed(3)), onsets }));
       } catch (err) { fail('can\'t read it: ' + (err && err.message || err)); }
     },
     flushSamples() {

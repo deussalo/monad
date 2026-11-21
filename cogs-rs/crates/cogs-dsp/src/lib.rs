@@ -23,6 +23,7 @@ pub mod drums;
 pub mod fields;
 pub mod master;
 pub mod deck;
+pub mod onset;
 
 pub use climax::{ClimaxParams, CLIMAX_DEFAULT, CLIMAX_DEFS};
 pub use drums::{DrumKind, DrumVoice};

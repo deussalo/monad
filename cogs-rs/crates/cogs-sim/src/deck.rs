@@ -39,6 +39,8 @@ pub struct Deck {
     pub filter: f64, pub res: f64,
     /// the three-band isolator: low (under 250 Hz), mid, high (over 2.5 kHz), in dB (EQ_MIN .. EQ_MAX), and each band's kill
     pub eq: [f64; 3], pub kill: [bool; 3],
+    /// the loop's start snaps to the sample's transients as it is placed on the waveform (a nudge still fine-tunes)
+    pub snap: bool,
 }
 /// At most this many cues on a deck.
 pub const CUES: usize = 8;
@@ -46,7 +48,7 @@ pub const EQ_MIN: f64 = -24.0;
 pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
     fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
-        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3] } }
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false } }
 }
 impl Deck {
     pub fn from_json(v: &Value) -> Deck {
@@ -76,6 +78,7 @@ impl Deck {
                 let a = v.get("kill").and_then(|x| x.as_array());
                 std::array::from_fn(|i| a.and_then(|a| a.get(i)).and_then(|x| x.as_bool()).unwrap_or(false))
             },
+            snap: v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false),
         }
     }
     pub fn to_json(&self) -> Value {
@@ -87,6 +90,7 @@ impl Deck {
             if self.res != 0.0 { o.insert("res".into(), json!(self.res)); }
             if self.eq != [0.0; 3] { o.insert("eq".into(), json!(self.eq)); }
             if self.kill != [false; 3] { o.insert("kill".into(), json!(self.kill)); }
+            if self.snap { o.insert("snap".into(), json!(true)); }
         }
         j
     }

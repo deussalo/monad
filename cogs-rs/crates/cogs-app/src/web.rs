@@ -47,6 +47,13 @@ extern "C" {
     fn js_sample_done() -> Option<String>;
 }
 
+/// A decoded sample's transients (seconds), for the page to send back with its peaks.
+#[wasm_bindgen]
+pub fn onsets(l: &[f32], r: &[f32], sr: f64) -> Vec<f64> {
+    let s = cogs_dsp::Sample { l: l.to_vec(), r: r.to_vec(), sr };
+    cogs_dsp::onset::detect(&s).into_iter().map(|o| (o.t * 1e5).round() / 1e5).collect()
+}
+
 /// Start the app in the canvas with this id.
 #[wasm_bindgen]
 pub fn start(canvas_id: String) {
@@ -213,6 +220,7 @@ impl WebApp {
                 None => Ok(crate::stage::deck::Peaks {
                     secs: v.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.),
                     bins: std::sync::Arc::new(v.get("bins").and_then(|b| b.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.) as f32).collect()).unwrap_or_default()),
+                    onsets: std::sync::Arc::new(v.get("onsets").and_then(|b| b.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default()),
                 }),
             };
             if let Some(m) = self.samples.loaded(name, r) { self.note = Some((m, now)) }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// A sample's loudness over time, for drawing: the peak of each of `bins` equal spans.
 #[derive(Clone, Debug)]
-pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>> }
+pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>>, /** where its transients start (seconds) */ pub onsets: Arc<Vec<f64>> }
 impl Peaks {
     pub fn of(s: &cogs_dsp::Sample) -> Peaks {
         const N: usize = 4096;
@@ -23,7 +23,11 @@ impl Peaks {
             let b = i * k / n;
             bins[b] = bins[b].max(l.abs()).max(r.abs());
         }
-        Peaks { secs: s.secs(), bins: Arc::new(bins) }
+        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(cogs_dsp::onset::detect(s).into_iter().map(|o| o.t).collect()) }
+    }
+    /// The transient nearest t (seconds), if the sample has any.
+    pub fn nearest_onset(&self, t: f64) -> Option<f64> {
+        self.onsets.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
     }
     /// The peak between two times in seconds (0 outside the sample).
     pub fn peak(&self, t0: f64, t1: f64) -> f32 {
@@ -242,6 +246,8 @@ impl Stage {
                         d.sample = f.clone();
                         d.start = 0.0;
                         load = Some(f.clone());
+                        // snapping: the loop starts on the sample's first transient, once it is known
+                        if d.snap { self.deck_autostart = Some((id, f.clone())) }
                     }
                 }
                 if lib.folder.is_some() && lib.files.is_empty() {
@@ -258,6 +264,14 @@ impl Stage {
         ui.add_space(6.0);
         let pk = lib.peaks.get(&d.sample).cloned();
         let secs = pk.as_ref().map_or(0.0, |p| p.secs);
+        if let (Some((c, name)), Some(p)) = (&self.deck_autostart, &pk) {
+            if *c == id && *name == d.sample {
+                if let Some(&t) = p.onsets.first() { d.start = t.min((secs - d.len).max(0.0)) }
+                self.deck_autostart = None;
+            }
+        }
+        // the transient nearest t, when snapping (else t itself)
+        let snap = |t: f64| if d.snap { pk.as_ref().and_then(|p| p.nearest_onset(t)).unwrap_or(t) } else { t };
         // the whole sample, the loop lit; then the loop close up, a loop's length each side
         let wd = ui.available_width();
         let (over, _) = ui.allocate_exact_size(vec2(wd, OVER_H), egui::Sense::hover());
@@ -292,6 +306,12 @@ impl Stage {
                     if r == detail { p.rect_filled(Rect::from_center_size(pos2(xx, if k == 0 { r.top() + 9.0 } else { r.bottom() - 9.0 }), vec2(12.0, 18.0)), 3.0, HOT); }
                 }
             }
+            // the transients: a tick each along the top
+            let (va, vb) = v;
+            for &t in pk.onsets.iter().filter(|t| **t >= va && **t <= vb) {
+                let xx = tx(t);
+                p.line_segment([pos2(xx, r.top()), pos2(xx, r.top() + if r == detail { 10.0 } else { 6.0 })], Stroke::new(1.0, if d.snap { HOT } else { DIM }));
+            }
             // where each stylus is now
             for &t in &heads {
                 let xx = tx(t);
@@ -313,8 +333,11 @@ impl Stage {
                         let t = tof(q.x);
                         let grab = 18.0 / r.width() as f64 * (v.1 - v.0);
                         let what = if !big && (t - d.start).abs() < grab { 0 } else if !big && (t - d.start - d.len).abs() < grab { 1 } else { 2 };
-                        // the whole sample: a press off the loop brings the loop there
-                        if big && (t < d.start || t > d.start + d.len) { d.start = (t - d.len / 2.0).clamp(0.0, (secs - d.len).max(0.0)) }
+                        // the whole sample: a press off the loop brings the loop there (snapping: starting on the
+                        // transient nearest the press)
+                        if big && (t < d.start || t > d.start + d.len) {
+                            d.start = if d.snap { snap(t) } else { t - d.len / 2.0 }.clamp(0.0, (secs - d.len).max(0.0))
+                        }
                         self.deck_drag = Some(DeckDrag { what, start0: d.start, len0: d.len, t0: t, view: v });
                         self.buzz(4);
                     }
@@ -326,9 +349,9 @@ impl Stage {
                         let dt = t - g.t0;
                         let end0 = g.start0 + g.len0;
                         match g.what {
-                            0 => { d.start = (g.start0 + dt).clamp(0.0, end0 - 0.02); d.len = end0 - d.start }
+                            0 => { d.start = snap(g.start0 + dt).clamp(0.0, end0 - 0.02); d.len = end0 - d.start }
                             1 => d.len = (g.len0 + dt).clamp(0.02, (secs - d.start).max(0.02)),
-                            _ => d.start = (g.start0 + dt).clamp(0.0, (secs - d.len).max(0.0)),
+                            _ => d.start = snap(g.start0 + dt).clamp(0.0, (secs - d.len).max(0.0)),
                         }
                     }
                 }
@@ -347,6 +370,12 @@ impl Stage {
             }
             ui.add_space(8.0);
             if ui.add(egui::Button::new("flip").selected(d.flip).min_size(vec2(56.0, 36.0))).clicked() { d.flip = !d.flip }
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new("snap").selected(d.snap).min_size(vec2(56.0, 36.0))).on_hover_text("the loop's start snaps to transients").clicked() {
+                d.snap = !d.snap;
+                // turned on: onto the transient nearest where it is
+                if d.snap { if let Some(t) = pk.as_ref().and_then(|p| p.nearest_onset(d.start)) { d.start = t.min((secs - d.len).max(0.0)) } }
+            }
             ui.add_space(8.0);
             if ui.add_enabled(turn > 0.0, egui::Button::new("loop = one turn").min_size(vec2(0.0, 36.0))).clicked() {
                 d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
