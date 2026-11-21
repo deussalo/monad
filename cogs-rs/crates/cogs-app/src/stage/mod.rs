@@ -785,11 +785,19 @@ impl Stage {
             p.t = t;
             let goal = if p.held { drag_rpm(p, t) } else { set_rpm(w, ci) };
             let w0 = if p.held { SPIN_HOLD } else { SPIN_FREE };
-            let n = (dt * 240.0).ceil().max(1.0) as usize;
-            let h = dt / n as f64;
-            for _ in 0..n {
-                p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
-                p.rpm += p.v * h;
+            if deck && !p.held {
+                // a record let go: the slipmat's friction is a steady pull, so it catches its platter in a straight
+                // ramp (DECK_CATCH from a standstill to the platter's speed), not a spring's ease
+                let a = goal.abs().max(10.0) / DECK_CATCH * dt;
+                p.rpm += (goal - p.rpm).clamp(-a, a);
+                p.v = 0.0;
+            } else {
+                let n = (dt * 240.0).ceil().max(1.0) as usize;
+                let h = dt / n as f64;
+                for _ in 0..n {
+                    p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
+                    p.rpm += p.v * h;
+                }
             }
             // a finger at rest on a record holds it still (a phone sends no moves for a finger that stops)
             if p.held && deck && p.samples.last().map_or(true, |s| t - s.0 > 0.03) { p.rpm = 0.0; p.v = 0.0 }
@@ -832,8 +840,15 @@ impl Stage {
         }
     }
     fn let_go(&mut self, c: u32) {
+        let now = self.now;
         if let Some(p) = self.spin_mut(c) {
             p.held = false;
+            // thrown as fast as the finger went over its last few ms (still: dropped at rest)
+            let (te, ae) = *p.samples.last().unwrap();
+            if now - te > 0.03 { p.rpm = 0.0 } else if let Some(&(t0, a0)) = p.samples.iter().rev().find(|s| te - s.0 >= 0.025) {
+                p.rpm = (ae - a0) / (te - t0) * 60.0 / TAU;
+            }
+            p.v = 0.0;
         }
     }
 
@@ -1207,6 +1222,8 @@ pub(crate) fn detent(w: &World, rpm: f64) -> f64 {
     let d = ds.iter().copied().fold(ds[0], |b, d| if (d / a).ln().abs() < (b / a).ln().abs() { d } else { b });
     if (d / a).ln().abs() < 1.06f64.ln() { rpm.signum() * d } else { rpm }
 }
+/// A record let go catches its platter in this long from a standstill (seconds): felt on a direct drive, by ear.
+const DECK_CATCH: f64 = 0.15;
 fn set_rpm(w: &World, c: usize) -> f64 {
     let cg = &w.cogs[c];
     match cg.driver {

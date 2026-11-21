@@ -113,7 +113,14 @@ impl World {
     /// reader on it hears that place a touch delay from now.
     pub fn deck_touch(&mut self, c: usize, a: f64, release: bool) {
         let Some(cg) = self.cogs.get(c) else { return };
-        let (id, dir, cx, cy, rad) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.x, cg.y, cg.radius());
+        let (id, dir, cx, cy, rad, w) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.x, cg.y, cg.radius(), cg.w);
+        if release {
+            // the audio reaches the finger's last place a touch delay from now, and runs on from there as thrown: the
+            // disc now is that far short of it, so its program, sent from here on, picks up where the audio is
+            let lead = self.clock.sim_t - self.clock.view;
+            let lead = if lead.is_finite() { lead } else { 0.0 };
+            self.set_phase(c, crate::wrap(a - w * (TOUCH_AHEAD + lead)));
+        }
         let t = self.clock.sim_t + TOUCH_AHEAD;
         for rd in &self.readers {
             if self.reader_deck(rd) != Some(c) { continue }
