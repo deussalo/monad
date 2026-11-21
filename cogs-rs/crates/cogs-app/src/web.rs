@@ -49,8 +49,11 @@ extern "C" {
 
 /// A decoded sample's transients, four numbers each: where a loop snaps (seconds, for the page to send back with its
 /// peaks), then the attack's start, strength and high-band rise (for the worklet, with the sound, for keylock).
+thread_local! { static FINE: std::cell::RefCell<std::collections::HashMap<String, (Vec<[i16; 2]>, f64)>> = Default::default(); }
+/// The sample's waveform close up is kept here under its name, for the deck sheet's zoomed strip.
 #[wasm_bindgen]
-pub fn onsets(l: &[f32], r: &[f32], sr: f64) -> Vec<f64> {
+pub fn onsets(name: String, l: &[f32], r: &[f32], sr: f64) -> Vec<f64> {
+    FINE.with(|f| { f.borrow_mut().insert(name, crate::stage::deck::fine_bins(l, r, sr)); });
     let s = cogs_dsp::Sample { l: l.to_vec(), r: r.to_vec(), sr };
     cogs_dsp::onset::detect(&s).into_iter()
         .flat_map(|o| [((o.t - cogs_dsp::onset::LEAD).max(0.0) * 1e5).round() / 1e5, o.t, o.strength as f64, o.hf as f64]).collect()
@@ -219,11 +222,12 @@ impl WebApp {
             let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let r = match v.get("err").and_then(|x| x.as_str()) {
                 Some(e) => Err(e.to_string()),
-                None => Ok(crate::stage::deck::Peaks {
+                None => Ok({ let (fine, fine_dt) = FINE.with(|f| f.borrow_mut().remove(&name)).unwrap_or((Vec::new(), 1.0)); crate::stage::deck::Peaks {
+                    fine: std::sync::Arc::new(fine), fine_dt,
                     secs: v.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.),
                     bins: std::sync::Arc::new(v.get("bins").and_then(|b| b.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.) as f32).collect()).unwrap_or_default()),
                     onsets: std::sync::Arc::new(v.get("onsets").and_then(|b| b.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default()),
-                }),
+                } }),
             };
             if let Some(m) = self.samples.loaded(name, r) { self.note = Some((m, now)) }
         }

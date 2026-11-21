@@ -113,7 +113,7 @@
         // (four numbers each: where a loop snaps, for the sheet; then start, strength and high-band rise, for keylock)
         let onsets = [], ons = new Float64Array(0);
         try {
-          const q = wasm_bindgen.onsets(l, r, ab.sampleRate);
+          const q = wasm_bindgen.onsets(name, l, r, ab.sampleRate);
           ons = new Float64Array(q.length / 4 * 3);
           for (let i = 0; i < q.length / 4; i++) { onsets.push(q[4 * i]); ons[3 * i] = q[4 * i + 1]; ons[3 * i + 1] = q[4 * i + 2]; ons[3 * i + 2] = q[4 * i + 3]; }
         } catch (e) { console.warn('onsets', e); }

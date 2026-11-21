@@ -12,7 +12,26 @@ use std::sync::Arc;
 
 /// A sample's loudness over time, for drawing: the peak of each of `bins` equal spans.
 #[derive(Clone, Debug)]
-pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>>, /** where its transients start (seconds) */ pub onsets: Arc<Vec<f64>> }
+pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>>, /** where its transients start (seconds) */ pub onsets: Arc<Vec<f64>>,
+    /// the waveform close up, for a zoomed strip: the mid's lowest and highest (signed, of i16::MAX) in each stretch of
+    /// `fine_dt` seconds (a few samples)
+    pub fine: Arc<Vec<[i16; 2]>>, pub fine_dt: f64 }
+/// The fine waveform: at most this many stretches (so a long song's costs a few MB), each at least FINE_MIN samples.
+const FINE_MAX: usize = 1 << 20;
+const FINE_MIN: usize = 1;
+/// A sample's waveform close up (`Peaks::fine`, `fine_dt`).
+pub fn fine_bins(l: &[f32], r: &[f32], sr: f64) -> (Vec<[i16; 2]>, f64) {
+    let n = l.len().min(r.len());
+    if n == 0 || sr <= 0.0 { return (Vec::new(), 1.0) }
+    let k = FINE_MIN.max(n.div_ceil(FINE_MAX));
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+    let v = (0..n.div_ceil(k)).map(|b| {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for i in b * k..((b + 1) * k).min(n) { let m = 0.5 * (l[i] + r[i]); lo = lo.min(m); hi = hi.max(m) }
+        [q(lo), q(hi)]
+    }).collect();
+    (v, k as f64 / sr)
+}
 impl Peaks {
     pub fn of(s: &cogs_dsp::Sample) -> Peaks { Self::with_onsets(s, &cogs_dsp::onset::detect(s)) }
     /// As `of`, with the sample's transients already found.
@@ -25,13 +44,25 @@ impl Peaks {
             let b = i * k / n;
             bins[b] = bins[b].max(l.abs()).max(r.abs());
         }
-        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(ons.iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()) }
+        let (fine, fine_dt) = fine_bins(&s.l, &s.r, s.sr);
+        Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(ons.iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()),
+            fine: Arc::new(fine), fine_dt }
     }
     /// The transient nearest t (seconds), if the sample has any.
     pub fn nearest_onset(&self, t: f64) -> Option<f64> {
         self.onsets.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
     }
     /// The peak between two times in seconds (0 outside the sample).
+    /// The waveform's lowest and highest (-1 .. 1) from t0 to t1, close up; None without the fine levels.
+    pub fn fine_range(&self, t0: f64, t1: f64) -> Option<(f32, f32)> {
+        let k = self.fine.len();
+        if k == 0 { return None }
+        let a = (t0 / self.fine_dt).floor().max(0.0) as usize;
+        let b = ((t1 / self.fine_dt).floor().max(0.0) as usize).max(a);
+        if a >= k { return Some((0.0, 0.0)) }
+        let (lo, hi) = self.fine[a..=b.min(k - 1)].iter().fold((i16::MAX, i16::MIN), |(lo, hi), m| (lo.min(m[0]), hi.max(m[1])));
+        Some((lo as f32 / i16::MAX as f32, hi as f32 / i16::MAX as f32))
+    }
     pub fn peak(&self, t0: f64, t1: f64) -> f32 {
         let k = self.bins.len();
         if k == 0 || self.secs <= 0.0 { return 0.0 }
@@ -279,7 +310,33 @@ impl Stage {
         let (over, _) = ui.allocate_exact_size(vec2(wd, OVER_H), egui::Sense::hover());
         ui.add_space(6.0);
         let (detail, _) = ui.allocate_exact_size(vec2(wd, DETAIL_H), egui::Sense::hover());
-        let view = self.deck_view.filter(|_| self.deck_drag.is_some()).unwrap_or_else(|| detail_view(&d, secs));
+        // a pinch (or ctrl + wheel) on the close-up zooms it about the fingers, and two fingers (or a sideways scroll)
+        // slide it; a double tap, or "fit", gives back the loop with its length each side
+        let zoom = self.deck_zoom.as_ref().filter(|z| z.0 == id && z.1 == d.sample).map(|z| (z.2, z.3));
+        let base = zoom.unwrap_or_else(|| detail_view(&d, secs));
+        if pk.is_some() && secs > 0.0 {
+            let (zd, multi, scroll, hover, touches) = ui.input(|i| (i.zoom_delta(), i.multi_touch(), i.smooth_scroll_delta, i.pointer.hover_pos(), i.any_touches()));
+            let pinch = multi.filter(|m| detail.contains(m.center_pos));
+            if !touches { self.deck_pinch = false }
+            let at = pinch.map(|m| m.center_pos).or(hover.filter(|q| detail.contains(*q)));
+            let slide = pinch.map_or(if hover.map_or(false, |q| detail.contains(q)) { scroll.x } else { 0.0 }, |m| m.translation_delta.x);
+            if let Some(q) = at.filter(|_| pinch.is_some() || (zd - 1.0).abs() > 1e-4 || slide != 0.0) {
+                if pinch.is_some() && !self.deck_pinch {
+                    // the second finger came: whatever the first began moving goes back
+                    if let Some(g) = self.deck_drag.take() { d.start = g.start0; d.len = g.len0 }
+                    self.deck_pinch = true;
+                }
+                let span = base.1 - base.0;
+                let ns = (span / zd as f64).clamp(ZOOM_MIN, secs.max(ZOOM_MIN) * 1.2);
+                let c = base.0 + ((q.x - detail.left()) / detail.width()) as f64 * span;
+                let mut a = c - (c - base.0) * ns / span - slide as f64 / detail.width() as f64 * ns;
+                a = a.clamp(-0.1 * ns, (secs - 0.9 * ns).max(-0.1 * ns));
+                self.deck_zoom = Some((id, d.sample.clone(), a, a + ns));
+                ui.ctx().request_repaint();
+            }
+        }
+        let base = self.deck_zoom.as_ref().filter(|z| z.0 == id && z.1 == d.sample).map_or(base, |z| (z.2, z.3));
+        let view = self.deck_view.filter(|_| self.deck_drag.is_some()).unwrap_or(base);
         self.deck_view = Some(view);
         let p = ui.painter().clone();
         let heads = if d.sample.is_empty() { Vec::new() } else { w.deck_playheads(ci) };
@@ -294,12 +351,27 @@ impl Stage {
             let (a, b) = (tx(d.start).max(r.left()), tx(d.start + d.len).min(r.right()));
             if b > a { p.rect_filled(Rect::from_min_max(pos2(a, r.top()), pos2(b, r.bottom())), 0.0, alpha(HOT, 0.16)); }
             let n = r.width().max(1.0) as usize;
+            // close up (a pixel finer than two of the overview's levels): the waveform itself, its lows and highs
+            let close = r == detail && !pk.fine.is_empty() && (v.1 - v.0) / (n as f64) < 2.0 * secs / pk.bins.len().max(1) as f64;
+            let mut was: Option<f32> = None;
             for i in 0..n {
                 let (t0, t1) = (v.0 + (v.1 - v.0) * i as f64 / n as f64, v.0 + (v.1 - v.0) * (i + 1) as f64 / n as f64);
-                let h = (pk.peak(t0, t1).min(1.0).sqrt() * r.height() * 0.46).max(0.5);
                 let xx = r.left() + i as f32 + 0.5;
                 let inside = t1 > d.start && t0 < d.start + d.len;
-                p.line_segment([pos2(xx, r.center().y - h), pos2(xx, r.center().y + h)], Stroke::new(1.0, if inside { READ } else { DIM }));
+                let col = Stroke::new(1.0, if inside { READ } else { DIM });
+                if close {
+                    if t1 < 0.0 || t0 > secs { continue }
+                    let (lo, hi) = pk.fine_range(t0, t1).unwrap_or((0.0, 0.0));
+                    // joined to the column before, so a line drawn wider than its samples stays one line
+                    let (lo, hi) = match was { Some(w) => (lo.min(w), hi.max(w)), None => (lo, hi) };
+                    was = Some(pk.fine_range(t1 - 1e-9, t1).map_or(0.0, |(a, b)| 0.5 * (a + b)));
+                    let k = r.height() * 0.46;
+                    let (y0, y1) = (r.center().y - hi * k, r.center().y - lo * k);
+                    p.line_segment([pos2(xx, y0.min(y1 - 1.0)), pos2(xx, y1)], col);
+                } else {
+                    let h = (pk.peak(t0, t1).min(1.0).sqrt() * r.height() * 0.46).max(0.5);
+                    p.line_segment([pos2(xx, r.center().y - h), pos2(xx, r.center().y + h)], col);
+                }
             }
             for (t, k) in [(d.start, 0), (d.start + d.len, 1)] {
                 let xx = tx(t);
@@ -322,12 +394,18 @@ impl Stage {
             if r == detail {
                 p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, fmt_t(v.0), FontId::proportional(10.0), DIM);
                 p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, fmt_t(v.1), FontId::proportional(10.0), DIM);
+                if zoom.is_some() || self.deck_zoom.as_ref().map_or(false, |z| z.0 == id) {
+                    p.text(pos2(r.center().x, r.top() + 2.0), Align2::CENTER_TOP, format!("{} shown · double-tap to fit", fmt_span(v.1 - v.0)), FontId::proportional(10.0), DIM);
+                }
             }
         }
         // fingers on the strips
         if pk.is_some() {
             for (r, big) in [(over, true), (detail, false)] {
-                let resp = ui.interact(r, ui.scope_id().with(("deck-strip", big)), egui::Sense::drag());
+                let resp = ui.interact(r, ui.scope_id().with(("deck-strip", big)), if big { egui::Sense::drag() } else { egui::Sense::click_and_drag() });
+                if !big && resp.double_clicked() { self.deck_zoom = None; self.deck_drag = None }
+                // two fingers on the close-up zoom it: no marker moves under them
+                if !big && self.deck_pinch { continue }
                 let v = if big { (0.0, secs) } else { view };
                 let tof = |x: f32| v.0 + ((x - r.left()) / r.width()) as f64 * (v.1 - v.0);
                 if resp.drag_started() {
@@ -431,6 +509,15 @@ impl Stage {
             ui.label("loop s");
             ui.add(egui::Slider::new(&mut d.len, 0.02..=top.min(60.0)).step_by(0.001).logarithmic(true).clamping(egui::SliderClamping::Edits));
             ui.end_row();
+            // the end nudged: the loop's length by a little, its start kept
+            ui.label(RichText::new("nudge end").color(DIM));
+            ui.horizontal(|ui| {
+                for (label, dt) in [("−10 ms", -0.01), ("−1 ms", -0.001), ("+1 ms", 0.001), ("+10 ms", 0.01)] {
+                    let to = (d.len + dt).clamp(0.02, if secs > 0.0 { (secs - d.start).max(0.02) } else { f64::MAX });
+                    if ui.add_enabled((to - d.len).abs() > 1e-9, egui::Button::new(label).min_size(vec2(54.0, 34.0))).clicked() { d.len = to; self.buzz(3) }
+                }
+            });
+            ui.end_row();
             ui.label("level");
             ui.add(egui::Slider::new(&mut d.level, 0.0..=1.5).step_by(0.01));
             ui.end_row();
@@ -478,6 +565,9 @@ fn detail_view(d: &Deck, secs: f64) -> (f64, f64) {
     let (a, b) = ((d.start - pad).max(0.0), (d.start + d.len + pad).min(secs.max(d.start + d.len)));
     if b - a < 1e-3 { (0.0, 1.0) } else { (a, b) }
 }
+/// The close-up's narrowest: a couple of milliseconds across the strip (a sample or so a point).
+const ZOOM_MIN: f64 = 0.002;
+fn fmt_span(s: f64) -> String { if s < 1.0 { format!("{:.1} ms", s * 1000.0) } else { fmt_t(s) } }
 fn fmt_hz(f: f64) -> String { if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0) } else { format!("{:.0} Hz", f) } }
 fn fmt_t(t: f64) -> String {
     if t >= 60.0 { format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0) } else { format!("{t:.2} s") }
