@@ -7,6 +7,10 @@
 //! The sim sends the disc's motion as a closed form (`DeckProg`: the loop phase at a frame and turns per second),
 //! again whenever it changes. Between sends the phase runs on by itself, so playback is exact to the frame; a new send
 //! is followed within a few ms rather than jumped to, so a finger's scrub is smooth.
+//!
+//! A deck can be re-pitched (`DeckSet::pitch`, semitones) without leaving the disc's time: two overlapping grains,
+//! each anchored where the stylus was when it began, read on from there at the pitch's ratio times the stylus's own
+//! motion, so a scrub or a slower motor still bends it, and the loop stays locked to the disc.
 
 use std::sync::Arc;
 
@@ -19,7 +23,7 @@ impl Sample {
 
 /// A deck's settings: which sample, the loop (seconds into it), how it stops, and its level and pan.
 #[derive(Clone, Debug)]
-pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub hold: bool, pub level: f32, pub pan: f32 }
+pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub hold: bool, pub level: f32, pub pan: f32, pub pitch: f32 }
 
 /// The disc's motion under the reader: the loop phase (turns; its fraction is where in the loop) at frame `f0`, and
 /// turns per second from there (negative: backwards).
@@ -42,7 +46,13 @@ struct Deck {
     dc: [f64; 2], dcx: [f64; 2],
     /// a jump (a cue, a new loop): the old place plays on, fading out over `JUMP` while the new one fades in
     was: f64, was_v: f64, fade: f64,
+    /// the pitch shifter's two grains: how far through each is (0..1), and where (loop turns, unwrapped) each began
+    g: [f64; 2], anchor: [f64; 2],
+    /// each grain's offset (loop turns) from its anchor, chosen as it begins so it lines up with the other grain
+    off: [f64; 2],
 }
+/// A pitch shifter's grain, in seconds: long enough for a bass note's period, short enough to follow a scratch.
+const GRAIN: f64 = 0.06;
 const JUMP: f64 = 0.004;
 /// How far off the program's phase must be, in seconds of the sample, to be a jump rather than a nudge to follow.
 const JUMP_AT: f64 = 0.03;
@@ -66,7 +76,7 @@ impl Decks {
     fn slot(&mut self, part: u32) -> Option<&mut Deck> {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
         if self.decks.len() == self.decks.capacity() { return None }
-        self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0. });
+        self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2] });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
@@ -95,23 +105,40 @@ impl Decks {
             // the crossfade at the loop's seam: 5 ms, at most a twentieth of the loop
             let xf = (0.005 / len).min(0.05);
             let rate_n = p.rate;
+            let ratio = 2f64.powf(set.pitch.clamp(-48., 48.) as f64 / 12.);
+            let shift = (ratio - 1.).abs() > 1e-6;
+            let gstep = 1. / (GRAIN * fs);
             for s in 0..n {
                 let f = (frame + s as u64) as f64;
                 let want = p.ph0 + p.rate * (f - p.f0) / fs;
-                if !d.started { d.ph = want; d.last = want; d.started = true }
-                else if ((want - d.ph) * len).abs() > JUMP_AT { d.was = d.ph; d.was_v = (d.ph - d.last) * fs; d.fade = 1.; d.ph = want; d.last = want - p.rate / fs }
+                if !d.started { d.ph = want; d.last = want; d.started = true; d.anchor = [want; 2]; d.off = [0.; 2] }
+                else if ((want - d.ph) * len).abs() > JUMP_AT { d.was = d.ph; d.was_v = (d.ph - d.last) * fs; d.fade = 1.; d.ph = want; d.last = want - p.rate / fs; d.anchor = [want; 2] }
                 else { d.ph += p.rate / fs + (want - d.ph) * k }
                 let v = (d.ph - d.last) * fs; d.last = d.ph;
                 // the stylus at the phase: its loop fraction, read with the seam crossfaded into what lies before the start
                 let u = d.ph - d.ph.floor();
                 let at = start + u * len;
-                let (mut l, mut r) = read(smp, at);
-                if u > 1. - xf {
-                    let w = (u - (1. - xf)) / xf;
-                    let (l2, r2) = read(smp, at - len);
-                    let (a, b) = ((w * std::f64::consts::FRAC_PI_2).cos(), (w * std::f64::consts::FRAC_PI_2).sin());
-                    l = l * a + l2 * b; r = r * a + r2 * b;
-                }
+                let (l, r) = if !shift { read_loop(smp, start, len, xf, d.ph) } else {
+                    // re-pitched: each grain reads on from its anchor at the ratio times the stylus's travel since;
+                    // a raised cosine each, half a grain apart, so the two always sum to one
+                    let (mut l, mut r) = (0., 0.);
+                    for i in 0..2 {
+                        d.g[i] += gstep;
+                        if d.g[i] >= 1. {
+                            d.g[i] -= 1.;
+                            d.anchor[i] = d.ph;
+                            // begin where the sound best continues the other grain, now at its loudest (WSOLA)
+                            let j = 1 - i;
+                            let qj = d.anchor[j] + d.off[j] + ratio * (d.ph - d.anchor[j]);
+                            let to_t = |q: f64| start + (q - q.floor()) * len;
+                            d.off[i] = best_offset(smp, to_t(d.ph), to_t(qj)) / len;
+                        }
+                        let w = 0.5 - 0.5 * (std::f64::consts::TAU * d.g[i]).cos();
+                        let (gl, gr) = read_loop(smp, start, len, xf, d.anchor[i] + d.off[i] + ratio * (d.ph - d.anchor[i]));
+                        l += gl * w; r += gr * w;
+                    }
+                    (l, r)
+                };
                 // stopped: vinyl fades to nothing, hold loops a slice from where it stopped at normal speed
                 let stopped = v.abs() < STOPPED && rate_n.abs() < STOPPED;
                 let g_t = (v.abs() / (STOPPED * 4.)).min(1.);
@@ -129,7 +156,7 @@ impl Decks {
                     d.held += ((if stopped { 1. } else { 0. }) - d.held) * gate_a;
                     if d.held > 1e-4 {
                         let slice = (len * HOLD_PART).max(0.03);
-                        d.hold_t += 1. / fs; if d.hold_t >= slice { d.hold_t -= slice }
+                        d.hold_t += ratio / fs; if d.hold_t >= slice { d.hold_t -= slice }
                         let (hl, hr) = read(smp, d.hold_at + d.hold_t);
                         // a short fade at the slice's ends, so the stutter does not click
                         let e = (d.hold_t / 0.003).min((slice - d.hold_t) / 0.003).min(1.);
@@ -142,6 +169,42 @@ impl Decks {
             }
         }
     }
+}
+
+/// The loop at phase `ph` (turns): its fraction of the way through, the seam crossfaded into what lies before the start.
+#[inline]
+/// How far from `t` (seconds, within ±SEARCH) the sample most resembles what lies from `t_ref` on: the shift that
+/// lets a new grain take over from the playing one in phase, so overlapping grains do not beat.
+fn best_offset(s: &Sample, t: f64, t_ref: f64) -> f64 {
+    const SEARCH: f64 = 0.012;
+    const WIN: f64 = 0.006;
+    let n = s.l.len() as i64;
+    let (w, r) = ((WIN * s.sr) as i64, (SEARCH * s.sr) as i64);
+    let (a0, b0) = ((t * s.sr) as i64, (t_ref * s.sr) as i64);
+    let at = |j: i64| if j >= 0 && j < n { (s.l[j as usize] + s.r[j as usize]) as f64 } else { 0. };
+    let score = |k: i64| {
+        let (mut xy, mut xx) = (0., 1e-9);
+        let mut j = 0; while j < w { let x = at(a0 + k + j); xy += x * at(b0 + j); xx += x * x; j += 2 }
+        xy / xx.sqrt()
+    };
+    // coarse, then fine about the best
+    let mut best = (0i64, f64::NEG_INFINITY);
+    let mut k = -r; while k <= r { let v = score(k); if v > best.1 { best = (k, v) } k += 4 }
+    let c = best.0;
+    for k in (c - 3)..=(c + 3) { let v = score(k); if v > best.1 { best = (k, v) } }
+    best.0 as f64 / s.sr
+}
+fn read_loop(smp: &Sample, start: f64, len: f64, xf: f64, ph: f64) -> (f64, f64) {
+    let u = ph - ph.floor();
+    let at = start + u * len;
+    let (mut l, mut r) = read(smp, at);
+    if u > 1. - xf {
+        let w = (u - (1. - xf)) / xf;
+        let (l2, r2) = read(smp, at - len);
+        let (a, b) = ((w * std::f64::consts::FRAC_PI_2).cos(), (w * std::f64::consts::FRAC_PI_2).sin());
+        l = l * a + l2 * b; r = r * a + r2 * b;
+    }
+    (l, r)
 }
 
 /// The sample at `t` seconds (cubic Hermite between frames); outside the sample, silence.

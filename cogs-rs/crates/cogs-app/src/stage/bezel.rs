@@ -221,6 +221,8 @@ pub fn get(w: &World, k: &Key) -> Val {
             Some(d) => match *key {
                 "hold" => num(d.hold as u8 as f64),
                 "flip" => num(d.flip as u8 as f64),
+                "oct" => num(d.oct),
+                "semi" => num(d.semi),
                 _ => num(d.level),
             },
             None => num(0.0),
@@ -371,6 +373,8 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                     match *key {
                         "hold" => d.hold = x != 0.0,
                         "flip" => d.flip = x != 0.0,
+                        "oct" => d.oct = x.round().clamp(-3.0, 3.0),
+                        "semi" => d.semi = x.round().clamp(-12.0, 12.0),
                         _ => d.level = x,
                     }
                     c.set_deck(&d);
@@ -735,6 +739,8 @@ impl Stage {
                 let sec = vec![
                     Sector::action("wave", "sample & loop".into(), Act::Deck),
                     Sector::num("level", "level", k("level"), 0.0, 1.5, 0.01),
+                    Sector::step("octave", "octave", k("oct"), -3.0, 3.0, Fmt::Plain),
+                    Sector::step("semi", "semitone", k("semi"), -12.0, 12.0, Fmt::Plain),
                     Sector::choice("hold", "hold", k("hold"), nums(&[0.0, 1.0]), Fmt::OnOff),
                     Sector::choice("flip", "flip", k("flip"), nums(&[0.0, 1.0]), Fmt::OnOff),
                 ];

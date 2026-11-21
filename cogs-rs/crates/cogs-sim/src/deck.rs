@@ -4,7 +4,8 @@
 //!
 //! The deck's settings live in its track's extra keys, under `deck`: `sample` (the file's name in the samples folder;
 //! the sound itself is never in the save), `start` and `len` (the loop, in seconds of the sample), `hold` (stopped, loop
-//! a slice rather than fall silent), `flip` (play forward when the disc turns backwards) and `level`.
+//! a slice rather than fall silent), `flip` (play forward when the disc turns backwards), `level`, and `oct` and `semi`
+//! (re-pitched by that many octaves and semitones, keeping the disc's time).
 
 use crate::model::*;
 use crate::world::World;
@@ -20,9 +21,9 @@ pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f6
 
 /// A deck disc's record.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Deck { pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub flip: bool, pub level: f64 }
+pub struct Deck { pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub flip: bool, pub level: f64, pub oct: f64, pub semi: f64 }
 impl Default for Deck {
-    fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8 } }
+    fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0 } }
 }
 impl Deck {
     pub fn from_json(v: &Value) -> Deck {
@@ -35,11 +36,15 @@ impl Deck {
             hold: v.get("hold").and_then(|x| x.as_bool()).unwrap_or(false),
             flip: v.get("flip").and_then(|x| x.as_bool()).unwrap_or(false),
             level: f("level", d.level).clamp(0.0, 1.5),
+            oct: f("oct", 0.0).round().clamp(-3.0, 3.0),
+            semi: f("semi", 0.0).round().clamp(-12.0, 12.0),
         }
     }
     pub fn to_json(&self) -> Value {
-        json!({"sample": self.sample, "start": self.start, "len": self.len, "hold": self.hold, "flip": self.flip, "level": self.level})
+        json!({"sample": self.sample, "start": self.start, "len": self.len, "hold": self.hold, "flip": self.flip, "level": self.level, "oct": self.oct, "semi": self.semi})
     }
+    /// The re-pitch in semitones.
+    pub fn pitch(&self) -> f64 { self.oct * 12.0 + self.semi }
     fn dir(&self) -> f64 { if self.flip { -1.0 } else { 1.0 } }
 }
 

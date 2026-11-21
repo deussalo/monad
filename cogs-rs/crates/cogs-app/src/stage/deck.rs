@@ -185,7 +185,7 @@ impl Stage {
         self.sheet = Some(super::sheet::Sheet::new(SheetKind::Deck));
     }
     /// The deck sheet's height under its grab.
-    pub(super) fn deck_sheet_h(&self) -> f64 { 430.0 }
+    pub(super) fn deck_sheet_h(&self) -> f64 { 474.0 }
 
     pub(super) fn show_deck(&mut self, ui: &mut egui::Ui, w: &mut World, top: f64, min: bool) {
         let Some(Sel::Cog(id)) = self.sel else { return };
@@ -323,6 +323,17 @@ impl Stage {
             if ui.add_enabled(turn > 0.0, egui::Button::new("loop = one turn").min_size(vec2(0.0, 36.0))).clicked() {
                 d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
             }
+        });
+        // the re-pitch: octaves and semitones, at once, keeping the disc's time
+        ui.horizontal_wrapped(|ui| {
+            for (label, v, lo, hi) in [("oct", &mut d.oct, -3.0, 3.0), ("semi", &mut d.semi, -12.0, 12.0)] {
+                ui.label(RichText::new(label).color(DIM));
+                if ui.add_enabled(*v > lo, egui::Button::new("−").min_size(vec2(40.0, 36.0))).clicked() { *v -= 1.0 }
+                ui.add_sized([34.0, 36.0], egui::Label::new(RichText::new(format!("{:+}", *v as i32)).size(15.0).color(if *v != 0.0 { HOT } else { FG })));
+                if ui.add_enabled(*v < hi, egui::Button::new("+").min_size(vec2(40.0, 36.0))).clicked() { *v += 1.0 }
+                ui.add_space(8.0);
+            }
+            if ui.add_enabled(d.oct != 0.0 || d.semi != 0.0, egui::Button::new("0").min_size(vec2(40.0, 36.0))).clicked() { d.oct = 0.0; d.semi = 0.0 }
         });
         egui::Grid::new("deck-rows").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             let top = if secs > 0.0 { secs } else { 600.0 };

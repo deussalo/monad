@@ -19,6 +19,15 @@ fn run(e: &mut Engine, secs: f64) -> Vec<f32> {
     out
 }
 fn hz(x: &[f32]) -> f64 { x.windows(2).filter(|p| (p[0] >= 0.) != (p[1] >= 0.)).count() as f64 / 2. / (x.len() as f64 / SR) }
+/// the strongest frequency (a Goertzel scan, to 0.5 Hz): what is heard, where grains' beating fools a crossing count
+fn peak_hz(x: &[f32]) -> f64 {
+    let x = &x[..x.len().min(24000)];
+    let pow = |f: f64| { let w = std::f64::consts::TAU * f / SR; let c = 2. * w.cos(); let (mut a, mut b) = (0., 0.);
+        for &v in x { let y = v as f64 + c * a - b; b = a; a = y; } a * a + b * b - c * a * b };
+    let mut best = (0., 0.);
+    let mut f = 60.; while f < 2000. { let p = pow(f); if p > best.1 { best = (f, p) } f += 0.5; }
+    best.0
+}
 fn rms(x: &[f32]) -> f64 { (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt() }
 /// the largest jump between samples, against what a 440 Hz sine at this level steps by
 fn worst_step(x: &[f32]) -> f64 { x.windows(2).map(|p| (p[1] - p[0]).abs() as f64).fold(0., f64::max) }
@@ -29,7 +38,7 @@ fn main() {
     for hold in [false, true] {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0 }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0, pitch: 0.0 }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
         let x = run(&mut e, 1.0);
@@ -64,6 +73,17 @@ fn main() {
         let tail = &x[24000..];
         if hold { check("stopped hold deck: keeps sounding", rms(tail) > 0.1 && (hz(tail) - 440.).abs() < 20., format!("rms {:.3}, {:.1} Hz", rms(tail), hz(tail))) }
         else { check("stopped vinyl deck: silent", rms(tail) < 1e-3, format!("rms {:.2e}", rms(tail))) }
+    }
+    // re-pitched: the same disc speed, the pitch moved by the semitones asked, at full speed and at half
+    for (semis, rate, want) in [(12.0f32, 0.5, 880.), (7.0, 0.5, 440. * 2f64.powf(7. / 12.)), (-12.0, 0.5, 220.), (-5.0, 0.25, 220. * 2f64.powf(-5. / 12.))] {
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: semis }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate }) });
+        let x = run(&mut e, 1.0);
+        let s = &x[4800..];
+        check(&format!("pitch {semis:+} st at {rate} turns/s"), (peak_hz(s) - want).abs() < want * 0.01 && rms(s) > 0.2, format!("{:.1} Hz (want {want:.1}), rms {:.3}", peak_hz(s), rms(s)));
     }
     if !ok { std::process::exit(1) }
     println!("all ok");
