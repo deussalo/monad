@@ -55,6 +55,28 @@ pub extern "system" fn Java_help_techmate_cogs_Native_fileText(mut env: JNIEnv, 
     if let Ok(mut f) = ui::FILE_IN.lock() { *f = Some(r) }
 }
 
+/// A picked audio file for a turntable: decoded here, on the thread that read it, into the session's samples; the UI
+/// is told its name (or why it failed) through `ui::SAMPLE_IN`.
+#[no_mangle]
+pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEnv, _c: JClass, name: JString, bytes: jni::objects::JByteArray, error: JString) {
+    let get = |env: &mut JNIEnv, s: &JString| if s.is_null() { None } else { env.get_string(s).ok().map(String::from) };
+    let (n, e) = (get(&mut env, &name), get(&mut env, &error));
+    let data = if bytes.is_null() { None } else { env.convert_byte_array(&bytes).ok() };
+    let r = match (n, data, e) {
+        (Some(n), Some(b), _) => {
+            let sh = SHARED.lock().ok().and_then(|g| g.clone());
+            match (crate::sample::decode(b, &n), sh) {
+                (Ok(s), Some(sh)) => { log::info!("sample {n}: {:.1} s at {} Hz", s.secs(), s.sr); sh.add_sample(&n, s); Ok(n) }
+                (Err(e), _) => Err(format!("{n}: {e}")),
+                (_, None) => Err("the sound is not running".into()),
+            }
+        }
+        (_, _, Some(e)) => Err(e),
+        _ => Err(String::new()),
+    };
+    if let Ok(mut f) = ui::SAMPLE_IN.lock() { *f = Some(r) }
+}
+
 /// Call a method on the activity from any thread.
 fn call_activity(vm: usize, act: usize, name: &str, sig: &str, args: &[jni::objects::JValue]) {
     let Ok(vm) = (unsafe { JavaVM::from_raw(vm as *mut _) }) else { return };
@@ -134,6 +156,7 @@ fn android_main(app: AndroidApp) {
     let connect = Box::new(move || call_activity(vm, act, "connectMidi", "()V", &[]));
     let leave: Box<dyn Fn()> = Box::new(move || call_activity(vm, act, "leaveApp", "()V", &[]));
     let open_file: Box<dyn Fn()> = Box::new(move || call_activity(vm, act, "openFile", "()V", &[]));
+    let open_sample: Box<dyn Fn()> = Box::new(move || call_activity(vm, act, "openSample", "()V", &[]));
     let save_file: Box<dyn Fn(&str, &str)> = Box::new(move |name, text| {
         let Ok(jvm) = (unsafe { JavaVM::from_raw(vm as *mut _) }) else { return };
         let Ok(mut env) = jvm.attach_current_thread() else { return };
@@ -143,7 +166,7 @@ fn android_main(app: AndroidApp) {
     });
     let sh_end = sh.clone();
     let opts = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
-    let _ = eframe::run_native("cogs", opts, Box::new(move |_cc| { let mut a = ui::App::new(sh, status, connect); a.data = data; a.open_file = Some(open_file); a.save_file = Some(save_file); a.leave = Some(leave); Ok(Box::new(a)) }));
+    let _ = eframe::run_native("cogs", opts, Box::new(move |_cc| { let mut a = ui::App::new(sh, status, connect); a.data = data; a.open_file = Some(open_file); a.open_sample = Some(open_sample); a.save_file = Some(save_file); a.leave = Some(leave); Ok(Box::new(a)) }));
     sh_end.running.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = audio.join();
 }

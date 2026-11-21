@@ -6,6 +6,7 @@ pub mod play;
 pub mod out;
 #[cfg(feature = "gui")]
 pub mod rec;
+pub mod sample;
 #[cfg(feature = "gui")]
 pub mod stage;
 #[cfg(feature = "gui")]

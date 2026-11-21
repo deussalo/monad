@@ -107,6 +107,13 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
         try { startActivityForResult(i, 10) } catch (e: Exception) { Native.fileText(null, "no file picker: ${e.message}") }
     }
 
+    /** Called from Rust: pick an audio file for a turntable; its bytes go back through Native.sampleBytes. */
+    @Suppress("unused")
+    fun openSample() = runOnUiThread {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
+        try { startActivityForResult(i, 12) } catch (e: Exception) { Native.sampleBytes(null, null, "no file picker: ${e.message}") }
+    }
+
     private var pendingSave: String? = null
     /** Called from Rust: ask where to save this text, then write it. */
     @Suppress("unused")
@@ -178,6 +185,19 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
                 val text = contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) }
                 Native.fileText(text, null)
             } catch (e: Exception) { Native.fileText(null, "could not read the file: ${e.message}") }
+        }
+        if (requestCode == 12) {
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) { Native.sampleBytes(null, null, null); return }
+            // read off the UI thread: a long track is tens of megabytes
+            Thread {
+                try {
+                    var name = uri.lastPathSegment ?: "sample"
+                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
+                    val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                    Native.sampleBytes(name, bytes, null)
+                } catch (e: Throwable) { Native.sampleBytes(null, null, "could not read the file: ${e.message}") }
+            }.start()
         }
         if (requestCode == 11) {
             val uri = data?.data; val text = pendingSave; pendingSave = null

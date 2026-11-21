@@ -13,6 +13,8 @@ use std::sync::{atomic::Ordering::Relaxed, Arc, Mutex};
 
 /// A file the platform picked for opening: its text, or why not (empty: cancelled).
 pub static FILE_IN: Mutex<Option<Result<String, String>>> = Mutex::new(None);
+/// A turntable's sample just loaded (its name), or why not: from the platform's picker, after decoding.
+pub static SAMPLE_IN: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 
 /// The window's real insets in pixels, top and bottom (cutout, status and navigation bars), set by the activity.
 pub static SAFE_PX: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
@@ -36,6 +38,8 @@ pub struct App {
     /// Auditions to let go of, by key, at an egui time.
     offs: Vec<(u32, f64)>,
     pub open_file: Option<Box<dyn Fn()>>,
+    /// Pick an audio file for the selected turntable (Android: the system picker).
+    pub open_sample: Option<Box<dyn Fn()>>,
     pub save_file: Option<Box<dyn Fn(&str, &str)>>,
     /// Back with nothing left to close: send the app to the background.
     pub leave: Option<Box<dyn Fn()>>,
@@ -43,7 +47,7 @@ pub struct App {
 
 impl App {
     pub fn new(sh: Arc<Shared>, status: Arc<Mutex<String>>, connect: Box<dyn Fn()>) -> Self {
-        App { sh, status, connect, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, editor: None, data: None, save_at: None, rec: None, can_record: false, foreign: Default::default(), offs: Vec::new(), open_file: None, save_file: None, leave: None }
+        App { sh, status, connect, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, editor: None, data: None, save_at: None, rec: None, can_record: false, foreign: Default::default(), offs: Vec::new(), open_file: None, open_sample: None, save_file: None, leave: None }
     }
     /// The part a selection plays from the keyboard: a reader, pad or box; a plate means its reader.
     fn keyboard_part(w: &World, sel: Option<Sel>) -> Option<u32> {
