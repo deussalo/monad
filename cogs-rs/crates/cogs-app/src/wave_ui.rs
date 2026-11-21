@@ -283,12 +283,12 @@ impl WaveEditor {
 
     fn top(&mut self, ui: &mut Ui, now: f64, out: &mut Vec<EditorOut>) {
         ui.horizontal(|ui| {
-            if ibtn(ui, Ico::Prev, vec2(36., 34.), true, false).clicked() { self.browse(-1); out.push(EditorOut::Audition(self.part.id())) }
+            if ibtn(ui, Ico::Prev, vec2(36., 34.), true, false).clicked() { self.browse(-1) }
             let said = self.say.as_ref().filter(|(_, t)| now - t < 1.6).map(|(s, _)| s.clone());
             let name = said.clone().unwrap_or_else(|| if self.p.name.is_empty() { "patch".into() } else { self.p.name.clone() });
             let w = (ui.available_width() - 36. - 6. - 60. - 6. - 36. - 12.).max(60.);
             ui.add_sized([w, 34.], egui::Label::new(egui::RichText::new(name).size(16.).color(if said.is_some() { SEL } else { FG }).strong()).truncate());
-            if ibtn(ui, Ico::Next, vec2(36., 34.), true, false).clicked() { self.browse(1); out.push(EditorOut::Audition(self.part.id())) }
+            if ibtn(ui, Ico::Next, vec2(36., 34.), true, false).clicked() { self.browse(1) }
             if ui.add(egui::Button::new(egui::RichText::new("play").color(crate::stage::pen::INK).strong()).fill(HOT).min_size(vec2(60., 34.))).clicked() { out.push(EditorOut::Audition(self.part.id())) }
             if ibtn(ui, Ico::Close, vec2(36., 34.), true, false).clicked() { out.push(EditorOut::Close) }
         });
@@ -838,7 +838,7 @@ impl WaveEditor {
         });
         ch
     }
-    fn tab_patch(&mut self, ui: &mut Ui, out: &mut Vec<EditorOut>) {
+    fn tab_patch(&mut self, ui: &mut Ui, _out: &mut Vec<EditorOut>) {
         card(ui, "this patch", |ui| {
             ui.horizontal(|ui| {
                 let mut name = self.p.name.clone();
@@ -853,7 +853,7 @@ impl WaveEditor {
             ui.horizontal_wrapped(|ui| {
                 for n in WAVE_PRESET_NAMES {
                     if ui.add(egui::Button::new(n).min_size(vec2(0., 34.))).clicked() {
-                        if let Some(p) = WavePatch::preset(n) { self.p = p; self.dirty = true; self.msg = format!("loaded {n}"); out.push(EditorOut::Audition(self.part.id())) }
+                        if let Some(p) = WavePatch::preset(n) { self.p = p; self.dirty = true; self.msg = format!("loaded {n}") }
                     }
                 }
             });
@@ -865,7 +865,7 @@ impl WaveEditor {
                 for n in &names {
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(n.as_str()).min_size(vec2(160., 34.))).clicked() {
-                            if let Some(p) = self.lib_load(n) { self.p = p; self.dirty = true; self.msg = format!("loaded {n}"); out.push(EditorOut::Audition(self.part.id())) }
+                            if let Some(p) = self.lib_load(n) { self.p = p; self.dirty = true; self.msg = format!("loaded {n}") }
                         }
                         if ibtn(ui, Ico::Del, vec2(34., 34.), true, false).clicked() { del = Some(n.clone()) }
                     });
