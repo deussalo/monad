@@ -12,6 +12,8 @@
 //! each anchored where the stylus was when it began, read on from there at the pitch's ratio times the stylus's own
 //! motion, so a scrub or a slower motor still bends it, and the loop stays locked to the disc.
 
+use crate::wave::Aux;
+use crate::{Sends, BLOCK, FIELD_SLOTS};
 use std::sync::Arc;
 
 /// A sample in memory, de-interleaved, at its own rate.
@@ -119,6 +121,9 @@ struct Deck {
     /// a low-pass that tracks the speed below the sample's own (the interpolator's images lie above what the slowed
     /// sample holds): its state per channel, and its coefficients, made anew every LP_EVERY frames
     lp: [[f64; 2]; 4], lp_a: [[f64; 3]; 2], lp_n: u32,
+    /// where its sound goes besides the dry mix (the fields the reader stands in), and what it was last block, so a
+    /// change glides across one block rather than clicking
+    sends: Sends, sends_was: Sends,
 }
 const LP_EVERY: u32 = 16;
 /// A curve to a touch point: from frame `fa`, `h` frames long, its cubic in u = 0..1, the point (frame, phase) and
@@ -153,7 +158,7 @@ impl Decks {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
         if self.decks.len() == self.decks.capacity() { return None }
         self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
-            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0 });
+            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default() });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
@@ -182,13 +187,18 @@ impl Decks {
         d.touch[(d.t_head + d.t_len) % TOUCHES] = (f, p, release);
         d.t_len += 1;
     }
+    /// The fields a reader's sound is sent to, and the dry left.
+    pub fn sends(&mut self, part: u32, sends: Sends) {
+        if let Some(d) = self.slot(part) { d.sends = sends }
+    }
     pub fn remove(&mut self, part: u32) {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { let d = self.decks.swap_remove(i); self.retire(d.set) }
     }
     pub fn panic(&mut self) { for d in &mut self.decks { d.prog = None; d.gate = 0.; d.held = 0.; d.touching = false; d.t_len = 0; d.seg = None; d.lvl = 0. } }
 
     /// Add `n` frames from `frame` into the dry bus.
-    pub fn process(&mut self, frame: u64, n: usize, out_l: &mut [f32], out_r: &mut [f32]) {
+    pub fn process(&mut self, frame: u64, n: usize, out_l: &mut [f32], out_r: &mut [f32], aux: &mut Aux) {
+        let n = n.min(BLOCK);
         let (fs, k) = (self.fs, self.follow);
         let k_soft = 1. - (-1. / (SOFT_TAU * fs)).exp();
         let dc_a = 1. - (-2. * std::f64::consts::PI * 12. / fs).exp();
@@ -214,6 +224,7 @@ impl Decks {
             let ratio = 2f64.powf(set.pitch.clamp(-48., 48.) as f64 / 12.);
             let shift = (ratio - 1.).abs() > 1e-6;
             let gstep = 1. / (GRAIN * fs);
+            let (mut bl, mut br) = ([0f32; BLOCK], [0f32; BLOCK]);
             for s in 0..n {
                 let f = (frame + s as u64) as f64;
                 let rate_n = d.prog.map_or(0., |p| p.rate);
@@ -315,8 +326,18 @@ impl Decks {
                 }
                 // DC blocker: a stylus at rest on a non-zero sample must not hold an offset
                 for (c, y) in [(0, &mut yl), (1, &mut yr)] { d.dcx[c] += (*y - d.dcx[c]) * dc_a; let o = *y - d.dcx[c]; d.dc[c] = o; *y = o }
-                out_l[s] += (yl * gl) as f32; out_r[s] += (yr * gr) as f32;
+                bl[s] = (yl * gl) as f32; br[s] = (yr * gr) as f32;
             }
+            // dry, and into each field it stands in, each gliding from last block's amount
+            let (a, b) = (d.sends_was, d.sends);
+            let ramp = |x: f32, y: f32, s: usize| x + (y - x) * (s + 1) as f32 / n as f32;
+            for s in 0..n { let g = ramp(a.dry, b.dry, s); out_l[s] += bl[s] * g; out_r[s] += br[s] * g; }
+            for k in 0..FIELD_SLOTS {
+                if a.amt[k] == 0. && b.amt[k] == 0. { continue }
+                let (al, ar) = aux.take(k);
+                for s in 0..n { let g = ramp(a.amt[k], b.amt[k], s); al[s] += bl[s] * g; ar[s] += br[s] * g; }
+            }
+            d.sends_was = b;
         }
     }
 }

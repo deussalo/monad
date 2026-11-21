@@ -247,22 +247,24 @@ pub struct Sync {
     deck_pos: HashMap<u32, (f64, f64, f64)>,
     /// each loop's anti-alias levels, by sample and loop (kept a while, so the audio thread never frees the last one)
     mips: Vec<((usize, u64, u64), Arc<cogs_dsp::Mips>)>,
+    /// each turntable reader's field sends as last sent
+    deck_sends: HashMap<u32, Sends>,
     /// what did not fit in the ring last step
     backlog: std::collections::VecDeque<Ctl>,
 }
 impl Sync {
     fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>) -> Self {
         Sync { tx, dead, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
-            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), backlog: Default::default() }
+            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), deck_sends: HashMap::new(), backlog: Default::default() }
     }
     /// Forget what was sent, so the next step sends everything again (a world replaced whole, whose voices' `ver`
     /// counts start over).
     pub fn forget(&mut self) {
         self.vers.clear(); self.space.clear(); self.climax.clear(); self.master = f64::NAN; self.bpm = f64::NAN; self.listen_e = f32::NAN;
-        self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear();
+        self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear(); self.deck_sends.clear();
     }
     pub fn step(&mut self, sh: &Shared) {
-        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, backlog } = self;
+        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, deck_sends, backlog } = self;
         let (vers, compiled, space, climax, master, bpm, listen_e, fields, motions) = (vers, compiled, space, climax, master, bpm, listen_e, fields, motions);
         {
         while dead.pop().is_ok() {}
@@ -341,7 +343,19 @@ impl Sync {
                 cmds.push(Ctl::Cmd(Cmd::Deck { part: r.id, set }));
                 decks.insert(r.id, (dv, level, sv));
             }
-            decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); } keep });
+            decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); deck_sends.remove(id); } keep });
+            // the fields each reader stands in (at its middle, as a note from it would be): sent when they change
+            let mut got = Vec::new();
+            for r in &w.readers {
+                if !on_deck.contains(&r.id) { continue }
+                let dry = w.field_sends_at((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0, &mut got);
+                let mut sd = Sends { dry: dry as f32, ..Sends::default() };
+                for x in &got { if (x.slot as usize) < sd.amt.len() { sd.amt[x.slot as usize] = x.amount } }
+                if deck_sends.get(&r.id) == Some(&sd) { continue }
+                for x in &got { cmds.push(Ctl::Cmd(Cmd::FieldHit { at: 0, slot: x.slot, q: x.q, amt: x.amount })) }
+                deck_sends.insert(r.id, sd);
+                cmds.push(Ctl::Cmd(Cmd::DeckSends { part: r.id, sends: sd }));
+            }
             w.decks(&mut |m| {
                 // a hand on it: the audio plays the finger's points (Render takes them), not the disc's program
                 if m.held { deck_pos.remove(&m.reader); return }

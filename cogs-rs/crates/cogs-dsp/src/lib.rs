@@ -137,6 +137,8 @@ pub enum Cmd {
     /// A finger on a turntable's disc: the loop phase it has the record at (turns, unwrapped along the finger's travel)
     /// at a frame; `release` as it lifts. While a hand is on it the deck plays these and ignores `DeckPos`.
     DeckTouch { part: u32, f: f64, ph: f64, release: bool },
+    /// Where a turntable reader's sound goes besides the dry mix: the fields it stands in.
+    DeckSends { part: u32, sends: Sends },
     /// Every voice off at once.
     Panic,
 }
@@ -262,6 +264,7 @@ impl Engine {
             Cmd::Deck { part, set } => self.decks.set(part, set),
             Cmd::DeckPos { part, prog } => self.decks.prog(part, prog),
             Cmd::DeckTouch { part, f, ph, release } => self.decks.touch(part, f, ph, release),
+            Cmd::DeckSends { part, sends } => self.decks.sends(part, sends),
             Cmd::Note { at, part, key, midi, amp, vel, pan, hold, dark, sends } => self.wave.note(wave::NoteMsg { at: at as f64, part, key,
                 midi: (midi as f64).clamp(0., 127.), amp: amp as f64, vel: vel as f64, pan: pan as f64, hold: hold as f64, dark: dark as f64, sends }),
             Cmd::Off { at, key } => { self.wave.off(at as f64, key); self.modal.damp(at, key); }
@@ -311,7 +314,7 @@ impl Engine {
         // the engine's input: the wave synth (after its racks) and the drum bus
         self.wave.process(frame, n, dl, dr, &mut self.aux);
         self.drums.process(frame, n, dl, dr, &mut self.aux);
-        self.decks.process(frame, n, dl, dr);
+        self.decks.process(frame, n, dl, dr, &mut self.aux);
         let mut in_e = 0f64; for s in 0..n { in_e += (dl[s] * dl[s]) as f64; }
         let voices = self.modal.process(frame, n, dl, dr, &mut self.aux);
         // the room: the dry at its level and the reverb's wet; idle once the tail has outlived its input

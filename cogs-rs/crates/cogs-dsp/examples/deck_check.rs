@@ -118,6 +118,22 @@ fn main() {
         let img = (pow(5820.).max(pow(11820.)) / pow(3000.)).log10() * 20.;
         check("0.2x slow: the interpolator's images held down", img < -25., format!("{img:.1} dB under the tone"));
     }
+    // a deck in a field: its sound reaches the field's effect (here a delay, the deck sending only there)
+    let mut ret = [0.; 2];
+    for (k, sent) in [false, true].into_iter().enumerate() {
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        e.command(Cmd::Field { slot: 0, params: Some(cogs_dsp::fields::FieldParams::from_json(&serde_json::json!({"mode": "delay", "level": 1.0, "time": 0.1, "fb": 0.3}))) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
+        let mut sd = cogs_dsp::Sends { dry: 0., ..Default::default() };
+        if sent { sd.amt[0] = 1. }
+        e.command(Cmd::DeckSends { part: 7, sends: sd });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
+        let x = run(&mut e, 0.5);
+        ret[k] = rms(&x[12000..]);
+    }
+    check("a deck in a field: heard through the field's effect", ret[1] > 0.02 && ret[0] < 1e-4, format!("rms {:.4} sent, {:.2e} not", ret[1], ret[0]));
     if !ok { std::process::exit(1) }
     println!("all ok");
 }
