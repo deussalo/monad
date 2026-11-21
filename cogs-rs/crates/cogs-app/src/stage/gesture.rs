@@ -101,6 +101,9 @@ impl Stage {
     // ---------- input plumbing ----------
     pub(super) fn input(&mut self, ui: &egui::Ui, w: &mut World) {
         let (events, mods) = ui.input(|i| (i.events.clone(), i.modifiers));
+        // keys typed into a text field (a patch's name, pasted JSON) are the field's: backspace there must not delete
+        // the selection (the reader whose patch is open, which took the editor with it)
+        let typing = ui.ctx().egui_wants_keyboard_input();
         self.shift = mods.shift;
         let o = self.rect.min;
         let local = |p: Pos2| ((p.x - o.x) as f64, (p.y - o.y) as f64);
@@ -162,7 +165,7 @@ impl Stage {
                     let s = self.hover.unwrap_or((self.cw / 2.0, self.ch / 2.0));
                     self.wheel(w, s, -delta.x as f64 * k, -delta.y as f64 * k, modifiers.ctrl || modifiers.command);
                 }
-                Event::Key { key, pressed: true, modifiers, .. } => self.key(w, key, modifiers),
+                Event::Key { key, pressed: true, modifiers, .. } if !typing => self.key(w, key, modifiers),
                 _ => {}
             }
         }
@@ -1976,6 +1979,10 @@ impl Stage {
             return;
         }
         if m.ctrl || m.command || m.alt {
+            return;
+        }
+        // under the panel or an editor, the stage's one-key shortcuts (delete, arming a part, pause) are not the stage's
+        if self.io.busy && !self.sheet_open() {
             return;
         }
         let part = match key {
