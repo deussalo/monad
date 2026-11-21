@@ -134,6 +134,9 @@ pub enum Cmd {
     Deck { part: u32, set: Option<DeckSet> },
     /// The disc's motion under a turntable reader (deck.rs); None stops it.
     DeckPos { part: u32, prog: Option<DeckProg> },
+    /// A finger on a turntable's disc: the loop phase it has the record at (turns, unwrapped along the finger's travel)
+    /// at a frame; `release` as it lifts. While a hand is on it the deck plays these and ignores `DeckPos`.
+    DeckTouch { part: u32, f: f64, ph: f64, release: bool },
     /// Every voice off at once.
     Panic,
 }
@@ -232,6 +235,8 @@ impl Engine {
     pub fn retired_samples(&mut self) -> std::vec::Drain<'_, Arc<Sample>> { self.decks.retired.drain(..) }
     /// Turntables with a sample loaded.
     pub fn decks(&self) -> usize { self.decks.active() }
+    /// A turntable's playhead (loop turns), for tests.
+    pub fn deck_phase(&self, part: u32) -> Option<f64> { self.decks.phase(part) }
     /// The watched part's modulated knobs, where its newest note has them (normalised 0..1), into out; how many.
     pub fn watched(&self, out: &mut [(u16, f64)]) -> usize { self.wave.watched_into(out) }
     /// Where a field slot's parameters are now (0 at the rim, 1 at the centre).
@@ -256,6 +261,7 @@ impl Engine {
             Cmd::RemovePart { part } => { let old = self.wave.remove_part(part); self.retire(old); self.decks.remove(part); }
             Cmd::Deck { part, set } => self.decks.set(part, set),
             Cmd::DeckPos { part, prog } => self.decks.prog(part, prog),
+            Cmd::DeckTouch { part, f, ph, release } => self.decks.touch(part, f, ph, release),
             Cmd::Note { at, part, key, midi, amp, vel, pan, hold, dark, sends } => self.wave.note(wave::NoteMsg { at: at as f64, part, key,
                 midi: (midi as f64).clamp(0., 127.), amp: amp as f64, vel: vel as f64, pan: pan as f64, hold: hold as f64, dark: dark as f64, sends }),
             Cmd::Off { at, key } => { self.wave.off(at as f64, key); self.modal.damp(at, key); }
