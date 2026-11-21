@@ -585,6 +585,15 @@ fn voice_sectors(w: &World, p: Part, with_note: bool) -> Vec<Sector> {
     out
 }
 
+/// Where a bezel beside a part sits: a direction from the part and how far past the clear gap, or a fixed spot on
+/// the stage (a corner); and the zoom it was placed at and when the zoom last changed.
+#[derive(Clone, Copy, Debug)]
+pub struct Place { dir: (f64, f64), extra: f64, abs: Option<(f64, f64)>, zoom: f64, zoom_t: f64 }
+/// A bezel moves to a better spot only if it is better by this much (the cost is about pixels of overlap), and not
+/// while the view is zooming, nor for this long (seconds) after.
+const PLACE_HYST: f64 = 40.0;
+const PLACE_SETTLE: f64 = 0.3;
+
 impl Stage {
     /// The room ring's centre and radius: in the middle of the space above the controls.
     fn room_ring(&self) -> (f64, f64, f64) {
@@ -793,24 +802,25 @@ impl Stage {
         let out = rr + GAP + own;
         let (t, bt) = (self.safe_top, self.thumb_top());
         let m = rr + 6.0;
-        let mut cand = Vec::with_capacity(32);
+        // (each spot, and whether it is a fixed one on the stage rather than one about the part)
+        let mut cand: Vec<((f64, f64), bool)> = Vec::with_capacity(48);
         for sg in [-1.0, 1.0] {
-            cand.push((mid.0 + ux * sg * (len / 2.0 + out), mid.1 + uy * sg * (len / 2.0 + out)));
-            cand.push((mid.0 - uy * sg * out, mid.1 + ux * sg * out));
+            cand.push(((mid.0 + ux * sg * (len / 2.0 + out), mid.1 + uy * sg * (len / 2.0 + out)), false));
+            cand.push(((mid.0 - uy * sg * out, mid.1 + ux * sg * out), false));
             for e in [a, b] {
-                cand.push((e.0 - uy * sg * out, e.1 + ux * sg * out));
+                cand.push(((e.0 - uy * sg * out, e.1 + ux * sg * out), false));
             }
         }
         for k in 0..16 {
             let ang = k as f64 * TAU / 16.0;
             for d in [out, out + 34.0] {
-                cand.push((mid.0 + ang.cos() * d, mid.1 + ang.sin() * d));
+                cand.push(((mid.0 + ang.cos() * d, mid.1 + ang.sin() * d), false));
             }
         }
         // the free corners of the stage, for a crowded machine
         for x in [m, self.cw / 2.0, self.cw - m] {
             for y in [t + m, bt - m] {
-                cand.push((x, y));
+                cand.push(((x, y), true));
             }
         }
         let cost = |c: (f64, f64)| {
@@ -831,7 +841,22 @@ impl Stage {
             k += 6.0 * (rr + own + GAP - super::seg_dist(c, a.0, a.1, b.0, b.1)).max(0.0);
             k + 0.05 * dist(c, mid)
         };
-        let best = cand.into_iter().min_by(|p, q| cost(*p).partial_cmp(&cost(*q)).unwrap()).unwrap_or(mid);
+        let place_of = |c: (f64, f64), abs: bool| -> Place {
+            let (dx, dy) = (c.0 - mid.0, c.1 - mid.1);
+            let d = dx.hypot(dy);
+            Place { dir: if d > 1e-9 { (dx / d, dy / d) } else { (1.0, 0.0) }, extra: d - out, abs: abs.then_some(c), zoom: z, zoom_t: self.now }
+        };
+        let at = |p: &Place| p.abs.unwrap_or((mid.0 + p.dir.0 * (out + p.extra), mid.1 + p.dir.1 * (out + p.extra)));
+        let (bc, babs) = cand.into_iter().map(|(c, abs)| (c, abs, cost(c))).min_by(|p, q| p.2.total_cmp(&q.2)).map_or((mid, false), |(c, abs, _)| (c, abs));
+        // where it was: kept while the view zooms and settles, and unless the best is clearly better
+        let prev = self.bezel_place.get().filter(|(o, _)| *o == owner).map(|(_, p)| p);
+        let keep = prev.map(|p| {
+            let zoom_t = if (p.zoom - z).abs() > 1e-9 * z { self.now } else { p.zoom_t };
+            (Place { zoom: z, zoom_t, ..p }, self.now - zoom_t < PLACE_SETTLE || cost(at(&p)) <= cost(bc) + PLACE_HYST)
+        });
+        let place = match keep { Some((p, true)) => p, Some((p, false)) => Place { zoom_t: p.zoom_t, ..place_of(bc, babs) }, None => place_of(bc, babs) };
+        self.bezel_place.set(Some((owner, place)));
+        let best = at(&place);
         let lead = leader.map_or(mid, |l| self.to_screen(w, l.0, l.1));
         Bezel { cx: best.0, cy: best.1, r: r_mid, sectors, owner: Some(owner), bw: BW, labels: true, hub: Some(hub), leader: Some(lead) }
     }
