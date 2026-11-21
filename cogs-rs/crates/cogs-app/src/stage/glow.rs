@@ -223,8 +223,10 @@ void main() {
 ///   half_life), `u_diffuse`, `u_swirl`, `u_swirl_scale`, `u_drift`, `u_expand`, `u_spread`, `u_gain`, `u_gamma`,
 ///   `u_core`, `u_low`/`u_mid`/`u_high` (palette), `u_x[8]` (free knobs)
 /// - blur: `u_src` (the image), `u_step` (one tap's offset in uv), `u_pass` (0-based), `u_x[8]`
-/// - comp: `u_src` (the blurred light), `u_trail` (the unblurred trail), `u_exposure`, `u_x[8]`; its output is
-///   added (ONE, ONE) over the stage's ground: alpha is ignored.
+/// - comp: `u_src` (the blurred light), `u_trail` (the unblurred trail), `u_exposure`, `u_x[8]`, and as emit has them
+///   `u_bands`, `u_n`, `u_src[i]` (buffer pixels: `v_uv * u_size` is this pixel there), `u_low`/`u_mid`/`u_high`,
+///   `u_gain`, `u_gamma`, `u_spread`, `u_core`. Comp runs at the screen's full resolution, so lines drawn here are
+///   sharp. Its output is added (ONE, ONE) over the stage's ground: alpha is ignored.
 const FS_EMIT: &str = r#"
 in vec2 v_uv;
 out vec4 o;
@@ -563,6 +565,17 @@ impl GlowGl {
         gl.uniform_1_f32(gl.get_uniform_location(pc, "u_exposure").as_ref(), p.exposure);
         gl.uniform_1_f32_slice(gl.get_uniform_location(pc, "u_x").as_ref(), &p.x);
         set_common(gl, pc, w, h, f.t, dt, f.view.0 * k);
+        // the sources, their bands and the palette too, so comp can draw sharp things fresh at full resolution
+        let uc = |n: &str| gl.get_uniform_location(pc, n);
+        gl.uniform_1_i32(uc("u_bands").as_ref(), 2);
+        gl.uniform_1_i32(uc("u_n").as_ref(), n as i32);
+        gl.uniform_4_f32_slice(uc("u_src").as_ref(), &su);
+        gl.uniform_3_f32_slice(uc("u_low").as_ref(), &p.low);
+        gl.uniform_3_f32_slice(uc("u_mid").as_ref(), &p.mid);
+        gl.uniform_3_f32_slice(uc("u_high").as_ref(), &p.high);
+        for (nm, v) in [("u_gain", p.gain), ("u_gamma", p.gamma), ("u_spread", p.spread), ("u_core", p.core)] { gl.uniform_1_f32(uc(nm).as_ref(), v) }
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, self.bands);
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[self.cur].tex));
         gl.active_texture(glow::TEXTURE0);
