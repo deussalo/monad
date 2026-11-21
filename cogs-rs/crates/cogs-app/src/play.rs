@@ -338,7 +338,8 @@ impl Sync {
                             m
                         }
                     }) };
-                    DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m }
+                    DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m,
+                        filter: dv.filter as f32, res: dv.res as f32, eq: dv.eq_gains().map(|g| g as f32) }
                 });
                 cmds.push(Ctl::Cmd(Cmd::Deck { part: r.id, set }));
                 decks.insert(r.id, (dv, level, sv));

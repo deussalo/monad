@@ -945,6 +945,14 @@ impl Stage {
                         if w.clock.paused {
                             zero_tick(&pen, c, w.render_th(ci));
                         }
+                        // the deck's cues round its lower rim while its sheet is up: a tap plays one
+                        for (p, k, on) in self.cue_spots(w, ci) {
+                            use deck::CUE_R;
+                            let q = self.scr(p);
+                            painter.circle_filled(q, CUE_R as f32, if on { HOT } else { RAISE });
+                            painter.circle_stroke(q, CUE_R as f32, egui::Stroke::new(1.0, if on { HOT } else { DIM }));
+                            painter.text(q, egui::Align2::CENTER_CENTER, format!("{}", k + 1), egui::FontId::proportional(12.0), if on { BG } else { FG });
+                        }
                     }
                 }
                 Sel::Pad(i) => {

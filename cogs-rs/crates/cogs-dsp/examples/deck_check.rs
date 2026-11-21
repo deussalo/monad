@@ -38,7 +38,7 @@ fn main() {
     for hold in [false, true] {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
         let x = run(&mut e, 1.0);
@@ -78,7 +78,7 @@ fn main() {
     for (semis, rate, want) in [(12.0f32, 0.5, 880.), (7.0, 0.5, 440. * 2f64.powf(7. / 12.)), (-12.0, 0.5, 220.), (-5.0, 0.25, 220. * 2f64.powf(-5. / 12.))] {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: semis, mips: None }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: semis, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate }) });
         let x = run(&mut e, 1.0);
@@ -96,7 +96,7 @@ fn main() {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
         let mips = if mip { Some(Arc::new(cogs_dsp::Mips::build(&hi, 0.9, 3.1))) } else { None };
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips, filter: 0.0, res: 0.0, eq: [1.0; 3] }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 1.5 }) });
         let x = run(&mut e, 0.5);
@@ -108,7 +108,7 @@ fn main() {
         // sample's rate) either side of it, which the slowed sample does not hold
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: hi.clone(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }) });
         let f = e.frame() as f64;
         e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.1 }) });
         let x = run(&mut e, 1.0);
@@ -124,7 +124,7 @@ fn main() {
         let mut e = Engine::new(SR as f32);
         let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
         e.command(Cmd::Field { slot: 0, params: Some(cogs_dsp::fields::FieldParams::from_json(&serde_json::json!({"mode": "delay", "level": 1.0, "time": 0.1, "fb": 0.3}))) });
-        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None }) });
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { sample: sample(), start: 1.0, len: 2.0, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }) });
         let mut sd = cogs_dsp::Sends { dry: 0., ..Default::default() };
         if sent { sd.amt[0] = 1. }
         e.command(Cmd::DeckSends { part: 7, sends: sd });
@@ -134,6 +134,23 @@ fn main() {
         ret[k] = rms(&x[12000..]);
     }
     check("a deck in a field: heard through the field's effect", ret[1] > 0.02 && ret[0] < 1e-4, format!("rms {:.4} sent, {:.2e} not", ret[1], ret[0]));
+    // the DJ filter and the isolator on the 440 Hz loop: off and flat, as it was; low-passed to 80 Hz, high-passed to
+    // 10 kHz, or its mid band killed, it is all but gone; a low kill leaves it
+    let level = |filter: f32, res: f32, eq: [f32; 3]| {
+        let mut e = Engine::new(SR as f32);
+        let mut sp = cogs_dsp::SpaceParams::default(); sp.verb.set("wet", 0.); e.command(Cmd::Space(sp));
+        e.command(Cmd::Deck { part: 7, set: Some(DeckSet { filter, res, eq, ..DeckSet::plain(sample(), 1.0, 2.0) }) });
+        let f = e.frame() as f64;
+        e.command(Cmd::DeckPos { part: 7, prog: Some(DeckProg { f0: f, ph0: 0., rate: 0.5 }) });
+        let x = run(&mut e, 0.6);
+        rms(&x[9600..])
+    };
+    let flat = level(0., 0., [1.; 3]);
+    for (name, f, r, eq, lo, hi) in [("filter off, flat", 0f32, 0f32, [1f32; 3], 0.9, 1.1), ("low-pass to 80 Hz", -1., 0., [1.; 3], 0., 0.05), ("high-pass to 10 kHz", 1., 0.5, [1.; 3], 0., 0.05),
+        ("low-pass halfway, resonant", -0.5, 0.8, [1.; 3], 0.3, 3.), ("mid killed", 0., 0., [1., 0., 1.], 0., 0.25), ("low killed", 0., 0., [0., 1., 1.], 0.7, 1.1)] {
+        let v = level(f, r, eq) / flat;
+        check(&format!("deck {name}"), v >= lo && v <= hi, format!("{v:.3} of the plain level"));
+    }
     if !ok { std::process::exit(1) }
     println!("all ok");
 }

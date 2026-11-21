@@ -202,6 +202,15 @@ impl Stage {
         }
     }
     fn down(&mut self, w: &mut World, id: u64, s: (f64, f64), touch: bool, mods: egui::Modifiers) {
+        // a deck's cue round its rim: that loop, from its start, at once
+        if let Some(Sel::Cog(c)) = self.sel {
+            if let Some(ci) = w.cog_ix(c) {
+                if let Some((_, k, _)) = self.cue_spots(w, ci).into_iter().find(|(p, _, _)| super::dist(*p, s) <= super::deck::CUE_R + 6.0) {
+                    if w.deck_cue(ci, k) { self.buzz(6); self.changed(w, false) }
+                    return;
+                }
+            }
+        }
         // a finger on a deck's face scratches it, whatever the other fingers are doing: one hand per deck
         if self.grip.is_none() && self.pinch.is_none() && !self.carrying {
             if let Some(c) = self.deck_face(w, s) {

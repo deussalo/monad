@@ -28,7 +28,17 @@ impl Sample {
 pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub hold: bool, pub level: f32, pub pan: f32, pub pitch: f32,
     /// the loop at half, a quarter and an eighth of the sample's rate (`Mips::build`, off the audio thread): read
     /// played fast, so what would fold back above the output's Nyquist is not there to fold
-    pub mips: Option<Arc<Mips>> }
+    pub mips: Option<Arc<Mips>>,
+    /// the DJ filter (-1 low-pass .. 0 off .. 1 high-pass) and its resonance (0 .. 1)
+    pub filter: f32, pub res: f32,
+    /// the isolator's band gains, linear: under 250 Hz, between, over 2.5 kHz (0 kills the band)
+    pub eq: [f32; 3] }
+impl DeckSet {
+    /// A deck playing `sample`'s loop from `start`, `len` long, nothing else set.
+    pub fn plain(sample: Arc<Sample>, start: f64, len: f64) -> DeckSet {
+        DeckSet { sample, start, len, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3] }
+    }
+}
 
 /// A stretch of a sample, low-passed and halved in rate, again and again: level i is at the sample's rate / 2^(i+1).
 #[derive(Debug)]
@@ -124,6 +134,34 @@ struct Deck {
     /// where its sound goes besides the dry mix (the fields the reader stands in), and what it was last block, so a
     /// change glides across one block rather than clicking
     sends: Sends, sends_was: Sends,
+    /// the isolator's two splits and the DJ filter, each a state-variable filter per channel; the filter's knob as
+    /// it glides
+    eq_f: [[Svf; 6]; 2], eq_mix: f64, flt: [Svf; 2], flt_x: f64,
+}
+
+/// A state-variable filter (trapezoidal, so it can be swept freely): its two integrators.
+#[derive(Clone, Copy, Default)]
+struct Svf { ic1: f64, ic2: f64 }
+/// Its coefficients for a cutoff and damping (k = 1/Q).
+#[derive(Clone, Copy)]
+struct SvfC { a1: f64, a2: f64, a3: f64, k: f64 }
+impl SvfC {
+    fn new(fc: f64, fs: f64, k: f64) -> SvfC {
+        let g = (std::f64::consts::PI * (fc / fs).min(0.49)).tan();
+        let a1 = 1. / (1. + g * (g + k));
+        SvfC { a1, a2: g * a1, a3: g * g * a1, k }
+    }
+}
+impl Svf {
+    /// One sample: (low-pass, high-pass).
+    #[inline]
+    fn run(&mut self, c: &SvfC, x: f64) -> (f64, f64) {
+        let v3 = x - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        self.ic1 = 2. * v1 - self.ic1; self.ic2 = 2. * v2 - self.ic2;
+        (v2, x - c.k * v1 - v2)
+    }
 }
 const LP_EVERY: u32 = 16;
 /// A curve to a touch point: from frame `fa`, `h` frames long, its cubic in u = 0..1, the point (frame, phase) and
@@ -158,7 +196,7 @@ impl Decks {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
         if self.decks.len() == self.decks.capacity() { return None }
         self.decks.push(Deck { part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
-            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default() });
+            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0. });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
@@ -327,6 +365,50 @@ impl Decks {
                 // DC blocker: a stylus at rest on a non-zero sample must not hold an offset
                 for (c, y) in [(0, &mut yl), (1, &mut yr)] { d.dcx[c] += (*y - d.dcx[c]) * dc_a; let o = *y - d.dcx[c]; d.dc[c] = o; *y = o }
                 bl[s] = (yl * gl) as f32; br[s] = (yr * gr) as f32;
+            }
+            // the isolator: Linkwitz-Riley splits (24 dB an octave) at 250 Hz and 2.5 kHz, each band at its gain. Flat, it is
+            // not run at all; it fades in and out over a few ms, so its phase shift never clicks
+            let eqg = set.eq.map(|g| g.clamp(0., 4.) as f64);
+            let flat = eqg.iter().all(|g| (g - 1.).abs() < 1e-4);
+            if !flat || d.eq_mix > 0. {
+                let (lo, hi) = (SvfC::new(250., fs, std::f64::consts::SQRT_2), SvfC::new(2500., fs, std::f64::consts::SQRT_2));
+                let step = 1. / (0.01 * fs);
+                let mut mix = d.eq_mix;
+                for (c, b) in [(0, &mut bl), (1, &mut br)] {
+                    let f = &mut d.eq_f[c];
+                    mix = d.eq_mix;
+                    for s in 0..n {
+                        mix = if flat { (mix - step).max(0.) } else { (mix + step).min(1.) };
+                        let x = b[s] as f64;
+                        let (l1, h1) = f[0].run(&lo, x);
+                        let (l, _) = f[1].run(&lo, l1);
+                        let (_, rest) = f[2].run(&lo, h1);
+                        let (m1, h2) = f[3].run(&hi, rest);
+                        let (m, _) = f[4].run(&hi, m1);
+                        let (_, h) = f[5].run(&hi, h2);
+                        let y = l * eqg[0] + m * eqg[1] + h * eqg[2];
+                        b[s] = (x + (y - x) * mix) as f32;
+                    }
+                }
+                d.eq_mix = mix;
+            }
+            // the DJ filter: the knob glides; near the middle it fades out, so passing from low-pass to high-pass is clean
+            let target = (set.filter as f64).clamp(-1., 1.);
+            d.flt_x += (target - d.flt_x) * 0.25;
+            if d.flt_x.abs() < 1e-4 && target == 0. { d.flt_x = 0. }
+            if d.flt_x != 0. {
+                let x = d.flt_x;
+                let wet = { let u = (x.abs() / 0.08).min(1.); u * u * (3. - 2. * u) };
+                let fc = if x < 0. { 20000. * (80f64 / 20000.).powf(-x) } else { 20. * (10000f64 / 20.).powf(x) };
+                let k = std::f64::consts::SQRT_2 * (1. - set.res.clamp(0., 1.) as f64) + 0.12 * set.res.clamp(0., 1.) as f64;
+                let cf = SvfC::new(fc, fs, k);
+                for (c, b) in [(0, &mut bl), (1, &mut br)] {
+                    for s in 0..n {
+                        let v = b[s] as f64;
+                        let (l, h) = d.flt[c].run(&cf, v);
+                        b[s] = (v + ((if x < 0. { l } else { h }) - v) * wet) as f32;
+                    }
+                }
             }
             // dry, and into each field it stands in, each gliding from last block's amount
             let (a, b) = (d.sends_was, d.sends);

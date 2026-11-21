@@ -175,7 +175,29 @@ const DETAIL_H: f32 = 84.0;
 #[derive(Clone, Copy, Debug)]
 pub struct DeckDrag { what: u8, start0: f64, len0: f64, t0: f64, view: (f64, f64) }
 
+/// A cue's circle round a deck's rim, on screen: its radius (points), and how far out from the rim its centre is.
+pub(super) const CUE_R: f64 = 12.0;
+const CUE_OUT: f64 = 20.0;
+
 impl Stage {
+    /// The selected deck's cues as circles round its lower rim (screen point, cue, whether it is the loop now), while
+    /// its sheet is up.
+    pub(super) fn cue_spots(&self, w: &World, ci: usize) -> Vec<((f64, f64), usize, bool)> {
+        if !matches!(&self.sheet, Some(s) if s.kind == SheetKind::Deck) { return Vec::new() }
+        let c = &w.cogs[ci];
+        let Some(d) = c.deck() else { return Vec::new() };
+        if !self.is_sel(Sel::Cog(c.id)) || d.cues.is_empty() { return Vec::new() }
+        let k = self.to_screen(w, c.x, c.y);
+        let rr = c.radius() * w.s.zoom + CUE_OUT;
+        // spaced by a circle and a half each, centred on the bottom
+        let step = (CUE_R * 2.6 / rr).min(std::f64::consts::PI / 5.0);
+        let n = d.cues.len() as f64;
+        d.cues.iter().enumerate().map(|(i, q)| {
+            let a = std::f64::consts::FRAC_PI_2 + (i as f64 - (n - 1.0) / 2.0) * step;
+            let on = (q.0 - d.start).abs() < 1e-6 && (q.1 - d.len).abs() < 1e-6;
+            ((k.0 + a.cos() * rr, k.1 + a.sin() * rr), i, on)
+        }).collect()
+    }
     pub fn open_deck(&mut self, w: &World) {
         let Some(Sel::Cog(c)) = self.sel else { return };
         if !w.cog(c).map_or(false, |c| c.is_deck()) { return }
@@ -184,7 +206,7 @@ impl Stage {
         self.sheet = Some(super::sheet::Sheet::new(SheetKind::Deck));
     }
     /// The deck sheet's height under its grab.
-    pub(super) fn deck_sheet_h(&self) -> f64 { 474.0 }
+    pub(super) fn deck_sheet_h(&self) -> f64 { 640.0 }
 
     pub(super) fn show_deck(&mut self, ui: &mut egui::Ui, w: &mut World, top: f64, min: bool) {
         let Some(Sel::Cog(id)) = self.sel else { return };
@@ -323,6 +345,24 @@ impl Stage {
                 d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
             }
         });
+        // the rest scrolls on a short screen
+        let mut cue_tap = None;
+        egui::ScrollArea::vertical().id_salt("deck-rest").auto_shrink([false, false]).show(ui, |ui| {
+        // cues: the loop saved, a chip each; a tap plays that loop from its start at once; held (or right-clicked), gone
+        ui.horizontal_wrapped(|ui| {
+            let have = d.cues.iter().any(|c| (c.0 - d.start).abs() < 1e-6 && (c.1 - d.len).abs() < 1e-6);
+            if ui.add_enabled(!have && d.cues.len() < cogs_sim::deck::CUES && !d.sample.is_empty(), egui::Button::new(RichText::new("+ cue").color(HOT)).min_size(vec2(64.0, 36.0))).clicked() {
+                d.cues.push((d.start, d.len));
+            }
+            let mut gone = None;
+            for (k, c) in d.cues.iter().enumerate() {
+                let on = (c.0 - d.start).abs() < 1e-6 && (c.1 - d.len).abs() < 1e-6;
+                let r = ui.add(egui::Button::new(format!("{} · {}", k + 1, fmt_t(c.0))).selected(on).min_size(vec2(0.0, 36.0)));
+                if r.long_touched() || r.secondary_clicked() { gone = Some(k) } else if r.clicked() { cue_tap = Some(k) }
+            }
+            if let Some(k) = gone { d.cues.remove(k); self.buzz(8); }
+            if d.cues.is_empty() { ui.label(RichText::new("save the loop as a cue; hold one to remove it").size(11.0).color(DIM)); }
+        });
         // the re-pitch: octaves and semitones, at once, keeping the disc's time
         ui.horizontal_wrapped(|ui| {
             for (label, v, lo, hi) in [("oct", &mut d.oct, -3.0, 3.0), ("semi", &mut d.semi, -12.0, 12.0)] {
@@ -348,12 +388,38 @@ impl Stage {
             ui.label("speed");
             ui.label(RichText::new(if turn > 0.0 { format!("×{:.2} · one turn {:.2} s", d.len / turn, turn) } else { "the disc is not turning".into() }).color(HOT));
             ui.end_row();
+            // the DJ filter: left low-pass, right high-pass, the middle off
+            let fname = if d.filter.abs() < 0.005 { "off".to_string() } else if d.filter < 0.0 { format!("low-pass {}", fmt_hz(20000.0 * (80f64 / 20000.0).powf(-d.filter))) } else { format!("high-pass {}", fmt_hz(20.0 * (10000f64 / 20.0).powf(d.filter))) };
+            ui.label("filter");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut d.filter, -1.0..=1.0).step_by(0.005).show_value(false));
+                if ui.add_enabled(d.filter != 0.0, egui::Button::new("off").min_size(vec2(40.0, 30.0))).clicked() { d.filter = 0.0 }
+                ui.label(RichText::new(fname).size(12.0).color(if d.filter != 0.0 { HOT } else { DIM }));
+            });
+            ui.end_row();
+            ui.label("resonance");
+            ui.add(egui::Slider::new(&mut d.res, 0.0..=1.0).step_by(0.01));
+            ui.end_row();
+            // the isolator: each band's level, and its kill
+            for (i, name) in ["low", "mid", "high"].into_iter().enumerate() {
+                ui.label(format!("eq {name}"));
+                ui.horizontal(|ui| {
+                    ui.add_enabled(!d.kill[i], egui::Slider::new(&mut d.eq[i], cogs_sim::deck::EQ_MIN..=cogs_sim::deck::EQ_MAX).step_by(0.5).suffix(" dB"));
+                    if ui.add(egui::Button::new(RichText::new("kill").color(if d.kill[i] { BAD } else { FG })).selected(d.kill[i]).min_size(vec2(48.0, 30.0))).clicked() { d.kill[i] = !d.kill[i] }
+                    if ui.add_enabled(d.eq[i] != 0.0, egui::Button::new("0").min_size(vec2(30.0, 30.0))).clicked() { d.eq[i] = 0.0 }
+                });
+                ui.end_row();
+            }
+        });
         });
         if d != before {
             d.start = d.start.max(0.0);
             d.len = d.len.max(0.02);
             w.cogs[ci].set_deck(&d);
             self.changed(w, false);
+        }
+        if let Some(k) = cue_tap {
+            if w.deck_cue(ci, k) { self.buzz(6); self.changed(w, false) }
         }
     }
 }
@@ -363,6 +429,7 @@ fn detail_view(d: &Deck, secs: f64) -> (f64, f64) {
     let (a, b) = ((d.start - pad).max(0.0), (d.start + d.len + pad).min(secs.max(d.start + d.len)));
     if b - a < 1e-3 { (0.0, 1.0) } else { (a, b) }
 }
+fn fmt_hz(f: f64) -> String { if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0) } else { format!("{:.0} Hz", f) } }
 fn fmt_t(t: f64) -> String {
     if t >= 60.0 { format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0) } else { format!("{t:.2} s") }
 }

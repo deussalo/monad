@@ -31,9 +31,22 @@ const TOUCH_QUEUE: usize = 256;
 
 /// A deck disc's record.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Deck { pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub flip: bool, pub level: f64, pub oct: f64, pub semi: f64 }
+pub struct Deck {
+    pub sample: String, pub start: f64, pub len: f64, pub hold: bool, pub flip: bool, pub level: f64, pub oct: f64, pub semi: f64,
+    /// saved loops (start, length), up to CUES: a tap on one's chip plays it from its start at once
+    pub cues: Vec<(f64, f64)>,
+    /// the DJ filter: -1 .. 0 low-pass (down to 80 Hz), 0 .. 1 high-pass (up to 10 kHz), 0 off; and its resonance 0 .. 1
+    pub filter: f64, pub res: f64,
+    /// the three-band isolator: low (under 250 Hz), mid, high (over 2.5 kHz), in dB (EQ_MIN .. EQ_MAX), and each band's kill
+    pub eq: [f64; 3], pub kill: [bool; 3],
+}
+/// At most this many cues on a deck.
+pub const CUES: usize = 8;
+pub const EQ_MIN: f64 = -24.0;
+pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
-    fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0 } }
+    fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3] } }
 }
 impl Deck {
     pub fn from_json(v: &Value) -> Deck {
@@ -48,11 +61,37 @@ impl Deck {
             level: f("level", d.level).clamp(0.0, 1.5),
             oct: f("oct", 0.0).round().clamp(-3.0, 3.0),
             semi: f("semi", 0.0).round().clamp(-12.0, 12.0),
+            cues: v.get("cues").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|c| {
+                let c = c.as_array()?;
+                let (s, l) = (c.first()?.as_f64()?, c.get(1)?.as_f64()?);
+                (s.is_finite() && l.is_finite()).then_some((s.max(0.0), l.max(0.02)))
+            }).take(CUES).collect()).unwrap_or_default(),
+            filter: f("filter", 0.0).clamp(-1.0, 1.0),
+            res: f("res", 0.0).clamp(0.0, 1.0),
+            eq: {
+                let a = v.get("eq").and_then(|x| x.as_array());
+                std::array::from_fn(|i| a.and_then(|a| a.get(i)).and_then(|x| x.as_f64()).filter(|x| x.is_finite()).unwrap_or(0.0).clamp(EQ_MIN, EQ_MAX))
+            },
+            kill: {
+                let a = v.get("kill").and_then(|x| x.as_array());
+                std::array::from_fn(|i| a.and_then(|a| a.get(i)).and_then(|x| x.as_bool()).unwrap_or(false))
+            },
         }
     }
     pub fn to_json(&self) -> Value {
-        json!({"sample": self.sample, "start": self.start, "len": self.len, "hold": self.hold, "flip": self.flip, "level": self.level, "oct": self.oct, "semi": self.semi})
+        let mut j = json!({"sample": self.sample, "start": self.start, "len": self.len, "hold": self.hold, "flip": self.flip, "level": self.level, "oct": self.oct, "semi": self.semi});
+        // only what is not the default, so a plain deck saves as before
+        if let Some(o) = j.as_object_mut() {
+            if !self.cues.is_empty() { o.insert("cues".into(), json!(self.cues.iter().map(|c| [c.0, c.1]).collect::<Vec<_>>())); }
+            if self.filter != 0.0 { o.insert("filter".into(), json!(self.filter)); }
+            if self.res != 0.0 { o.insert("res".into(), json!(self.res)); }
+            if self.eq != [0.0; 3] { o.insert("eq".into(), json!(self.eq)); }
+            if self.kill != [false; 3] { o.insert("kill".into(), json!(self.kill)); }
+        }
+        j
     }
+    /// Each band's gain (linear; a killed band 0).
+    pub fn eq_gains(&self) -> [f64; 3] { std::array::from_fn(|i| if self.kill[i] { 0.0 } else { 10f64.powf(self.eq[i] / 20.0) }) }
     /// The re-pitch in semitones.
     pub fn pitch(&self) -> f64 { self.oct * 12.0 + self.semi }
     fn dir(&self) -> f64 { if self.flip { -1.0 } else { 1.0 } }
@@ -108,6 +147,22 @@ impl World {
             let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
             out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate, held: self.deck_held.contains(&c.id) });
         }
+    }
+    /// Cue k of deck c: its loop now, played from its start at once (the record turned so the first reader is at the
+    /// loop's seam, as heard: the audio jumps there with a short crossfade).
+    pub fn deck_cue(&mut self, c: usize, k: usize) -> bool {
+        let Some(mut d) = self.cogs.get(c).and_then(|cg| cg.deck()) else { return false };
+        let Some(&(start, len)) = d.cues.get(k) else { return false };
+        d.start = start; d.len = len;
+        self.cogs[c].set_deck(&d);
+        let cg = &self.cogs[c];
+        let (cx, cy, rad, w) = (cg.x, cg.y, cg.radius(), cg.w);
+        let Some(rd) = self.readers.iter().find(|rd| self.reader_deck(rd) == Some(c)) else { return true };
+        let phi = crossing(cx, cy, rad * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cy).atan2((rd.x1 + rd.x2) / 2.0 - cx));
+        let lead = self.clock.sim_t - self.clock.view;
+        let lead = if lead.is_finite() { lead } else { 0.0 };
+        self.set_phase(c, crate::wrap(phi - w * lead));
+        true
     }
     /// A finger has deck c at angle `a` (radians, as drawn, unwrapped along its travel), or lets go of it there: each
     /// reader on it hears that place a touch delay from now.
