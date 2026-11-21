@@ -202,6 +202,13 @@ impl Stage {
         }
     }
     fn down(&mut self, w: &mut World, id: u64, s: (f64, f64), touch: bool, mods: egui::Modifiers) {
+        // a finger on a deck's face scratches it, whatever the other fingers are doing: one hand per deck
+        if self.grip.is_none() && self.pinch.is_none() && !self.carrying {
+            if let Some(c) = self.deck_face(w, s) {
+                self.hand_down(w, id, c, s);
+                return;
+            }
+        }
         self.fingers.insert(id, Finger { pos: s, touch });
         self.down_t = self.now;
         self.fly = None;
@@ -226,6 +233,10 @@ impl Stage {
         }
     }
     fn moved(&mut self, w: &mut World, id: u64, s: (f64, f64)) {
+        if self.hands.contains_key(&id) {
+            self.hand_move(w, id, s);
+            return;
+        }
         let Some(f) = self.fingers.get_mut(&id) else { return };
         f.pos = s;
         if let Some(g) = &self.grip {
@@ -268,6 +279,11 @@ impl Stage {
         }
     }
     fn up(&mut self, w: &mut World, id: u64, s: (f64, f64), cancel: bool) {
+        if self.hands.contains_key(&id) {
+            self.hand_up(id);
+            self.changed(w, false);
+            return;
+        }
         if self.fingers.remove(&id).is_none() {
             return;
         }
@@ -338,9 +354,10 @@ impl Stage {
         self.carrying = false;
         self.carry_ghost = None;
         self.band = None;
-        self.knob = None;
-        if let Some(s) = &mut self.spin {
-            s.held = false;
+        if let Some((c, _)) = self.knob.take() {
+            if !self.hands.values().any(|h| h.c == c) {
+                self.let_go(c);
+            }
         }
     }
     fn pinch_now(&self) -> ((f64, f64), f64) {
@@ -525,10 +542,6 @@ impl Stage {
         }
         if let Some(ci) = c {
             let cg = &w.cogs[ci];
-            // a hand on the record: a selected deck disc's face scratches it
-            if cg.is_deck() && self.is_sel(Sel::Cog(cg.id)) && cd > 22f64.max(rs * 0.2) {
-                return self.scratch_gesture(w, cg.id, s);
-            }
             if self.pins_live(w, cg) && self.is_sel(Sel::Cog(cg.id)) && cd > 22f64.max(rs * 0.2) && w.cell_at(ci, p.0, p.1).is_some() {
                 let cell0 = w.cell_at(ci, p.0, p.1);
                 return Gesture::Notes { id: cg.id, cell0, paint: None, mode: 0, sweep: (0.0, 0.0, -1) };
@@ -581,24 +594,9 @@ impl Stage {
             self.crank = Some(id);
             return Gesture::Knob { id, mode: 1, at, acc: 0.0, th0: 0.0, dial: gauge_angle(w.rpm(ci)) };
         }
-        let was = self.spin.take().filter(|p| p.c == id);
-        let rpm = was.as_ref().map(|p| p.rpm).unwrap_or(if w.cogs[ci].jam { 0.0 } else { w.rpm(ci) });
-        let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
-        self.spin = Some(Spin { c: id, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
+        let _ = ci;
+        self.hold_spin(w, id);
         Gesture::Knob { id, mode: 2, at, acc: 0.0, th0: 0.0, dial: 0.0 }
-    }
-    /// A hand on a turntable: the record follows the finger round, at the finger's speed, playing or paused; let go,
-    /// it springs back to its train's speed.
-    fn scratch_gesture(&mut self, w: &mut World, id: u32, s: (f64, f64)) -> Gesture {
-        let ci = w.cog_ix(id).unwrap();
-        let k = { let c = &w.cogs[ci]; self.to_screen(w, c.x, c.y) };
-        let at = (s.1 - k.1).atan2(s.0 - k.0);
-        self.buzz(6);
-        let was = self.spin.take().filter(|p| p.c == id);
-        let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
-        let rpm = was.as_ref().map(|p| p.rpm).unwrap_or(if w.cogs[ci].jam { 0.0 } else { w.rpm(ci) });
-        self.spin = Some(Spin { c: id, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
-        Gesture::Knob { id, mode: 3, at, acc: 0.0, th0: w.render_th(ci), dial: 0.0 }
     }
     fn group_gesture(&mut self, w: &mut World, s: (f64, f64)) -> Gesture {
         // seated readers in the group come free unless their disc moves too
@@ -923,16 +921,8 @@ impl Stage {
                     _ => {
                         *acc += wrap_pi(a - *at);
                         *at = a;
-                        if let Some(p) = &mut self.spin {
-                            p.samples.push((self.now, *acc));
-                            while p.samples.len() > 2 && p.samples[1].0 < self.now - 0.25 {
-                                p.samples.remove(0);
-                            }
-                        }
-                        // scratching: the record is where the finger has it, not only as fast
-                        if *mode == 3 {
-                            w.set_phase(ci, cogs_sim::wrap(*th0 + *acc));
-                        }
+                        let acc = *acc;
+                        self.spin_sample(*id, acc);
                     }
                 }
             }
@@ -1114,11 +1104,7 @@ impl Stage {
                         self.buzz(12);
                         self.changed(w, true);
                     }
-                    _ => {
-                        if let Some(p) = &mut self.spin {
-                            p.held = false;
-                        }
-                    }
+                    _ => self.let_go(*id),
                 }
             }
             Gesture::Notes { .. } => self.changed(w, false),
@@ -1188,13 +1174,11 @@ impl Stage {
                 self.buzz(8);
                 self.changed(w, true);
             }
-            Gesture::Knob { mode, .. } => {
+            Gesture::Knob { id, mode, .. } => {
                 self.knob = None;
                 self.crank = None;
                 if *mode >= 2 {
-                    if let Some(p) = &mut self.spin {
-                        p.held = false;
-                    }
+                    self.let_go(*id);
                 }
             }
             Gesture::Notes { id, cell0, paint, .. } => {
@@ -1323,13 +1307,11 @@ impl Stage {
                 }
                 true
             }
-            Gesture::Knob { mode, .. } => {
+            Gesture::Knob { id, mode, .. } => {
                 self.knob = None;
                 self.crank = None;
                 if *mode >= 2 {
-                    if let Some(p) = &mut self.spin {
-                        p.held = false;
-                    }
+                    self.let_go(*id);
                 }
                 true
             }
@@ -2045,7 +2027,8 @@ impl Stage {
         }
     }
     pub(super) fn to_start(&mut self, w: &mut World) {
-        self.spin = None;
+        self.spins.clear();
+        self.hands.clear();
         w.to_start();
         self.out.push(StageOut::Paused { paused: true, from_start: false });
         self.changed(w, false);

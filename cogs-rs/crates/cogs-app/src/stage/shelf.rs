@@ -463,8 +463,7 @@ impl Stage {
                 match mode {
                     0 => format!("phase: {:.1}°", cogs_sim::wrap(w.render_th(ci)) * 180.0 / std::f64::consts::PI),
                     1 => format!("speed rpm: {:.1}", w.rpm(ci)),
-                    3 => format!("scratch rpm: {:.1}", self.spin.as_ref().map(|s| s.rpm).unwrap_or(0.0)),
-                    _ => format!("scrub rpm: {:.1}", self.spin.as_ref().map(|s| s.rpm).unwrap_or(0.0)),
+                    _ => format!("scrub rpm: {:.1}", self.spin_of(*id).map(|s| s.rpm).unwrap_or(0.0)),
                 }
             }
             Gesture::Notes { id, .. } => {

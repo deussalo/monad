@@ -193,7 +193,8 @@ impl World {
             if motors.next().is_some() {
                 jam = true;
             }
-            let hand = comp.iter().copied().find(|&c| self.cogs[c].scrub.is_some());
+            // a hand on a deck holds only that record, which slips on its drive (as on a slipmat): the train runs on
+            let hand = comp.iter().copied().find(|&c| self.cogs[c].scrub.is_some() && !self.cogs[c].is_deck());
             let w_root = if let Some(h) = hand {
                 self.cogs[h].scrub.unwrap() * TAU / 60.0 / self.cogs[h].k.unwrap()
             } else if let Some(d) = driver {
@@ -206,6 +207,9 @@ impl World {
                 cg.jam = jam;
                 cg.w = if jam { 0.0 } else { cg.k.unwrap() * w_root };
                 cg.driver = driver;
+                if let (Some(rpm), true) = (cg.scrub, cg.is_deck()) {
+                    cg.w = rpm * TAU / 60.0;
+                }
             }
         }
         self.field_slots();

@@ -182,6 +182,11 @@ struct GripState {
     hinted: bool,
 }
 
+/// A finger scratching a deck: which, the finger's last angle about the hub, how far it has turned, and the record's
+/// angle when it took hold.
+#[derive(Clone, Copy, Debug)]
+struct Hand { c: u32, at: f64, acc: f64, th0: f64 }
+
 /// The speed knob being scrubbed: a hand on a turntable, sprung toward the drag's speed.
 struct Spin {
     c: u32,
@@ -214,7 +219,12 @@ pub struct Stage {
     /// Octave rows in the sphere's notes sheet.
     ball_rows: usize,
     grip: Option<GripState>,
-    spin: Option<Spin>,
+    /// Every plate under a hand or springing back from one: the speed knob's, and each scratched deck's.
+    spins: Vec<Spin>,
+    /// Fingers on decks, scratching: each its own, beside whatever else the other fingers do.
+    hands: BTreeMap<u64, Hand>,
+    /// Any deck's face scratches (not only a selected one's).
+    pub scratch_any: bool,
     /// The knob being turned: its cog and angle on screen.
     knob: Option<(u32, f64)>,
     /// A motor's speed dial is up.
@@ -306,7 +316,7 @@ impl Stage {
     pub fn new() -> Stage {
         Stage {
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
-            pinch: None, ball_rows: 3, grip: None, spin: None, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
+            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), scratch_any: false, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
@@ -759,35 +769,105 @@ impl Stage {
         const SPIN_HOLD: f64 = 26.0;
         const SPIN_FREE: f64 = 7.0;
         const SPIN_DAMP: f64 = 0.8;
-        let Some(p) = &mut self.spin else { return };
-        let Some(ci) = w.cog_ix(p.c) else {
-            self.spin = None;
-            return;
-        };
         let t = self.now;
-        let dt = (t - p.t).clamp(0.0, 0.1);
-        p.t = t;
-        let goal = if p.held { drag_rpm(p, t) } else { set_rpm(w, ci) };
-        let w0 = if p.held { SPIN_HOLD } else { SPIN_FREE };
-        let n = (dt * 240.0).ceil().max(1.0) as usize;
-        let h = dt / n as f64;
-        for _ in 0..n {
-            p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
-            p.rpm += p.v * h;
-        }
-        if !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5 {
+        let mut spins = std::mem::take(&mut self.spins);
+        spins.retain_mut(|p| {
+            let Some(ci) = w.cog_ix(p.c) else { return false };
+            let dt = (t - p.t).clamp(0.0, 0.1);
+            p.t = t;
+            let goal = if p.held { drag_rpm(p, t) } else { set_rpm(w, ci) };
+            let w0 = if p.held { SPIN_HOLD } else { SPIN_FREE };
+            let n = (dt * 240.0).ceil().max(1.0) as usize;
+            let h = dt / n as f64;
+            for _ in 0..n {
+                p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
+                p.rpm += p.v * h;
+            }
+            if !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5 {
+                w.retimed(|w| {
+                    w.cogs[ci].scrub = None;
+                    w.solve();
+                });
+                return false;
+            }
+            let rpm = p.rpm;
             w.retimed(|w| {
-                w.cogs[ci].scrub = None;
+                w.cogs[ci].scrub = Some(rpm);
                 w.solve();
             });
-            self.spin = None;
-            return;
-        }
-        let rpm = p.rpm;
-        w.retimed(|w| {
-            w.cogs[ci].scrub = Some(rpm);
-            w.solve();
+            true
         });
+        self.spins = spins;
+    }
+    pub(crate) fn spin_of(&self, c: u32) -> Option<&Spin> {
+        self.spins.iter().find(|p| p.c == c)
+    }
+    fn spin_mut(&mut self, c: u32) -> Option<&mut Spin> {
+        self.spins.iter_mut().find(|p| p.c == c)
+    }
+    /// Take hold of plate c: its spin from where it is now (or springing back), held.
+    fn hold_spin(&mut self, w: &World, c: u32) {
+        let Some(ci) = w.cog_ix(c) else { return };
+        let was = self.spins.iter().position(|p| p.c == c).map(|i| self.spins.swap_remove(i));
+        let rpm = was.as_ref().map(|p| p.rpm).unwrap_or(if w.cogs[ci].jam { 0.0 } else { w.rpm(ci) });
+        let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
+        self.spins.push(Spin { c, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
+    }
+    /// The finger's travel round plate c, for its speed.
+    fn spin_sample(&mut self, c: u32, acc: f64) {
+        let now = self.now;
+        if let Some(p) = self.spin_mut(c) {
+            p.samples.push((now, acc));
+            while p.samples.len() > 2 && p.samples[1].0 < now - 0.25 {
+                p.samples.remove(0);
+            }
+        }
+    }
+    fn let_go(&mut self, c: u32) {
+        if let Some(p) = self.spin_mut(c) {
+            p.held = false;
+        }
+    }
+
+    // ---------- scratching: fingers on decks ----------
+    /// The deck whose face is under s, if a press there scratches it.
+    fn deck_face(&self, w: &World, s: (f64, f64)) -> Option<u32> {
+        let p = self.to_world(w, s);
+        let ci = w.pick_cog(p.0, p.1, true, 0.0)?;
+        let c = &w.cogs[ci];
+        if !c.is_deck() || self.hands.values().any(|h| h.c == c.id) { return None }
+        let rs = c.radius() * w.s.zoom;
+        let cd = dist(self.to_screen(w, c.x, c.y), s);
+        if cd <= 22f64.max(rs * 0.3) || cd > rs { return None }
+        if !self.scratch_any && !self.is_sel(Sel::Cog(c.id)) && !self.group.contains(&Sel::Cog(c.id)) { return None }
+        Some(c.id)
+    }
+    fn hand_down(&mut self, w: &mut World, id: u64, c: u32, s: (f64, f64)) {
+        let Some(ci) = w.cog_ix(c) else { return };
+        let k = { let cg = &w.cogs[ci]; self.to_screen(w, cg.x, cg.y) };
+        let at = (s.1 - k.1).atan2(s.0 - k.0);
+        self.hold_spin(w, c);
+        self.hands.insert(id, Hand { c, at, acc: 0.0, th0: w.render_th(ci) });
+        self.buzz(6);
+    }
+    fn hand_move(&mut self, w: &mut World, id: u64, s: (f64, f64)) {
+        let Some(h) = self.hands.get_mut(&id) else { return };
+        let Some(ci) = w.cog_ix(h.c) else { return };
+        let k = { let cg = &w.cogs[ci]; (cg.x, cg.y) };
+        let k = self.to_screen(w, k.0, k.1);
+        let h = self.hands.get_mut(&id).unwrap();
+        let a = (s.1 - k.1).atan2(s.0 - k.0);
+        h.acc += wrap_pi(a - h.at);
+        h.at = a;
+        let (c, acc, th0) = (h.c, h.acc, h.th0);
+        self.spin_sample(c, acc);
+        // the record is where the finger has it, not only as fast
+        w.set_phase(ci, cogs_sim::wrap(th0 + acc));
+    }
+    fn hand_up(&mut self, id: u64) {
+        if let Some(h) = self.hands.remove(&id) {
+            self.let_go(h.c);
+        }
     }
 
     // ---------- drawing ----------
