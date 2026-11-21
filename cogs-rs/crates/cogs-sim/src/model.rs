@@ -262,11 +262,13 @@ pub enum VoiceKind {
     Cowbell,
     Wood,
     Cymbal,
+    /// A turntable: the reader plays a loop of a sample at the disc's phase under it (deck.rs). Pins do not sound it.
+    Deck,
 }
 impl VoiceKind {
-    pub const ALL: [VoiceKind; 11] = [
+    pub const ALL: [VoiceKind; 12] = [
         VoiceKind::Synth, VoiceKind::Kick, VoiceKind::Snare, VoiceKind::Hat, VoiceKind::Tom, VoiceKind::Clap,
-        VoiceKind::Rim, VoiceKind::Cowbell, VoiceKind::Wood, VoiceKind::Cymbal, VoiceKind::Wave,
+        VoiceKind::Rim, VoiceKind::Cowbell, VoiceKind::Wood, VoiceKind::Cymbal, VoiceKind::Wave, VoiceKind::Deck,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -281,13 +283,14 @@ impl VoiceKind {
             VoiceKind::Cowbell => "cowbell",
             VoiceKind::Wood => "wood",
             VoiceKind::Cymbal => "cymbal",
+            VoiceKind::Deck => "deck",
         }
     }
     pub fn from_name(s: &str) -> Option<VoiceKind> {
         VoiceKind::ALL.iter().copied().find(|k| k.name() == s)
     }
     pub fn is_drum(self) -> bool {
-        !matches!(self, VoiceKind::Synth | VoiceKind::Wave)
+        !matches!(self, VoiceKind::Synth | VoiceKind::Wave | VoiceKind::Deck)
     }
 }
 

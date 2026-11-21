@@ -12,6 +12,7 @@
 //! times to frames; it sets `clock.view` to the heard time (what is drawn), which `render_th`, the balls' drawn
 //! places and setPhase read.
 
+pub mod deck;
 pub mod edit;
 pub mod field;
 pub mod model;
@@ -23,6 +24,7 @@ pub mod solve;
 pub mod voice;
 pub mod world;
 
+pub use deck::{DeckMotion, DeckVoice};
 pub use edit::{CogKind, PartRef};
 pub use model::*;
 pub use motion::{Motion, MotionFrom};

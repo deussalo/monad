@@ -18,6 +18,7 @@ pub fn defaults(kind: VoiceKind) -> Value {
         VoiceKind::Wood => json!({"tune":2200,"decay":0.04}),
         VoiceKind::Cymbal => json!({"cutoff":5500,"tone":0.4,"decay":1.4}),
         VoiceKind::Wave => json!({"note":60,"octave":0,"semi":0}),
+        VoiceKind::Deck => json!({"sample":"","start":0,"len":2,"hold":false,"dir":1,"level":0.8}),
     }
 }
 
@@ -42,6 +43,7 @@ pub fn probe_defs(kind: VoiceKind) -> &'static [Def] {
     const WOOD: &[Def] = &[("tune", "tune Hz", 500.0, 5000.0), ("decay", "decay s", 0.01, 0.5), LEVEL, VEL];
     const CYMBAL: &[Def] = &[("cutoff", "cutoff Hz", 1000.0, 12000.0), ("tone", "tone", 0.0, 1.0), ("decay", "decay s", 0.1, 4.0), LEVEL, VEL];
     const WAVE: &[Def] = &[LEVEL, VEL];
+    const DECK: &[Def] = &[LEVEL];
     const LEVEL: Def = ("level", "level", 0.0, 1.5);
     const VEL: Def = ("velSense", "vel sense", 0.0, 1.0);
     match kind {
@@ -56,6 +58,7 @@ pub fn probe_defs(kind: VoiceKind) -> &'static [Def] {
         VoiceKind::Wood => WOOD,
         VoiceKind::Cymbal => CYMBAL,
         VoiceKind::Wave => WAVE,
+        VoiceKind::Deck => DECK,
     }
 }
 const PROBE_PREFER: [&str; 4] = ["cutoff", "tune", "bright", "decay"];

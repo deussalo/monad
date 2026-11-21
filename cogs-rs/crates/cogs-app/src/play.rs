@@ -6,8 +6,8 @@
 //! machine catches up the next block. Everything slow (compiling a patch, parsing JSON) happens on the sync thread,
 //! which watches the world and hands the audio thread ready-made values through a ring.
 use crate::midi::Midi;
-use cogs_dsp::{fields::FieldParams, ClimaxParams, CompiledPatch, Cmd, DrumVoice, Engine, ModalVoice, MotionProg, Sends, Strike, WavePatch};
-use cogs_sim::{Event, VoiceKind, World};
+use cogs_dsp::{fields::FieldParams, ClimaxParams, CompiledPatch, Cmd, DeckProg, DeckSet, DrumVoice, Engine, ModalVoice, MotionProg, Sample, Sends, Strike, WavePatch};
+use cogs_sim::{DeckVoice, Event, VoiceKind, World};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -97,6 +97,8 @@ enum Ctl {
     Cmd(Cmd),
     /// A motion whose start is in sim seconds (in `prog.f0`), turned into a frame on the audio thread.
     Motion(u32, u8, Option<MotionProg>),
+    /// A turntable's motion, its start in sim seconds as `Motion`'s.
+    DeckPos(u32, Option<DeckProg>),
 }
 
 /// Before a whole world replaces another: start the new voices' versions past every old one, so the sync thread
@@ -127,8 +129,17 @@ pub struct Shared {
     /// Keys go to `rec` too, stamped with the sim time heard with them, while this is set.
     pub recording: AtomicBool,
     pub rec: Mutex<Consumer<RecEv>>,
+    /// Samples loaded this session, by name: kept in memory only, never in the save. A turntable names one.
+    pub samples: Mutex<HashMap<String, Arc<Sample>>>,
+    /// Bumped on each load, so turntables naming a sample just loaded pick it up.
+    pub samples_ver: AtomicU32,
 }
 impl Shared {
+    /// Keep a decoded sample under `name` (replacing one of that name) for turntables to play.
+    pub fn add_sample(&self, name: &str, s: Sample) {
+        if let Ok(mut m) = self.samples.lock() { m.insert(name.to_string(), Arc::new(s)); }
+        self.samples_ver.fetch_add(1, Relaxed);
+    }
     pub fn midi(&self, m: Midi) { if let Ok(mut p) = self.midi_tx.lock() { let _ = p.push(m); } }
     pub fn heard(&self) -> f64 { f64::from_bits(self.meters.heard.load(Relaxed)) }
 }
@@ -184,7 +195,7 @@ pub fn parts(world: World, sr: f32) -> (Arc<Shared>, Render, Sync) {
     let velcurve = world.s.vel_curve;
     let sh = Arc::new(Shared { world: Mutex::new(world), listen: Mutex::new(Listen::default()), meters: Meters::default(), midi_part: AtomicU32::new(0),
         velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), lookahead: AtomicU64::new(0),
-        recording: AtomicBool::new(false), rec: Mutex::new(rc) });
+        recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0) });
     // Room for the busiest shipped world: every field with its reverb, and plenty of synth racks.
     let engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
     let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: 0., held: [0; 128],
@@ -225,22 +236,25 @@ pub struct Sync {
     space: String, climax: String, master: f64, bpm: f64, listen_e: f32,
     fields: HashMap<i32, String>,
     motions: HashMap<(u32, u8), (u64, f64, f64, f64, f64, f64)>,
+    /// turntables: the settings sent (and the sample registry's version then), and the motion sent
+    decks: HashMap<u32, (DeckVoice, u32)>,
+    deck_pos: HashMap<u32, (f64, f64, f64)>,
     /// what did not fit in the ring last step
     backlog: std::collections::VecDeque<Ctl>,
 }
 impl Sync {
     fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>) -> Self {
         Sync { tx, dead, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
-            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), backlog: Default::default() }
+            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), backlog: Default::default() }
     }
     /// Forget what was sent, so the next step sends everything again (a world replaced whole, whose voices' `ver`
     /// counts start over).
     pub fn forget(&mut self) {
         self.vers.clear(); self.space.clear(); self.climax.clear(); self.master = f64::NAN; self.bpm = f64::NAN; self.listen_e = f32::NAN;
-        self.fields.clear(); self.motions.clear();
+        self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear();
     }
     pub fn step(&mut self, sh: &Shared) {
-        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, backlog } = self;
+        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, backlog } = self;
         let (vers, compiled, space, climax, master, bpm, listen_e, fields, motions) = (vers, compiled, space, climax, master, bpm, listen_e, fields, motions);
         {
         while dead.pop().is_ok() {}
@@ -287,6 +301,32 @@ impl Sync {
                 cmds.push(Ctl::Motion(k.0, k.1, Some(prog)));
             });
             motions.retain(|k, _| { let keep = seen.contains(k); if !keep { cmds.push(Ctl::Motion(k.0, k.1, None)) } keep });
+            // turntables: a sample, loop or mode changed (or a sample named was just loaded), and where the disc is
+            let sv = sh.samples_ver.load(Relaxed);
+            let mut on_deck = Vec::new();
+            for r in w.readers.iter().filter(|r| r.voice.kind == VoiceKind::Deck) {
+                on_deck.push(r.id);
+                let dv = DeckVoice::of(&r.voice);
+                if decks.get(&r.id).map_or(false, |(d, v)| *d == dv && *v == sv) { continue }
+                let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
+                let set = smp.map(|sample| {
+                    let secs = sample.secs();
+                    let start = dv.start.min((secs - 0.02).max(0.));
+                    DeckSet { start, len: dv.len.min(secs - start).max(0.02), hold: dv.hold, level: dv.level as f32, pan: 0., sample }
+                });
+                cmds.push(Ctl::Cmd(Cmd::Deck { part: r.id, set }));
+                decks.insert(r.id, (dv, sv));
+            }
+            decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); } keep });
+            w.decks(&mut |m| {
+                // send only when the disc has not done what was last said: a new speed, or a jump (a hand on it)
+                if let Some(&(t0, ph0, rate)) = deck_pos.get(&m.reader) {
+                    let said = ph0 + rate * (m.t0 - t0);
+                    if (said - m.ph0).abs() < 1e-5 && (rate - m.rate).abs() < 1e-9 { return }
+                }
+                deck_pos.insert(m.reader, (m.t0, m.ph0, m.rate));
+                cmds.push(Ctl::DeckPos(m.reader, Some(DeckProg { f0: m.t0, ph0: m.ph0, rate: m.rate })));
+            });
         }
         if let Ok(l) = sh.listen.lock() { if l.e != *listen_e { *listen_e = l.e; cmds.push(Ctl::Cmd(Cmd::Listen { e: l.e })) } }
         let gone: Vec<u32> = vers.keys().copied().filter(|id| !present.contains(id)).collect();
@@ -302,6 +342,8 @@ impl Sync {
                     cmds.push(Ctl::Patch(id, cp)); cmds.push(Ctl::Prep(id, Prep::Wave { level, vel_sense }));
                 }
                 VoiceKind::Synth => cmds.push(Ctl::Prep(id, Prep::Modal { voice: ModalVoice::from_json(&j), level, vel_sense })),
+                // a turntable sounds by itself, not by its pins: it has no prep
+                VoiceKind::Deck => {}
                 _ => if let Some(d) = DrumVoice::from_json(&j) { cmds.push(Ctl::Prep(id, Prep::Drum { voice: d, level, vel_sense })) },
             }
         }
@@ -405,6 +447,12 @@ impl Render {
                     let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
                     self.engine.command(Cmd::Motion { part, slot, prog })
                 }
+                Ctl::DeckPos(part, prog) => {
+                    let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);
+                    let h = self.horizon.max(f0) as f64;
+                    let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
+                    self.engine.command(Cmd::DeckPos { part, prog })
+                }
             }
         }
         let watch = self.sh.meters.watch.load(Relaxed);
@@ -467,6 +515,8 @@ impl Render {
         }
         self.engine.process(l, r);
         for p in self.engine.retired() { let _ = self.dead.push(p); }
+        // the registry still holds each sample, so letting go of the engine's copy frees nothing here
+        for _ in self.engine.retired_samples() {}
         let mut seen = [(0u16, 0f64); MOD_SLOTS];
         let k = if self.watching != 0 { self.engine.watched(&mut seen) } else { 0 };
         let m = &self.sh.meters;
