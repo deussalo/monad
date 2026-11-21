@@ -178,7 +178,7 @@ impl GlowLayer {
         }).collect();
         srcs.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         srcs.truncate(MAX_SRC);
-        let frame = Frame { srcs, p: self.params, t: now as f32, origin: rect.min };
+        let frame = Frame { srcs, p: self.params, t: now as f32, origin: rect.min, view: (s as f32, ox as f32, oy as f32) };
         let (gl, shaders, err) = (self.gl.clone(), self.shaders.clone(), self.error.clone());
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let Ok(mut g) = gl.lock() else { return };
@@ -198,7 +198,9 @@ impl GlowLayer {
     }
 }
 
-struct Frame { srcs: Vec<Src>, p: GlowParams, t: f32, origin: egui::Pos2 }
+struct Frame { srcs: Vec<Src>, p: GlowParams, t: f32, origin: egui::Pos2,
+    /// the stage's world-to-screen transform (scale, offset x, y), so the trail can follow the camera
+    view: (f32, f32, f32) }
 
 const VS: &str = r#"
 out vec2 v_uv;
@@ -212,7 +214,9 @@ void main() {
 /// Emit + trail: last frame's light moved, spread, faded, plus each source's analyser.
 ///
 /// What every pass is given (declare what you use; unused uniforms are fine):
-/// - `v_uv` 0..1 over the buffer (y up); `u_size` the buffer in pixels; `u_t` seconds, `u_dt` this frame's seconds
+/// - `v_uv` 0..1 over the buffer (y up); `u_size` the buffer in pixels; `u_t` seconds, `u_dt` this frame's seconds;
+///   `u_scale` buffer pixels per world unit (the camera's zoom: multiply speeds and sizes by it to keep them to the
+///   machine as the view zooms). The trail is carried along when the camera pans or zooms (a reprojection before emit).
 /// - emit only: `u_prev` (last frame's trail), `u_bands` (BANDS × 32 texture: row i = source i, x = band low..high,
 ///   `.r` smoothed level, `.g` the raw latest analysis, both 0..1, dB-scaled), `u_n` sources, `u_src[i]` =
 ///   (x, y, radius in buffer pixels, overall level 0..1), and the knobs: `u_fade` (this frame's trail multiplier from
@@ -283,6 +287,19 @@ void main() {
 }
 "#;
 
+/// The trail carried to the camera's new view (a pan or a zoom): each pixel reads where its world point was last frame.
+const FS_REPROJECT: &str = r#"
+in vec2 v_uv;
+out vec4 o;
+uniform sampler2D u_src;
+uniform vec2 u_size;
+uniform vec3 u_map;
+void main() {
+    vec2 q = (v_uv * u_size * u_map.x + u_map.yz) / u_size;
+    o = (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) ? vec4(0.0) : texture(u_src, q);
+}
+"#;
+
 const FS_BLUR: &str = r#"
 in vec2 v_uv;
 out vec4 o;
@@ -314,7 +331,8 @@ void main() {
 
 struct Target { tex: glow::Texture, fbo: glow::Framebuffer }
 
-unsafe fn set_common(gl: &glow::Context, p: glow::Program, w: i32, h: i32, t: f32, dt: f32) {
+unsafe fn set_common(gl: &glow::Context, p: glow::Program, w: i32, h: i32, t: f32, dt: f32, scale: f32) {
+    gl.uniform_1_f32(gl.get_uniform_location(p, "u_scale").as_ref(), scale);
     gl.uniform_2_f32(gl.get_uniform_location(p, "u_size").as_ref(), w as f32, h as f32);
     gl.uniform_1_f32(gl.get_uniform_location(p, "u_t").as_ref(), t);
     gl.uniform_1_f32(gl.get_uniform_location(p, "u_dt").as_ref(), dt);
@@ -328,6 +346,8 @@ struct GlowGl {
     emit: Option<glow::Program>,
     blur: Option<glow::Program>,
     comp: Option<glow::Program>,
+    reproject: Option<glow::Program>,
+    last_view: Option<(f32, f32, f32)>,
     bands: Option<glow::Texture>,
     /// trail ping-pong, then two blur targets
     tg: Vec<Target>,
@@ -359,17 +379,18 @@ unsafe fn program(gl: &glow::Context, fs: &str) -> Result<glow::Program, String>
 
 impl GlowGl {
     unsafe fn destroy(self, gl: &glow::Context) {
-        for p in [self.emit, self.blur, self.comp].into_iter().flatten() { gl.delete_program(p) }
+        for p in [self.emit, self.blur, self.comp, self.reproject].into_iter().flatten() { gl.delete_program(p) }
         if let Some(v) = self.vao { gl.delete_vertex_array(v) }
         if let Some(t) = self.bands { gl.delete_texture(t) }
         for t in self.tg { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
-        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: true, last_t: None };
+        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: true, last_t: None };
         let r = (|| -> Result<(), String> {
             g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
             g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
             g.comp = Some(program(gl, &shaders.comp).map_err(|e| format!("comp: {e}"))?);
+            g.reproject = Some(program(gl, FS_REPROJECT).map_err(|e| format!("reproject: {e}"))?);
             g.vao = Some(gl.create_vertex_array()?);
             let t = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -453,6 +474,24 @@ impl GlowGl {
         gl.viewport(0, 0, w, h);
 
         let (prev, next) = (self.cur, 1 - self.cur);
+        // the camera moved: carry the trail to the new view first (into 2, which emit then reads as last frame)
+        let mut prev_tex = self.tg[prev].tex;
+        let (s1, ox1, oy1) = f.view;
+        if let Some((s0, ox0, oy0)) = self.last_view.filter(|v| (v.0 - s1).abs() > 1e-6 * s1 || (v.1 - ox1).abs() > 1e-3 || (v.2 - oy1).abs() > 1e-3) {
+            let r = s0 / s1;
+            let (gx, gy) = (f.origin.x, f.origin.y);
+            let bx0 = ((gx - ox1) * r + ox0 - gx) * k;
+            let by0 = h as f32 * (1. - r) - ((gy - oy1) * r + oy0 - gy) * k;
+            let pr = self.reproject.unwrap();
+            gl.use_program(Some(pr));
+            gl.uniform_1_i32(gl.get_uniform_location(pr, "u_src").as_ref(), 0);
+            gl.uniform_2_f32(gl.get_uniform_location(pr, "u_size").as_ref(), w as f32, h as f32);
+            gl.uniform_3_f32(gl.get_uniform_location(pr, "u_map").as_ref(), r, bx0, by0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex));
+            self.pass(gl, pr, Some(self.tg[2].fbo));
+            prev_tex = self.tg[2].tex;
+        }
+        self.last_view = Some(f.view);
         let pe = self.emit.unwrap();
         gl.use_program(Some(pe));
         let u = |n: &str| gl.get_uniform_location(pe, n);
@@ -477,7 +516,8 @@ impl GlowGl {
         gl.uniform_3_f32_slice(u("u_mid").as_ref(), &p.mid);
         gl.uniform_3_f32_slice(u("u_high").as_ref(), &p.high);
         gl.uniform_1_f32_slice(u("u_x").as_ref(), &p.x);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[prev].tex));
+        gl.uniform_1_f32(u("u_scale").as_ref(), f.view.0 * k);
+        gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex));
         self.pass(gl, pe, Some(self.tg[next].fbo));
         self.cur = next;
 
@@ -485,7 +525,7 @@ impl GlowGl {
         gl.use_program(Some(pb));
         gl.uniform_1_i32(gl.get_uniform_location(pb, "u_src").as_ref(), 0);
         gl.uniform_1_f32_slice(gl.get_uniform_location(pb, "u_x").as_ref(), &p.x);
-        set_common(gl, pb, w, h, f.t, dt);
+        set_common(gl, pb, w, h, f.t, dt, f.view.0 * k);
         let step = gl.get_uniform_location(pb, "u_step");
         let upass = gl.get_uniform_location(pb, "u_pass");
         // the trail into 3 (no blur), or blurred through 2 and 3, each pass twice as wide as the one before
@@ -522,7 +562,7 @@ impl GlowGl {
         gl.uniform_1_i32(gl.get_uniform_location(pc, "u_trail").as_ref(), 1);
         gl.uniform_1_f32(gl.get_uniform_location(pc, "u_exposure").as_ref(), p.exposure);
         gl.uniform_1_f32_slice(gl.get_uniform_location(pc, "u_x").as_ref(), &p.x);
-        set_common(gl, pc, w, h, f.t, dt);
+        set_common(gl, pc, w, h, f.t, dt, f.view.0 * k);
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[self.cur].tex));
         gl.active_texture(glow::TEXTURE0);
