@@ -11,6 +11,8 @@ pub mod bezel;
 pub mod deck;
 pub mod draw;
 pub mod edits;
+/// The background glow: each sounding part's spectrum as light.
+pub mod glow;
 mod gesture;
 mod icon_data;
 pub mod icons;
@@ -207,6 +209,8 @@ struct LastTap {
 }
 
 pub struct Stage {
+    /// The background glow (feed it each frame: `glow.feed`).
+    pub glow: glow::GlowLayer,
     pub sel: Option<Sel>,
     pub group: Vec<Sel>,
     /// The room's bezel is up (a tap on empty ground with nothing selected).
@@ -326,6 +330,7 @@ impl Default for Stage {
 impl Stage {
     pub fn new() -> Stage {
         Stage {
+            glow: glow::GlowLayer::new(),
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
             pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
@@ -933,6 +938,8 @@ impl Stage {
     fn draw(&mut self, painter: &egui::Painter, w: &World) {
         painter.rect_filled(self.rect, 0.0, BG);
         let pen = self.pen(painter, w);
+        let now = painter.ctx().input(|i| i.time);
+        self.glow.paint(painter, self.rect, w, pen.s, pen.ox, pen.oy, now);
         let mut marks = Marks { score_zoom: self.score_zoom(w), lib: Some(self.lib.clone()), ..Marks::default() };
         if let Some(Sel::Dot { cog, ring, a }) = self.sel {
             marks.dot = Some((cog, ring, a));

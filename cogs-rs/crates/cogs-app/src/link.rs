@@ -46,6 +46,8 @@ pub struct AudioSide {
     peak: f32,
     /// keys heard while recording, stamped with their sim time, for the next state message
     rec: Vec<crate::play::RecEv>,
+    /// the glow analysis last posted (meters.glow_seq)
+    glow_seq: u32,
 }
 
 impl AudioSide {
@@ -54,7 +56,7 @@ impl AudioSide {
         let mut w = World::new();
         w.set_paused(true);
         let (sh, render, sync) = play::parts(w, sr);
-        AudioSide { sh, render, sync, sr: sr as f64, quanta: 0, l: [0.; QUANTUM], r: [0.; QUANTUM], out: String::with_capacity(1 << 16), peak: 0., rec: Vec::with_capacity(256) }
+        AudioSide { sh, render, sync, sr: sr as f64, quanta: 0, l: [0.; QUANTUM], r: [0.; QUANTUM], out: String::with_capacity(1 << 16), peak: 0., rec: Vec::with_capacity(256), glow_seq: 0 }
     }
 
     /// One message from the UI.
@@ -179,6 +181,20 @@ impl AudioSide {
             for (i, e) in self.rec.iter().enumerate() { let _ = write!(self.out, "{}[{},{},{},{}]", if i > 0 { "," } else { "" }, e.on as u8, e.note, e.vel, e.at); }
             self.out.push(']');
             self.rec.clear();
+        }
+        // each sounding part's spectrum, when there is a new one (the glow): [id, level, bands..], 0..255
+        let gs = m.glow_seq.load(Relaxed);
+        if gs != self.glow_seq {
+            self.glow_seq = gs;
+            let mut g = crate::glow::Spectra::default();
+            m.glow_into(&mut g);
+            let _ = write!(self.out, r#","gseq":{},"taps":["#, gs);
+            for (i, t) in g.taps.iter().enumerate() {
+                let _ = write!(self.out, "{}[{},{}", if i > 0 { "," } else { "" }, t.id, (t.level * 255.) as u8);
+                for b in t.bands { let _ = write!(self.out, ",{}", (b * 255.).round() as u8); }
+                self.out.push(']');
+            }
+            self.out.push(']');
         }
         // the balls, every other post: their places and trails, which the UI draws at its heard time
         if !w.pits.is_empty() && self.quanta % 16 == 0 {

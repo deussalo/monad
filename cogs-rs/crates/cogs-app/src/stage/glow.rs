@@ -1,0 +1,533 @@
+//! The stage's background glow: every sounding part breathes a cloud of light into the ground behind the machine,
+//! shaped and coloured by its own spectrum (a plain analyser per part, cogs_dsp::tap).
+//!
+//! How it is drawn (all cheap, at a fraction of the screen's resolution, under everything else on the stage):
+//! 1. **Emit + trail** (one pass, ping-ponged): last frame's light, advected a little by a slow swirl and drift, spread
+//!    to its neighbours and faded, plus this frame's emission. Each source emits its analyser wrapped round itself:
+//!    the angle about the part picks the band (low at the top, mirrored left and right), the band's level pushes the
+//!    light out from the part's rim, and the band's colour comes from the palette.
+//! 2. **Blur**: a separable gaussian, horizontal then vertical.
+//! 3. **Composite**: added over the stage's ground, tone-mapped so it never clips.
+//!
+//! Everything tweakable is in `GlowParams`.
+use cogs_sim::World;
+use eframe::egui;
+use eframe::egui_glow;
+use eframe::glow::{self, HasContext};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+pub use crate::glow::{Spectra, Tap, BANDS};
+
+/// The most sources drawn at once (the loudest win).
+pub const MAX_SRC: usize = 32;
+
+/// The glow's knobs.
+#[derive(Clone, Copy, Debug)]
+pub struct GlowParams {
+    pub on: bool,
+    /// The light's buffers are the screen's pixels over this.
+    pub downscale: f32,
+    /// Seconds for the trail to fall to half.
+    pub half_life: f32,
+    /// How much of each pixel's light spreads to its neighbours each frame, 0..1.
+    pub diffuse: f32,
+    /// The swirl's speed, buffer pixels per second, and its scale (pixels per eddy).
+    pub swirl: f32,
+    pub swirl_scale: f32,
+    /// A steady drift, buffer pixels per second (y down): light rising like smoke has y < 0.
+    pub drift: [f32; 2],
+    /// Light pushed outward from each source, buffer pixels per second.
+    pub expand: f32,
+    /// The blur's radius, buffer pixels.
+    pub blur: f32,
+    /// How far a band at full scale throws its light past the part's rim, in part radii.
+    pub spread: f32,
+    /// Emission strength, and the curve on band levels (above 1: only loud bands show).
+    pub gain: f32,
+    pub gamma: f32,
+    /// A soft glow at the part itself, by its overall level.
+    pub core: f32,
+    /// The smallest radius a source counts as, in screen points (far out, parts stay visible by their light).
+    pub min_r: f32,
+    /// The palette, low to high frequency.
+    pub low: [f32; 3],
+    pub mid: [f32; 3],
+    pub high: [f32; 3],
+    /// Overall brightness at the composite, and its saturation point (tone mapping).
+    pub exposure: f32,
+    /// Band smoothing, seconds: rising and falling.
+    pub attack: f32,
+    pub release: f32,
+    /// Blur passes (each a horizontal and a vertical gaussian, the radius growing each time).
+    pub blur_passes: u32,
+    /// Free knobs for custom shaders: `u_x[0..8]`.
+    pub x: [f32; 8],
+}
+impl Default for GlowParams {
+    fn default() -> Self {
+        GlowParams {
+            on: true, downscale: 4.0, half_life: 0.45, diffuse: 0.35, swirl: 14.0, swirl_scale: 40.0, drift: [0.0, -4.0], expand: 6.0,
+            blur: 3.0, spread: 1.6, gain: 0.55, gamma: 1.6, core: 0.25, min_r: 18.0,
+            low: [1.0, 0.25, 0.45], mid: [0.25, 0.85, 1.0], high: [0.85, 0.6, 1.0],
+            exposure: 1.3, attack: 0.03, release: 0.35, blur_passes: 1, x: [0.; 8],
+        }
+    }
+}
+
+impl GlowParams {
+    /// The knobs from JSON (`{"half_life": 0.6, "low": [1, 0.2, 0.4], ...}`), each missing one left as it is.
+    pub fn merge_json(&mut self, j: &serde_json::Value) {
+        let f = |k: &str, v: &mut f32| if let Some(x) = j.get(k).and_then(|x| x.as_f64()) { *v = x as f32 };
+        let a = |k: &str, v: &mut [f32]| if let Some(x) = j.get(k).and_then(|x| x.as_array()) { for (d, s) in v.iter_mut().zip(x) { if let Some(s) = s.as_f64() { *d = s as f32 } } };
+        if let Some(b) = j.get("on").and_then(|x| x.as_bool()) { self.on = b }
+        f("downscale", &mut self.downscale); f("half_life", &mut self.half_life); f("diffuse", &mut self.diffuse);
+        f("swirl", &mut self.swirl); f("swirl_scale", &mut self.swirl_scale); a("drift", &mut self.drift); f("expand", &mut self.expand);
+        f("blur", &mut self.blur); f("spread", &mut self.spread); f("gain", &mut self.gain); f("gamma", &mut self.gamma);
+        f("core", &mut self.core); f("min_r", &mut self.min_r); a("low", &mut self.low); a("mid", &mut self.mid); a("high", &mut self.high);
+        f("exposure", &mut self.exposure); f("attack", &mut self.attack); f("release", &mut self.release); a("x", &mut self.x);
+        if let Some(n) = j.get("blur_passes").and_then(|x| x.as_u64()) { self.blur_passes = n.min(8) as u32 }
+    }
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "on": self.on, "downscale": self.downscale, "half_life": self.half_life, "diffuse": self.diffuse, "swirl": self.swirl,
+            "swirl_scale": self.swirl_scale, "drift": self.drift, "expand": self.expand, "blur": self.blur, "blur_passes": self.blur_passes,
+            "spread": self.spread, "gain": self.gain, "gamma": self.gamma, "core": self.core, "min_r": self.min_r, "low": self.low, "mid": self.mid,
+            "high": self.high, "exposure": self.exposure, "attack": self.attack, "release": self.release, "x": self.x })
+    }
+}
+
+/// The glow's fragment shaders (GLSL ES 3.00 bodies, without the `#version` line: it and `precision highp float;`
+/// are put in front). Replaceable at run time (`GlowLayer::set_shaders`), so a look can be tried without a rebuild.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shaders { pub emit: String, pub blur: String, pub comp: String }
+impl Default for Shaders { fn default() -> Self { Shaders { emit: FS_EMIT.into(), blur: FS_BLUR.into(), comp: FS_COMP.into() } } }
+
+/// One source as drawn this frame, in screen points.
+#[derive(Clone, Copy, Debug)]
+pub struct Src { pub x: f32, pub y: f32, pub r: f32, pub level: f32, pub bands: [f32; BANDS], pub raw: [f32; BANDS] }
+
+#[derive(Clone, Copy)]
+struct Smooth { level: f32, bands: [f32; BANDS], target: Tap, seen: f64 }
+
+/// The stage's glow: fed spectra, it keeps each part's smoothed analyser and paints the layer.
+pub struct GlowLayer {
+    pub params: GlowParams,
+    smooth: HashMap<u32, Smooth>,
+    seq: u32,
+    last_t: Option<f64>,
+    gl: Arc<Mutex<Option<GlowGl>>>,
+    shaders: Arc<Shaders>,
+    /// Why the glow is not drawing (a shader that would not compile, no framebuffer), once it has tried.
+    pub error: Arc<Mutex<Option<String>>>,
+}
+impl Default for GlowLayer { fn default() -> Self { GlowLayer::new() } }
+
+impl GlowLayer {
+    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
+    pub fn shaders(&self) -> &Shaders { &self.shaders }
+    /// New shaders: compiled on the next paint.
+    pub fn set_shaders(&mut self, s: Shaders) { self.shaders = Arc::new(s) }
+
+    /// The latest analysis (call every frame; the same `seq` again is ignored).
+    pub fn feed(&mut self, s: &Spectra, now: f64) {
+        if s.seq == self.seq { return }
+        self.seq = s.seq;
+        for t in &s.taps {
+            let e = self.smooth.entry(t.id).or_insert(Smooth { level: 0., bands: [0.; BANDS], target: *t, seen: now });
+            e.target = *t; e.seen = now;
+        }
+        // a tap the audio no longer reports has gone quiet
+        for (id, e) in self.smooth.iter_mut() {
+            if !s.taps.iter().any(|t| t.id == *id) { e.target.level = 0.; e.target.bands = [0.; BANDS]; }
+        }
+    }
+
+    fn step(&mut self, now: f64) {
+        let dt = self.last_t.map_or(1. / 60., |t| (now - t).clamp(0., 0.1)) as f32;
+        self.last_t = Some(now);
+        let (ka, kr) = (1. - (-dt / self.params.attack.max(1e-3)).exp(), 1. - (-dt / self.params.release.max(1e-3)).exp());
+        let ease = |v: &mut f32, t: f32| { *v += (t - *v) * if t > *v { ka } else { kr } };
+        for e in self.smooth.values_mut() {
+            ease(&mut e.level, e.target.level);
+            for (b, t) in e.bands.iter_mut().zip(e.target.bands) { ease(b, t) }
+        }
+        self.smooth.retain(|_, e| e.level > 1e-3 || e.target.level > 0. || now - e.seen < 2.);
+    }
+
+    /// Where each part sounds from and how big it is, in world units: the disc a reader reads, a pad, a box, a string.
+    pub fn place(w: &World, id: u32) -> Option<(f64, f64, f64)> {
+        if let Some(r) = w.readers.iter().find(|r| r.id == id) {
+            if let Some(ci) = r.on.and_then(|c| w.cog_ix(c)) { let c = &w.cogs[ci]; return Some((c.x, c.y, c.radius())) }
+            let l = ((r.x2 - r.x1).hypot(r.y2 - r.y1) / 2.).max(8.);
+            return Some(((r.x1 + r.x2) / 2., (r.y1 + r.y2) / 2., l));
+        }
+        if let Some(p) = w.pads.iter().find(|p| p.id == id) { return Some((p.x, p.y, p.r)) }
+        if let Some(p) = w.pits.iter().find(|p| p.id == id) { return Some((p.x, p.y, p.w.max(p.h) / 2.)) }
+        if let Some(s) = w.strings.iter().find(|s| s.id == id) { return Some(((s.x1 + s.x2) / 2., (s.y1 + s.y2) / 2., ((s.x2 - s.x1).hypot(s.y2 - s.y1) / 2.).max(8.))) }
+        None
+    }
+
+    /// Paint the layer into `rect` (call right after the ground, before the parts). `s`, `ox`, `oy`: the stage's
+    /// world-to-screen transform (screen = world × s + o, in points); `now` the egui time, seconds.
+    pub fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect, w: &World, s: f64, ox: f64, oy: f64, now: f64) {
+        self.step(now);
+        if !self.params.on { return }
+        let mut srcs: Vec<Src> = self.smooth.iter().filter_map(|(id, e)| {
+            let (x, y, r) = Self::place(w, *id)?;
+            Some(Src { x: (x * s + ox) as f32, y: (y * s + oy) as f32, r: ((r * s) as f32).max(self.params.min_r), level: e.level, bands: e.bands, raw: e.target.bands })
+        }).collect();
+        srcs.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
+        srcs.truncate(MAX_SRC);
+        let frame = Frame { srcs, p: self.params, t: now as f32, origin: rect.min };
+        let (gl, shaders, err) = (self.gl.clone(), self.shaders.clone(), self.error.clone());
+        let cb = egui_glow::CallbackFn::new(move |info, painter| {
+            let Ok(mut g) = gl.lock() else { return };
+            let ctx = painter.gl();
+            if g.as_ref().map_or(true, |g| *g.shaders != *shaders) {
+                if let Some(old) = g.take() { unsafe { old.destroy(ctx) } }
+                let ng = unsafe { GlowGl::new(ctx, shaders.clone()) };
+                if let Ok(mut e) = err.lock() { *e = ng.error.clone() }
+                *g = Some(ng);
+            }
+            if let Some(g) = g.as_mut() {
+                unsafe { g.draw(ctx, &info, &frame, painter.intermediate_fbo()) }
+                if g.error.is_some() { if let Ok(mut e) = err.lock() { if e.is_none() { *e = g.error.clone() } } }
+            }
+        });
+        painter.add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+    }
+}
+
+struct Frame { srcs: Vec<Src>, p: GlowParams, t: f32, origin: egui::Pos2 }
+
+const VS: &str = r#"
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// Emit + trail: last frame's light moved, spread, faded, plus each source's analyser.
+///
+/// What every pass is given (declare what you use; unused uniforms are fine):
+/// - `v_uv` 0..1 over the buffer (y up); `u_size` the buffer in pixels; `u_t` seconds, `u_dt` this frame's seconds
+/// - emit only: `u_prev` (last frame's trail), `u_bands` (BANDS × 32 texture: row i = source i, x = band low..high,
+///   `.r` smoothed level, `.g` the raw latest analysis, both 0..1, dB-scaled), `u_n` sources, `u_src[i]` =
+///   (x, y, radius in buffer pixels, overall level 0..1), and the knobs: `u_fade` (this frame's trail multiplier from
+///   half_life), `u_diffuse`, `u_swirl`, `u_swirl_scale`, `u_drift`, `u_expand`, `u_spread`, `u_gain`, `u_gamma`,
+///   `u_core`, `u_low`/`u_mid`/`u_high` (palette), `u_x[8]` (free knobs)
+/// - blur: `u_src` (the image), `u_step` (one tap's offset in uv), `u_pass` (0-based), `u_x[8]`
+/// - comp: `u_src` (the blurred light), `u_trail` (the unblurred trail), `u_exposure`, `u_x[8]`; its output is
+///   added (ONE, ONE) over the stage's ground: alpha is ignored.
+const FS_EMIT: &str = r#"
+in vec2 v_uv;
+out vec4 o;
+uniform sampler2D u_prev;
+uniform sampler2D u_bands;
+uniform vec2 u_size;
+uniform int u_n;
+uniform vec4 u_src[32];
+uniform float u_t, u_dt, u_fade, u_diffuse, u_swirl, u_swirl_scale, u_expand, u_spread, u_gain, u_gamma, u_core;
+uniform vec2 u_drift;
+uniform vec3 u_low, u_mid, u_high;
+uniform float u_x[8];
+const float TAU = 6.2831853;
+vec3 pal(float f) { return f < 0.5 ? mix(u_low, u_mid, f * 2.0) : mix(u_mid, u_high, f * 2.0 - 1.0); }
+// a smooth, divergence-free swirl: the curl of a few travelling sines
+vec2 swirl(vec2 p) {
+    float t = u_t * 0.15;
+    vec2 q = p / u_swirl_scale;
+    float dx = cos(q.y * 1.3 + t) * 1.3 + cos(q.y * 2.7 - t * 1.7 + q.x * 0.6) * 0.8;
+    float dy = -cos(q.x * 1.1 - t * 1.2) * 1.1 - cos(q.x * 2.3 + t * 0.9 + q.y * 0.5) * 0.9;
+    return vec2(dx, dy) * 0.5;
+}
+void main() {
+    vec2 px = v_uv * u_size;
+    // the flow at this pixel: swirl, drift, and away from the nearest loud source
+    vec2 vel = swirl(px) * u_swirl + u_drift;
+    for (int i = 0; i < 32; i++) {
+        if (i >= u_n) break;
+        vec4 s = u_src[i];
+        vec2 d = px - s.xy; float l = length(d) + 1e-3;
+        vel += d / l * u_expand * s.w * exp(-l / (s.z * 3.0));
+    }
+    vec2 from = (px - vel * u_dt) / u_size;
+    vec2 tx = 1.0 / u_size;
+    vec3 c = texture(u_prev, from).rgb;
+    vec3 nb = (texture(u_prev, from + vec2(tx.x, 0.0)).rgb + texture(u_prev, from - vec2(tx.x, 0.0)).rgb
+             + texture(u_prev, from + vec2(0.0, tx.y)).rgb + texture(u_prev, from - vec2(0.0, tx.y)).rgb) * 0.25;
+    c = mix(c, nb, u_diffuse);
+    c = max(c * u_fade - 0.6 / 255.0, 0.0);
+    vec3 e = vec3(0.0);
+    for (int i = 0; i < 32; i++) {
+        if (i >= u_n) break;
+        vec4 s = u_src[i];
+        vec2 d = px - s.xy;
+        float dist = length(d);
+        float reach = s.z * (1.0 + u_spread);
+        if (dist > reach * 1.2) continue;
+        // the angle picks the band: low at the top, high at the bottom, the same both sides
+        float a = atan(d.x, -d.y);
+        float f = abs(a) / 3.1415927;
+        float row = (float(i) + 0.5) / 32.0;
+        float m = pow(texture(u_bands, vec2(f, row)).r, u_gamma);
+        float edge = s.z * (0.85 + u_spread * m);
+        float t = (dist - s.z * 0.6) / max(edge - s.z * 0.6, 1.0);
+        float k = m * (1.0 - smoothstep(0.0, 1.0, t)) * step(0.0, t + 0.4);
+        e += pal(f) * k * u_gain;
+        e += mix(u_low, u_mid, 0.5) * u_core * s.w * exp(-dist / s.z * 1.5);
+    }
+    o = vec4(c + e * u_dt * 60.0 * 0.12, 1.0);
+}
+"#;
+
+const FS_BLUR: &str = r#"
+in vec2 v_uv;
+out vec4 o;
+uniform sampler2D u_src;
+uniform vec2 u_step;
+uniform int u_pass;
+uniform float u_x[8];
+void main() {
+    vec3 c = texture(u_src, v_uv).rgb * 0.227027;
+    c += (texture(u_src, v_uv + u_step * 1.384615).rgb + texture(u_src, v_uv - u_step * 1.384615).rgb) * 0.316216;
+    c += (texture(u_src, v_uv + u_step * 3.230769).rgb + texture(u_src, v_uv - u_step * 3.230769).rgb) * 0.070270;
+    o = vec4(c, 1.0);
+}
+"#;
+
+const FS_COMP: &str = r#"
+in vec2 v_uv;
+out vec4 o;
+uniform sampler2D u_src;
+uniform sampler2D u_trail;
+uniform float u_exposure;
+uniform float u_x[8];
+void main() {
+    vec3 c = texture(u_src, v_uv).rgb * u_exposure;
+    c = 1.0 - exp(-c);
+    o = vec4(c, 1.0);
+}
+"#;
+
+struct Target { tex: glow::Texture, fbo: glow::Framebuffer }
+
+unsafe fn set_common(gl: &glow::Context, p: glow::Program, w: i32, h: i32, t: f32, dt: f32) {
+    gl.uniform_2_f32(gl.get_uniform_location(p, "u_size").as_ref(), w as f32, h as f32);
+    gl.uniform_1_f32(gl.get_uniform_location(p, "u_t").as_ref(), t);
+    gl.uniform_1_f32(gl.get_uniform_location(p, "u_dt").as_ref(), dt);
+}
+
+struct GlowGl {
+    ok: bool,
+    shaders: Arc<Shaders>,
+    error: Option<String>,
+    vao: Option<glow::VertexArray>,
+    emit: Option<glow::Program>,
+    blur: Option<glow::Program>,
+    comp: Option<glow::Program>,
+    bands: Option<glow::Texture>,
+    /// trail ping-pong, then two blur targets
+    tg: Vec<Target>,
+    cur: usize,
+    size: (i32, i32),
+    half: bool,
+    last_t: Option<f32>,
+}
+
+unsafe fn program(gl: &glow::Context, fs: &str) -> Result<glow::Program, String> {
+    let ver = egui_glow::ShaderVersion::get(gl);
+    if !ver.is_new_shader_interface() { return Err("no GLSL 3".into()) }
+    let head = format!("{}\nprecision highp float;\n", ver.version_declaration());
+    let p = gl.create_program()?;
+    let mut shaders = Vec::new();
+    for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, fs)] {
+        let s = gl.create_shader(kind)?;
+        gl.shader_source(s, &format!("{head}{src}"));
+        gl.compile_shader(s);
+        if !gl.get_shader_compile_status(s) { return Err(gl.get_shader_info_log(s)) }
+        gl.attach_shader(p, s);
+        shaders.push(s);
+    }
+    gl.link_program(p);
+    if !gl.get_program_link_status(p) { return Err(gl.get_program_info_log(p)) }
+    for s in shaders { gl.detach_shader(p, s); gl.delete_shader(s); }
+    Ok(p)
+}
+
+impl GlowGl {
+    unsafe fn destroy(self, gl: &glow::Context) {
+        for p in [self.emit, self.blur, self.comp].into_iter().flatten() { gl.delete_program(p) }
+        if let Some(v) = self.vao { gl.delete_vertex_array(v) }
+        if let Some(t) = self.bands { gl.delete_texture(t) }
+        for t in self.tg { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+    }
+    unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
+        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: true, last_t: None };
+        let r = (|| -> Result<(), String> {
+            g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
+            g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
+            g.comp = Some(program(gl, &shaders.comp).map_err(|e| format!("comp: {e}"))?);
+            g.vao = Some(gl.create_vertex_array()?);
+            let t = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            g.bands = Some(t);
+            Ok(())
+        })();
+        match r { Ok(()) => g.ok = true, Err(e) => { log::warn!("glow off: {e}"); g.error = Some(e) } }
+        g
+    }
+
+    unsafe fn resize(&mut self, gl: &glow::Context, w: i32, h: i32) {
+        for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+        self.size = (w, h);
+        // half floats where they can be drawn to (smooth, long trails); bytes otherwise
+        for half in [self.half, false] {
+            let mut good = true;
+            for _ in 0..4 {
+                let (Ok(tex), Ok(fbo)) = (gl.create_texture(), gl.create_framebuffer()) else { good = false; break };
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+                }
+                if half { gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, w, h, 0, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(None)) }
+                else { gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None)) }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+                let st = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT);
+                self.tg.push(Target { tex, fbo });
+                if st != glow::FRAMEBUFFER_COMPLETE { good = false; break }
+            }
+            if good { self.half = half; return }
+            for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+            if !half { break }
+        }
+        self.ok = false;
+        self.error = Some("no framebuffer".into());
+        log::warn!("glow off: no framebuffer");
+    }
+
+    unsafe fn pass(&self, gl: &glow::Context, prog: glow::Program, to: Option<glow::Framebuffer>) {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, to);
+        gl.use_program(Some(prog));
+        gl.bind_vertex_array(self.vao);
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    }
+
+    unsafe fn draw(&mut self, gl: &glow::Context, info: &egui::PaintCallbackInfo, f: &Frame, screen_fbo: Option<glow::Framebuffer>) {
+        if !self.ok { return }
+        let vp = info.viewport_in_pixels();
+        let ppp = info.pixels_per_point;
+        let p = &f.p;
+        let (w, h) = (((vp.width_px as f32) / p.downscale).ceil().max(1.) as i32, ((vp.height_px as f32) / p.downscale).ceil().max(1.) as i32);
+        if self.size != (w, h) || self.tg.is_empty() { self.resize(gl, w, h); if !self.ok { return } }
+        let dt = self.last_t.map_or(1. / 60., |t| (f.t - t).clamp(0., 0.1));
+        self.last_t = Some(f.t);
+        // sources in buffer pixels, y up (GL), and their bands as a texture: one row each
+        let k = ppp / p.downscale;
+        let n = f.srcs.len().min(MAX_SRC);
+        let mut su = [0f32; 4 * MAX_SRC];
+        let mut tex = [0u8; 2 * BANDS * MAX_SRC];
+        for (i, s) in f.srcs.iter().take(n).enumerate() {
+            su[4 * i] = (s.x - f.origin.x) * k;
+            su[4 * i + 1] = h as f32 - (s.y - f.origin.y) * k;
+            su[4 * i + 2] = s.r * k;
+            su[4 * i + 3] = s.level;
+            for (b, v) in s.bands.iter().enumerate() { tex[2 * (i * BANDS + b)] = (v.clamp(0., 1.) * 255.) as u8 }
+            for (b, v) in s.raw.iter().enumerate() { tex[2 * (i * BANDS + b) + 1] = (v.clamp(0., 1.) * 255.) as u8 }
+        }
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::BLEND);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, self.bands);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RG8 as i32, BANDS as i32, MAX_SRC as i32, 0, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex)));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        gl.active_texture(glow::TEXTURE0);
+        gl.viewport(0, 0, w, h);
+
+        let (prev, next) = (self.cur, 1 - self.cur);
+        let pe = self.emit.unwrap();
+        gl.use_program(Some(pe));
+        let u = |n: &str| gl.get_uniform_location(pe, n);
+        gl.uniform_1_i32(u("u_prev").as_ref(), 0);
+        gl.uniform_1_i32(u("u_bands").as_ref(), 1);
+        gl.uniform_2_f32(u("u_size").as_ref(), w as f32, h as f32);
+        gl.uniform_1_i32(u("u_n").as_ref(), n as i32);
+        gl.uniform_4_f32_slice(u("u_src").as_ref(), &su);
+        gl.uniform_1_f32(u("u_t").as_ref(), f.t);
+        gl.uniform_1_f32(u("u_dt").as_ref(), dt);
+        gl.uniform_1_f32(u("u_fade").as_ref(), 0.5f32.powf(dt / p.half_life.max(1e-3)));
+        gl.uniform_1_f32(u("u_diffuse").as_ref(), p.diffuse);
+        gl.uniform_1_f32(u("u_swirl").as_ref(), p.swirl);
+        gl.uniform_1_f32(u("u_swirl_scale").as_ref(), p.swirl_scale.max(1.));
+        gl.uniform_2_f32(u("u_drift").as_ref(), p.drift[0], -p.drift[1]);
+        gl.uniform_1_f32(u("u_expand").as_ref(), p.expand);
+        gl.uniform_1_f32(u("u_spread").as_ref(), p.spread);
+        gl.uniform_1_f32(u("u_gain").as_ref(), p.gain);
+        gl.uniform_1_f32(u("u_gamma").as_ref(), p.gamma);
+        gl.uniform_1_f32(u("u_core").as_ref(), p.core);
+        gl.uniform_3_f32_slice(u("u_low").as_ref(), &p.low);
+        gl.uniform_3_f32_slice(u("u_mid").as_ref(), &p.mid);
+        gl.uniform_3_f32_slice(u("u_high").as_ref(), &p.high);
+        gl.uniform_1_f32_slice(u("u_x").as_ref(), &p.x);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[prev].tex));
+        self.pass(gl, pe, Some(self.tg[next].fbo));
+        self.cur = next;
+
+        let pb = self.blur.unwrap();
+        gl.use_program(Some(pb));
+        gl.uniform_1_i32(gl.get_uniform_location(pb, "u_src").as_ref(), 0);
+        gl.uniform_1_f32_slice(gl.get_uniform_location(pb, "u_x").as_ref(), &p.x);
+        set_common(gl, pb, w, h, f.t, dt);
+        let step = gl.get_uniform_location(pb, "u_step");
+        let upass = gl.get_uniform_location(pb, "u_pass");
+        // the trail into 3 (no blur), or blurred through 2 and 3, each pass twice as wide as the one before
+        let mut src = self.tg[next].tex;
+        if p.blur_passes == 0 {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.tg[next].fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.tg[3].fbo));
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        }
+        for i in 0..p.blur_passes {
+            let r = p.blur * (1u32 << i) as f32 / 3.23;
+            gl.uniform_1_i32(upass.as_ref(), i as i32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(src));
+            gl.uniform_2_f32(step.as_ref(), r / w as f32, 0.);
+            self.pass(gl, pb, Some(self.tg[2].fbo));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[2].tex));
+            gl.uniform_2_f32(step.as_ref(), 0., r / h as f32);
+            self.pass(gl, pb, Some(self.tg[3].fbo));
+            src = self.tg[3].tex;
+        }
+
+        // onto the stage, added to its ground
+        gl.bind_framebuffer(glow::FRAMEBUFFER, screen_fbo);
+        gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+        let clip = info.clip_rect_in_pixels();
+        gl.enable(glow::SCISSOR_TEST);
+        gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_func_separate(glow::ONE, glow::ONE, glow::ZERO, glow::ONE);
+        let pc = self.comp.unwrap();
+        gl.use_program(Some(pc));
+        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_src").as_ref(), 0);
+        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_trail").as_ref(), 1);
+        gl.uniform_1_f32(gl.get_uniform_location(pc, "u_exposure").as_ref(), p.exposure);
+        gl.uniform_1_f32_slice(gl.get_uniform_location(pc, "u_x").as_ref(), &p.x);
+        set_common(gl, pc, w, h, f.t, dt);
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[self.cur].tex));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[3].tex));
+        self.pass(gl, pc, screen_fbo);
+        gl.bind_vertex_array(None);
+    }
+}

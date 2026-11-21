@@ -212,6 +212,7 @@ impl Drums {
                 let (l, r) = ((y * h.gl) as f32, (y * h.gr) as f32);
                 dry_l[s] += l * sd.dry; dry_r[s] += r * sd.dry;
             }
+            aux.taps.add_mono(sd.tap, &b[..n], 0.5 * (h.gl + h.gr));
             if sd.any() {
                 for k in 0..FIELD_SLOTS {
                     let a = sd.amt[k]; if a == 0. { continue; }

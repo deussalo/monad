@@ -195,9 +195,9 @@ struct PartSlot {
 #[derive(Clone, Copy, Debug)]
 pub struct NoteMsg { pub at: f64, pub part: u32, pub key: u32, pub midi: f64, pub amp: f64, pub vel: f64, pub pan: f64, pub hold: f64, pub dark: f64, pub sends: Sends }
 
-pub(crate) struct Aux { pub l: [[f32; BLOCK]; FIELD_SLOTS], pub r: [[f32; BLOCK]; FIELD_SLOTS], pub used: [bool; FIELD_SLOTS] }
+pub(crate) struct Aux { pub l: [[f32; BLOCK]; FIELD_SLOTS], pub r: [[f32; BLOCK]; FIELD_SLOTS], pub used: [bool; FIELD_SLOTS], pub taps: Box<crate::tap::Taps> }
 impl Aux {
-    pub fn new() -> Self { Aux { l: [[0.; BLOCK]; FIELD_SLOTS], r: [[0.; BLOCK]; FIELD_SLOTS], used: [false; FIELD_SLOTS] } }
+    pub fn new(fs: f64) -> Self { Aux { l: [[0.; BLOCK]; FIELD_SLOTS], r: [[0.; BLOCK]; FIELD_SLOTS], used: [false; FIELD_SLOTS], taps: Box::new(crate::tap::Taps::new(fs)) } }
     pub fn clear(&mut self) { self.used = [false; FIELD_SLOTS]; }
     #[inline]
     pub fn take(&mut self, k: usize) -> (&mut [f32; BLOCK], &mut [f32; BLOCK]) {
@@ -512,6 +512,7 @@ impl WaveSynth {
             }
             run_fx(cp, &mut s.fxv, &s.mac, &mut s.fx, &mut s.bus_l[..n], &mut s.bus_r[..n], bpm, fs);
             for k in 0..n { out_l[k] += s.bus_l[k]; out_r[k] += s.bus_r[k]; }
+            aux.taps.add(s.id, 0, &s.bus_l[..n], &s.bus_r[..n]);
             s.live = false;
         }
     }

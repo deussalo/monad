@@ -457,6 +457,7 @@ impl Decks {
                     }
                 }
             }
+            aux.taps.add(d.part, 0, &bl[..n], &br[..n]);
             // dry, and into each field it stands in, each gliding from last block's amount
             let (a, b) = (d.sends_was, d.sends);
             let ramp = |x: f32, y: f32, s: usize| x + (y - x) * (s + 1) as f32 / n as f32;

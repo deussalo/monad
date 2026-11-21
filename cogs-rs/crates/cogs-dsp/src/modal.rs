@@ -207,11 +207,12 @@ impl Modal {
             voices += 1;
             let sd = self.snd[v];
             // a voice in a field renders on its own, then goes to the dry mix at its dry level and to each field it is in
-            if !sd.any() && sd.dry == 1. { self.render_voice(v, n, dry_l, dry_r); continue; }
+            if !sd.any() && sd.dry == 1. && sd.tap == crate::tap::NO_TAP { self.render_voice(v, n, dry_l, dry_r); continue; }
             let (mut vl, mut vr) = (std::mem::take(&mut self.vl), std::mem::take(&mut self.vr));
             vl[..n].fill(0.); vr[..n].fill(0.);
             self.render_voice(v, n, &mut vl, &mut vr);
             for s in 0..n { dry_l[s] += vl[s] * sd.dry; dry_r[s] += vr[s] * sd.dry; }
+            aux.taps.add(sd.tap, 0, &vl[..n], &vr[..n]);
             for k in 0..FIELD_SLOTS { let a = sd.amt[k]; if a == 0. { continue; } let (al, ar) = aux.take(k); for s in 0..n { al[s] += vl[s] * a; ar[s] += vr[s] * a; } }
             self.vl = vl; self.vr = vr;
         }

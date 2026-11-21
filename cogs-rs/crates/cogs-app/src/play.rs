@@ -55,8 +55,38 @@ pub struct Meters {
     pub mod_n: AtomicU32,
     /// Where the part's newest note has each modulated knob: knob index << 16 | position 0..65535.
     pub mods: [AtomicU32; MOD_SLOTS],
+    /// Each sounding part's spectrum for the stage's glow (cogs_dsp::tap), packed: `glow_seq` counts analyses.
+    pub glow: [GlowSlot; cogs_dsp::tap::TAPS],
+    pub glow_seq: AtomicU32,
 }
 pub const MOD_SLOTS: usize = 32;
+/// One tap as the audio thread left it: the part id plus one (0: none), then level and bands as bytes, four a word.
+#[derive(Default)]
+pub struct GlowSlot { pub id: AtomicU32, pub q: [AtomicU32; GLOW_WORDS] }
+pub const GLOW_WORDS: usize = (cogs_dsp::tap::BANDS + 1 + 3) / 4;
+impl GlowSlot {
+    pub fn store(&self, o: &cogs_dsp::tap::TapOut) {
+        if o.id == cogs_dsp::tap::NO_TAP { self.id.store(0, Relaxed); return }
+        let mut b = [0u8; GLOW_WORDS * 4];
+        b[0] = (o.level * 255.) as u8;
+        for (i, x) in o.bands.iter().enumerate() { b[i + 1] = (x * 255.) as u8 }
+        for (w, c) in self.q.iter().zip(b.chunks_exact(4)) { w.store(u32::from_le_bytes([c[0], c[1], c[2], c[3]]), Relaxed) }
+        self.id.store(o.id + 1, Relaxed);
+    }
+}
+impl Meters {
+    /// The taps as the audio last had them, into a glow frame.
+    pub fn glow_into(&self, g: &mut crate::glow::Spectra) {
+        g.seq = self.glow_seq.load(Relaxed);
+        g.taps.clear();
+        for s in &self.glow {
+            let id = s.id.load(Relaxed); if id == 0 { continue }
+            let mut b = [0u8; GLOW_WORDS * 4];
+            for (w, c) in s.q.iter().zip(b.chunks_exact_mut(4)) { c.copy_from_slice(&w.load(Relaxed).to_le_bytes()) }
+            g.taps.push(crate::glow::Tap::from_bytes(id - 1, &b));
+        }
+    }
+}
 impl Meters {
     pub fn set_watch(&self, part: Option<u32>) { self.watch.store(part.map_or(0, |p| p + 1), Relaxed) }
     /// The modulated knobs of `part` as the audio last had them: (knob, position 0..1).
@@ -404,7 +434,7 @@ impl Sync {
 
 impl Render {
     fn sends(e: &Event) -> Sends {
-        let mut s = Sends { dry: e.dry as f32, ..Sends::default() };
+        let mut s = Sends { dry: e.dry as f32, tap: e.part.id(), ..Sends::default() };
         for x in e.sends() { if (x.slot as usize) < s.amt.len() { s.amt[x.slot as usize] = x.amount } }
         s
     }
@@ -437,7 +467,7 @@ impl Render {
         let vx = vel as f64 / 127.;
         let g = |level: f32, vs: f32| level as f64 * (1. - vs as f64 + vs as f64 * vx.powf(self.velcurve));
         let key = MIDI_KEY + id * 128 + note as u32;
-        let s = Sends::default();
+        let s = Sends { tap: id, ..Sends::default() };
         match prep {
             Prep::Wave { level, vel_sense } => self.engine.command(Cmd::Note { at, part: id, key, midi: note as f32, amp: g(level, vel_sense) as f32, vel: vx as f32, pan: 0., hold: 0., dark: 0., sends: s }),
             Prep::Modal { voice, level, vel_sense } => self.engine.command(Cmd::Modal { at, key, voice, midi: note as f32, amp: g(level, vel_sense) as f32, pan: 0., x: vx as f32, hold: 30., dark: 0., sends: s }),
@@ -452,7 +482,7 @@ impl Render {
     fn audition(&mut self, part: u32, midi: f32, key: u32, at: u64) {
         let target = if part != 0 { self.parts.get(&part).map(|p| (part, *p)) } else { None }.or_else(|| self.midi_target());
         let Some((id, prep)) = target else { return };
-        let s = Sends::default();
+        let s = Sends { tap: id, ..Sends::default() };
         match prep {
             Prep::Wave { level, .. } => { self.engine.command(Cmd::Note { at, part: id, key, midi, amp: 0.85 * level, vel: 0.7, pan: 0., hold: 0.3, dark: 0., sends: s }) }
             Prep::Modal { voice, level, .. } => self.engine.command(Cmd::Modal { at, key, voice, midi, amp: 0.85 * level, pan: 0., x: 0.7, hold: 0., dark: 0., sends: s }),
@@ -587,6 +617,11 @@ impl Render {
         self.sh.meters.block.store(n as u32, Relaxed);
         self.sh.meters.blocks.fetch_add(1, Relaxed);
         self.sh.meters.peak_milli.store((self.engine.peak() * 1000.) as u32, Relaxed);
+        if self.engine.taps_fresh() {
+            self.engine.taps_seen();
+            for (slot, o) in self.sh.meters.glow.iter().zip(self.engine.taps().iter()) { slot.store(o) }
+            self.sh.meters.glow_seq.fetch_add(1, Relaxed);
+        }
     }
 }
 

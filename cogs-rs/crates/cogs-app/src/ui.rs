@@ -143,6 +143,9 @@ impl eframe::App for App {
         let connected = self.status.lock().map(|s| s.starts_with("Playing from")).unwrap_or(false);
         let ppp = ctx.pixels_per_point();
         let inset = |i: usize, least: f32| (SAFE_PX[i].load(Relaxed) as f32 / ppp).max(least);
+        let mut spectra = crate::glow::Spectra::default();
+        self.sh.meters.glow_into(&mut spectra);
+        self.stage.glow.feed(&spectra, ctx.input(|i| i.time));
         let io = StageIo { heard: self.sh.heard(), safe_top: inset(0, 28.0), safe_bottom: inset(1, 16.0), busy: self.panel || self.editor.is_some(), recording: self.rec.is_some(), can_record: self.can_record,
             midi_label: Some(if connected { "keyboard" } else { "MIDI" }), midi_connected: connected };
         let mut outs = Vec::new();

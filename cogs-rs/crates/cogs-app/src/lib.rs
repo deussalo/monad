@@ -3,6 +3,8 @@
 //! it never waits on.
 pub mod midi;
 pub mod play;
+/// Each sounding part's spectrum, for the stage's glow.
+pub mod glow;
 pub mod out;
 #[cfg(feature = "gui")]
 pub mod rec;

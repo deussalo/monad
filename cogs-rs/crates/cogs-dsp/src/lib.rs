@@ -42,12 +42,15 @@ pub const BLOCK: usize = 128;
 /// FX fields that sound at once.
 pub const FIELD_SLOTS: usize = 8;
 pub(crate) use wave::Aux;
+pub mod tap;
 
 /// Where a sound goes besides the dry mix: its amount into each field slot, and the dry level left (a field can take
 /// some of the dry away).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sends { pub amt: [f32; FIELD_SLOTS], pub dry: f32 }
-impl Default for Sends { fn default() -> Self { Sends { amt: [0.; FIELD_SLOTS], dry: 1. } } }
+pub struct Sends { pub amt: [f32; FIELD_SLOTS], pub dry: f32,
+    /// The part whose analyser (tap.rs) hears it, or tap::NO_TAP.
+    pub tap: u32 }
+impl Default for Sends { fn default() -> Self { Sends { amt: [0.; FIELD_SLOTS], dry: 1., tap: tap::NO_TAP } } }
 impl Sends {
     #[inline]
     pub fn any(&self) -> bool { self.amt.iter().any(|a| *a != 0.) }
@@ -215,7 +218,7 @@ impl Engine {
             climax: climax::Climax::new(fs),
             distant: master::Distant::new(fs),
             limiter: master::Compressor::new(fs, -10., 8., 3.5, 0.015, 0.3),
-            aux: Aux::new(),
+            aux: Aux::new(fs),
             dl: [0.; BLOCK], dr: [0.; BLOCK], ol: [0.; BLOCK], or: [0.; BLOCK],
             space, dry: space.dry, listen: 0., master, master_target: master, master_level: master, master_glide: 1. - (-1. / (0.08 * fs)).exp(),
             quiet_frames: 0, silent_frames: 0, raw: false, retired: Vec::with_capacity(64), stats: Stats::default(),
@@ -245,6 +248,11 @@ impl Engine {
     pub fn watched(&self, out: &mut [(u16, f64)]) -> usize { self.wave.watched_into(out) }
     /// Where a field slot's parameters are now (0 at the rim, 1 at the centre).
     pub fn field_focus(&self, slot: usize) -> Option<f64> { self.fields.focus(slot) }
+    /// Each sounding part's spectrum (tap.rs), remade every `tap::HOP` frames; `taps_fresh` says one was made since
+    /// the last `taps_seen`.
+    pub fn taps(&self) -> &[tap::TapOut; tap::TAPS] { &self.aux.taps.out }
+    pub fn taps_fresh(&self) -> bool { self.aux.taps.fresh }
+    pub fn taps_seen(&mut self) { self.aux.taps.fresh = false }
 
     /// A testing aid: skip the master chain (gain, line amp, distance low-pass, limiter), to compare the stages
     /// before it with the HTML build's worklets.
@@ -319,6 +327,7 @@ impl Engine {
         self.decks.process(frame, n, dl, dr, &mut self.aux);
         let mut in_e = 0f64; for s in 0..n { in_e += (dl[s] * dl[s]) as f64; }
         let voices = self.modal.process(frame, n, dl, dr, &mut self.aux);
+        self.aux.taps.end_block(n);
         // the room: the dry at its level and the reverb's wet; idle once the tail has outlived its input
         let (ol, or) = (&mut self.ol[..n], &mut self.or[..n]);
         ol.fill(0.); or.fill(0.);

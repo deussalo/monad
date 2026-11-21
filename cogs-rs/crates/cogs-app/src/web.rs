@@ -134,6 +134,9 @@ impl WebApp {
                     self.mods.extend(m.chunks_exact(2).filter_map(|c| Some((c[0].as_u64()? as u16, c[1].as_f64()? as f32))));
                 }
                 if let Some(evs) = v.get("rec").and_then(|x| x.as_array()) { self.take_rec(evs, now); }
+                if let (Some(t), Some(seq)) = (v.get("taps"), v.get("gseq").and_then(|x| x.as_u64())) {
+                    if let Some(sp) = crate::glow::Spectra::from_json(t, seq as u32) { self.stage.glow.feed(&sp, now) }
+                }
                 self.state = v;
             }
         }
