@@ -863,15 +863,16 @@ impl Stage {
         if self.hands.len() >= MAX_HANDS { return None }
         let rs = c.radius() * w.s.zoom;
         let cd = dist(self.to_screen(w, c.x, c.y), s);
-        // a deck is the other way round from a part: a drag anywhere on it turns it; selected, its label moves it
+        // unselected, a drag anywhere on a deck turns it (a tap selects it); selected, it is a part like any other: a
+        // drag anywhere on it moves it
         let sel = self.is_sel(Sel::Cog(c.id)) || self.group.contains(&Sel::Cog(c.id));
-        if cd > rs || (sel && cd <= 22f64.max(rs * 0.3)) { return None }
+        if cd > rs || sel { return None }
         // the selected plate's speed knob is the knob's
         if self.knob_cog(w) == Some(c.id) {
             let (k, _) = self.knob_at(w, c.id, -std::f64::consts::FRAC_PI_2);
             if dist(s, k) < 26.0 { return None }
         }
-        if !self.scratch_any && !sel { return None }
+        if !self.scratch_any { return None }
         Some(c.id)
     }
     /// Each frame, every finger on a deck: the record where the finger has it (drawn), and that place to the audio,
