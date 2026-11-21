@@ -386,6 +386,15 @@ impl Stage {
             ui.label("loop start s");
             ui.add(egui::Slider::new(&mut d.start, 0.0..=top).step_by(0.001).clamping(egui::SliderClamping::Edits));
             ui.end_row();
+            // a nudge: the loop moved earlier or later by a little, its length kept
+            ui.label(RichText::new("nudge").color(DIM));
+            ui.horizontal(|ui| {
+                for (label, dt) in [("−10 ms", -0.01), ("−1 ms", -0.001), ("+1 ms", 0.001), ("+10 ms", 0.01)] {
+                    let to = (d.start + dt).clamp(0.0, if secs > 0.0 { (secs - d.len).max(0.0) } else { f64::MAX });
+                    if ui.add_enabled((to - d.start).abs() > 1e-9, egui::Button::new(label).min_size(vec2(54.0, 34.0))).clicked() { d.start = to; self.buzz(3) }
+                }
+            });
+            ui.end_row();
             ui.label("loop s");
             ui.add(egui::Slider::new(&mut d.len, 0.02..=top.min(60.0)).step_by(0.001).logarithmic(true).clamping(egui::SliderClamping::Edits));
             ui.end_row();
