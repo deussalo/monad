@@ -315,6 +315,10 @@ pub struct Stage {
     /// The deck sheet's tab (loop, tone, files), and whether a finger chose it (else a deck with no sample opens on
     /// its files).
     deck_tab: u8, deck_tab_set: bool,
+    /// The deck sheet's heights from the last frame: down to its tab bar, and its tab's page (the sheet is sized to them).
+    deck_low_h: f64, deck_page_h: f64,
+    /// The deck sheet's close button was pressed.
+    deck_close: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -339,7 +343,7 @@ impl Stage {
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, roll_content: 400.0,
         }
     }
 
@@ -623,6 +627,16 @@ impl Stage {
         let panel = self.sheet.as_ref().map_or(false, |s| !s.min && s_not_dragged(s) && (s.kind == sheet::SheetKind::Panel || room_above));
         let want = if panel { 1 } else if self.room && self.sel.is_none() { 2 } else { 0 };
         let cur = self.framed.map_or(0, |f| f.kind);
+        // the deck sheet raised or lowered: the deck framed again in the room it leaves, unless the view was moved
+        if want == 1 && cur == 1 {
+            if let (Some(f), Some(at)) = (self.framed, self.deck_frame(w)) {
+                let unmoved = same_view(w, f.at) || self.fly.map_or(false, |m| m.x1 == f.at.0 && m.y1 == f.at.1 && m.z1 == f.at.2);
+                if unmoved && !same_view_at(f.at, at) {
+                    self.framed = Some(Framed { at, ..f });
+                    self.fly_to(w, at.0, at.1, at.2);
+                }
+            }
+        }
         if want == cur || (want == 0 && self.sheet.as_ref().map_or(false, |s| !s.min && s.dragging())) {
             return;
         }
@@ -1175,6 +1189,10 @@ fn voice_sig(w: &World) -> u64 {
 }
 fn s_not_dragged(s: &sheet::Sheet) -> bool {
     !s.dragging()
+}
+/// Two views the same, near enough not to fly between.
+fn same_view_at(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    (a.0 - b.0).abs() * b.2 < 0.5 && (a.1 - b.1).abs() * b.2 < 0.5 && (a.2 / b.2 - 1.0).abs() < 1e-3
 }
 fn same_view(w: &World, at: (f64, f64, f64)) -> bool {
     (w.view.x - at.0).abs() * w.s.zoom < 0.5 && (w.view.y - at.1).abs() * w.s.zoom < 0.5 && (w.s.zoom / at.2 - 1.0).abs() < 1e-3

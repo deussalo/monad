@@ -196,7 +196,9 @@ impl Stage {
     fn strip_h(&self, k: SheetKind) -> f64 {
         match k {
             SheetKind::Notes => 1.0 + GRAB_H + HEAD_H + INTERACTION_H as f64 + self.safe_bot,
-            SheetKind::Panel | SheetKind::Balls | SheetKind::Deck => GRAB_H + INTERACTION_H as f64 + self.safe_bot,
+            SheetKind::Panel | SheetKind::Balls => GRAB_H + INTERACTION_H as f64 + self.safe_bot,
+            // down to the safe inset: the readout shows over its bottom while it lasts
+            SheetKind::Deck => GRAB_H + self.safe_bot,
         }
     }
     /// The grab's band, in stage coordinates.

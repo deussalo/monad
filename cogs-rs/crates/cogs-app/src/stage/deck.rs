@@ -246,7 +246,7 @@ impl Stage {
     }
     /// The deck sheet's height under its grab: low, the header, the strips, the play card and the tab bar, the disc
     /// framed above; raised (a tab tapped, the grab pulled up), the tab's page under them too.
-    pub(super) fn deck_sheet_h(&self, tall: bool) -> f64 { if tall { 9999.0 } else { DECK_LOW_H } }
+    pub(super) fn deck_sheet_h(&self, tall: bool) -> f64 { self.deck_low_h + if tall { self.deck_page_h + 6.0 } else { 0.0 } }
 
     pub(super) fn show_deck(&mut self, ui: &mut egui::Ui, w: &mut World, top: f64, min: bool) {
         let Some(Sel::Cog(id)) = self.sel else { return };
@@ -254,7 +254,7 @@ impl Stage {
         let Some(ci) = w.cog_ix(id) else { return };
         let Some(mut d) = w.cogs[ci].deck() else { return };
         let lib = self.lib.clone();
-        let area = Rect::from_min_max(self.scr((12.0, top + 26.0)), self.scr((self.cw - 12.0, self.ch - INTERACTION_H as f64 - self.safe_bot)));
+        let area = Rect::from_min_max(self.scr((12.0, top + 26.0)), self.scr((self.cw - 12.0, self.ch - self.safe_bot)));
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let ui = &mut cui;
         deck_style(ui);
@@ -277,13 +277,17 @@ impl Stage {
             if glyph_btn(ui, vec2(40.0, 38.0), nf > 0, |p, c, col| { p.add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, 0.0), c + vec2(5.0, -7.0), c + vec2(5.0, 7.0)], col, Stroke::NONE)); }).clicked() {
                 choose = Some(lib.files[cur.map_or(nf - 1, |i| (i + nf - 1) % nf)].clone());
             }
-            let wd = (ui.available_width() - 46.0).max(60.0);
+            let wd = (ui.available_width() - 2.0 * 46.0).max(60.0);
             let (r, resp) = ui.allocate_exact_size(vec2(wd, 38.0), egui::Sense::click());
             if resp.clicked() { self.deck_tab = 2; self.deck_tab_set = true; if let Some(sh) = &mut self.sheet { sh.tall = true } }
             let p = ui.painter();
             let name = if d.sample.is_empty() { "no sample".to_string() } else { short(&d.sample, 40) };
             let galley = p.layout(name, FontId::proportional(16.0), if d.sample.is_empty() { DIM } else { FG }, wd - 8.0);
-            p.galley(pos2(r.center().x - galley.size().x / 2.0, r.top() + 1.0), galley, FG);
+            let gw = galley.size().x;
+            p.galley(pos2(r.center().x - gw / 2.0 - 6.0, r.top() + 1.0), galley, FG);
+            // a small chevron: the name opens the folder's files
+            let v = pos2(r.center().x + gw / 2.0 + 4.0, r.top() + 11.0);
+            p.add(egui::Shape::line(vec![v + vec2(-4.0, -2.0), v + vec2(0.0, 2.0), v + vec2(4.0, -2.0)], Stroke::new(1.5, if resp.is_pointer_button_down_on() { ACC } else { CAPTION })));
             let bad = state == "missing" || state == "can't read";
             let play = if d.sample.is_empty() || !state.is_empty() { String::new() }
                 else if rate.abs() < 1e-3 { if d.hold { " · stopped: holding".into() } else { " · stopped".into() } }
@@ -293,6 +297,11 @@ impl Stage {
             if glyph_btn(ui, vec2(40.0, 38.0), nf > 0, |p, c, col| { p.add(egui::Shape::convex_polygon(vec![c + vec2(6.0, 0.0), c + vec2(-5.0, -7.0), c + vec2(-5.0, 7.0)], col, Stroke::NONE)); }).clicked() {
                 choose = Some(lib.files[cur.map_or(0, |i| (i + 1) % nf)].clone());
             }
+            if glyph_btn(ui, vec2(40.0, 38.0), true, |p, c, col| {
+                let s = Stroke::new(2.0, col);
+                p.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], s);
+                p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
+            }).clicked() { self.deck_close = true }
         });
         ui.add_space(4.0);
         let pk = lib.peaks.get(&d.sample).cloned();
@@ -418,7 +427,8 @@ impl Stage {
                 let zoomed = zoom.is_some() || self.deck_zoom.as_ref().map_or(false, |z| z.0 == id);
                 let s = if zoomed { format!("{} – {} · double-tap fits", fmt_t3(v.0.max(0.0)), fmt_t3(v.1.min(secs))) } else { format!("loop {}", fmt_span(d.len)) };
                 let g = p.layout_no_wrap(s, f.clone(), FG);
-                let cr = Rect::from_center_size(pos2(r.center().x, r.top() + 12.0), g.size() + vec2(14.0, 6.0));
+                let cs = g.size() + vec2(14.0, 6.0);
+                let cr = Rect::from_min_size(pos2(r.right() - 4.0 - cs.x, r.top() + 4.0), cs);
                 p.rect_filled(cr, 9.0, alpha(DEEP, 0.85));
                 p.galley(cr.center() - g.size() / 2.0, g, FG);
             }
@@ -526,7 +536,7 @@ impl Stage {
                     // turned on: onto the transient nearest where it is
                     if d.snap { if let Some(t) = pk.as_ref().and_then(|p| p.nearest_onset(d.start)) { d.start = t.min((secs - d.len).max(0.0)) } }
                 }
-                if tog(ui, kw, "flip", d.flip, if d.flip { Icon::Ccw } else { Icon::Cw }, Seg::One).on_hover_text("the record read the other way round").clicked() { d.flip = !d.flip }
+                if tog(ui, kw, if d.flip { "flip · rev" } else { "flip" }, d.flip, if d.flip { Icon::Ccw } else { Icon::Cw }, Seg::Neutral).on_hover_text("the record read the other way round").clicked() { d.flip = !d.flip }
             });
             ui.add_space(2.0);
             // cues: the loop saved, a pad each; a tap on a set pad plays that loop from its start at once, on an
@@ -574,7 +584,13 @@ impl Stage {
                             if resp.long_touched() || resp.secondary_clicked() { gone = Some(k) } else if resp.clicked() { cue_tap = Some(k) }
                         }
                         None => {
-                            p.rect_stroke(r, 8.0, Stroke::new(1.0, if free { alpha(ACC, 0.8) } else { LINE }), egui::StrokeKind::Inside);
+                            if free { p.rect_stroke(r, 8.0, Stroke::new(1.5, alpha(ACC, 0.8)), egui::StrokeKind::Inside); }
+                            else {
+                                // an empty slot: a faint dashed outline
+                                let q = r.shrink(1.0);
+                                let pts = vec![q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()];
+                                p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, LINE), 4.0, 4.0));
+                            }
                             if free {
                                 let c = r.center() - vec2(0.0, 4.0);
                                 p.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(2.0, ACC));
@@ -612,8 +628,10 @@ impl Stage {
                 }
             }
         });
+        // the sheet sized to this: down to the tab bar, then the page
+        self.deck_low_h = (ui.min_rect().bottom() - area.top()) as f64 + 4.0;
         // low, the sheet ends at the tab bar: no page cut off under it
-        if tall { egui::ScrollArea::vertical().id_salt(("deck-tab", self.deck_tab)).auto_shrink([false, false]).show(ui, |ui| {
+        if tall { let sa = egui::ScrollArea::vertical().id_salt(("deck-tab", self.deck_tab)).auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width());
             match self.deck_tab {
                 0 => card(ui, "", |ui| {
@@ -697,7 +715,8 @@ impl Stage {
                 }),
             }
             ui.add_space(8.0);
-        }); }
+        }); self.deck_page_h = sa.content_size.y as f64; }
+        if std::mem::take(&mut self.deck_close) { self.close_sheet() }
         if let Some(f) = choose.filter(|f| *f != d.sample) {
             d.sample = f.clone();
             d.start = 0.0;
@@ -717,8 +736,6 @@ impl Stage {
     }
 }
 
-/// The low deck sheet's height under its grab: down to its tab bar.
-const DECK_LOW_H: f64 = 476.0;
 /// The deck sheet's accent: the synth editor's, so the two sheets read as one app.
 const ACC: Color32 = ORANGE;
 fn is_cue(d: &Deck, q: &(f64, f64)) -> bool { (q.0 - d.start).abs() < 1e-6 && (q.1 - d.len).abs() < 1e-6 }
@@ -793,10 +810,10 @@ fn gauge(ui: &mut egui::Ui, wd: f32, label: &str, n: f64, tappable: bool) -> Kno
     p.circle_filled(c, 3.0, READ);
     p.text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, label, FontId::proportional(10.5), KNOB_LABEL);
     if tappable {
-        let pill = Rect::from_center_size(pos2(rect.center().x, rect.top() + 71.0), vec2(58.0, 16.0));
+        // it reads the disc, and a tap sets the loop to one turn: said where its value would be
         let down = resp.is_pointer_button_down_on();
-        p.rect_filled(pill, 8.0, if down { ACC } else { alpha(ACC, 0.18) });
-        p.text(pill.center(), Align2::CENTER_CENTER, "= 1 turn", FontId::proportional(10.5), if down { INK } else { ACC });
+        if down { p.circle_stroke(c, 26.0, Stroke::new(1.5, ACC)); }
+        p.text(pos2(rect.center().x, rect.top() + 71.0), Align2::CENTER_CENTER, "tap = 1 turn", FontId::proportional(11.0), ACC);
     } else {
         p.text(pos2(rect.center().x, rect.top() + 71.0), Align2::CENTER_CENTER, "no motor", FontId::proportional(11.0), KNOB_VALUE);
     }
@@ -806,14 +823,25 @@ const PI32: f32 = std::f32::consts::PI;
 #[derive(Clone, Copy)]
 enum Icon { Vinyl, Hold, Cw, Ccw, Lock(bool), Snap }
 /// A toggle as a tile: its picture over its name, filled with the accent when on.
-#[derive(Clone, Copy)]
-enum Seg { One, Left, Right }
+/// How a tile reads: a switch (on: the accent's outline and icon on a tint; off: dim), a segment of a choice (the
+/// chosen one raised, an accent bar under it), or neutral (it shows a state, not on or off).
+#[derive(Clone, Copy, PartialEq)]
+enum Seg { One, Left, Right, Neutral }
 fn tog(ui: &mut egui::Ui, wd: f32, label: &str, on: bool, icon: Icon, seg: Seg) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(wd, 48.0), egui::Sense::click());
     let p = ui.painter();
-    let round = match seg { Seg::One => egui::CornerRadius::same(8), Seg::Left => egui::CornerRadius { nw: 8, sw: 8, ne: 2, se: 2 }, Seg::Right => egui::CornerRadius { nw: 2, sw: 2, ne: 8, se: 8 } };
-    p.rect_filled(r, round, if on { ACC } else if resp.is_pointer_button_down_on() { RAISE } else { LINE });
-    let col = if on { INK } else { FG };
+    let round = match seg { Seg::One | Seg::Neutral => egui::CornerRadius::same(8), Seg::Left => egui::CornerRadius { nw: 8, sw: 8, ne: 2, se: 2 }, Seg::Right => egui::CornerRadius { nw: 2, sw: 2, ne: 8, se: 8 } };
+    let down = resp.is_pointer_button_down_on();
+    let (fill, col, text) = match seg {
+        Seg::Neutral => (if down { RAISE } else { LINE }, FG, FG),
+        Seg::One if on => (alpha(ACC, if down { 0.3 } else { 0.16 }), ACC, ACC),
+        Seg::One => (if down { RAISE } else { LINE }, CAPTION, CAPTION),
+        _ if on => (RAISE2, ACC, FG),
+        _ => (if down { RAISE } else { LINE }, CAPTION, CAPTION),
+    };
+    p.rect_filled(r, round, fill);
+    if seg == Seg::One && on { p.rect_stroke(r, round, Stroke::new(1.5, ACC), egui::StrokeKind::Inside); }
+    if matches!(seg, Seg::Left | Seg::Right) && on { p.rect_filled(Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 4.0), pos2(r.right() - 8.0, r.bottom() - 1.5)), 1.0, ACC); }
     let s = Stroke::new(1.8, col);
     let c = pos2(r.center().x, r.top() + 17.0);
     match icon {
@@ -856,7 +884,7 @@ fn tog(ui: &mut egui::Ui, wd: f32, label: &str, on: bool, icon: Icon, seg: Seg) 
             p.line_segment([pos2(c.x - 10.0, c.y - 5.0), pos2(c.x - 10.0, c.y + 5.0)], Stroke::new(1.0, col));
         }
     }
-    p.text(pos2(r.center().x, r.bottom() - 9.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), col);
+    p.text(pos2(r.center().x, r.bottom() - 10.0), Align2::CENTER_CENTER, label, FontId::proportional(11.0), text);
     resp
 }
 /// A time nudged by a little each way about its readout (dragged, or typed): −10 −1 [readout] +1 +10 ms. Where it
@@ -869,18 +897,18 @@ fn stepper(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64) -> Option<f
         let bw = ((ui.available_width() - 96.0 - 4.0 * 4.0) / 4.0).floor().max(36.0);
         let mut step = |ui: &mut egui::Ui, l: &str, dt: f64| {
             let t = (v + dt).clamp(lo, hi);
-            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).on_hover_text(format!("{l} ms")).clicked() { go = Some(t) }
+            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).clicked() { go = Some(t) }
         };
-        step(ui, "−10", -0.01);
+        step(ui, "−10 ms", -0.01);
         step(ui, "−1", -0.001);
         let mut x = v;
         if ui.add_sized([96.0, 36.0], egui::DragValue::new(&mut x).range(lo..=hi.max(lo)).speed(0.001).max_decimals(3).custom_formatter(|x, _| fmt_t3(x))).changed() { go = Some(x) }
         let mut step = |ui: &mut egui::Ui, l: &str, dt: f64| {
             let t = (v + dt).clamp(lo, hi);
-            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).on_hover_text(format!("{l} ms")).clicked() { go = Some(t) }
+            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).clicked() { go = Some(t) }
         };
         step(ui, "+1", 0.001);
-        step(ui, "+10", 0.01);
+        step(ui, "+10 ms", 0.01);
     });
     if go.is_some() { ui.ctx().request_repaint() }
     go
