@@ -1039,7 +1039,7 @@ impl Stage {
             ui.label(RichText::new("nothing selected").color(pal().dim));
             return (false, false);
         };
-        egui::Grid::new("inspector").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| match sel {
+        egui::Grid::new("inspector").num_columns(2).min_col_width(super::panel::LABEL_W).spacing([8.0, 6.0]).show(ui, |ui| match sel {
             Sel::Cog(id) => {
                 let Some(ci) = w.cog_ix(id) else { return };
                 let n = w.cogs[ci].n;
@@ -1518,11 +1518,9 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
 }
 pub(super) fn num_row(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64, step: f64) -> Option<f64> {
     ui.label(label);
-    let mut x = v;
-    // a slider only shows a value until a finger moves it: drawing must not round or clamp what the machine holds
-    let r = ui.add(egui::Slider::new(&mut x, lo..=hi).step_by(step).clamping(egui::SliderClamping::Edits));
+    let out = super::panel::slider(ui, v, lo, hi, step);
     ui.end_row();
-    if r.changed() && (x - v).abs() > step.abs() * 1e-6 { Some(x) } else { None }
+    out
 }
 pub(super) fn key_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, lo: f64, hi: f64, step: f64) -> bool {
     let v = get(w, k).n();

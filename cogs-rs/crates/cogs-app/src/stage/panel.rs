@@ -28,7 +28,9 @@ const PAD_IN: i8 = 12;
 /// A row's height for a thumb.
 const ROW_H: f32 = 44.0;
 /// The label column of the cards' grids.
-const LABEL_W: f32 = 92.0;
+pub(super) const LABEL_W: f32 = 92.0;
+/// The value column right of every slider.
+const VALUE_W: f32 = 64.0;
 
 /// A rounded card holding one group, its caption small and quiet (the synth editor's `card`). Inside, buttons sit on
 /// the card's line colour so they read against it.
@@ -270,7 +272,7 @@ impl Stage {
         self.worlds_card(ui);
         self.sound_card(ui, w, extra);
         // the cards' grids: a label column, then the control
-        let slider_w = |ui: &Ui| (ui.available_width() - LABEL_W - 8.0 - 72.0).max(90.0);
+        let slider_w = |ui: &Ui| (ui.available_width() - LABEL_W - 8.0 - VALUE_W - 8.0).max(90.0);
         let title = self.sel_title(w);
         card(ui, &title, |ui| {
             ui.spacing_mut().slider_width = slider_w(ui);
@@ -279,7 +281,12 @@ impl Stage {
             structural |= s;
             if self.sel.is_some() {
                 ui.add_space(4.0);
-                if pill(ui, "delete this part", vec2(ui.available_width(), 40.0), Some(t.bad.gamma_multiply(0.22)), t.bad).clicked() {
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let p = ui.painter();
+                if r.is_pointer_button_down_on() { p.rect_filled(rect, 20.0, t.bad.gamma_multiply(0.15)); }
+                p.rect_stroke(rect, 20.0, Stroke::new(1.0, t.bad.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+                p.text(rect.center(), Align2::CENTER_CENTER, "delete this part", FontId::proportional(14.0), t.bad);
+                if r.clicked() {
                     self.remove_sel(w);
                 }
             }
@@ -443,4 +450,47 @@ impl Stage {
         self.buzz(10);
         false
     }
+}
+
+/// The cards' slider: a track filled in the accent up to the value (from zero when the range spans it), a small solid
+/// thumb with a wider grip than it draws, and the value in a box of its own (tabular figures, editable by dragging or
+/// typing). Only shows the value until a finger moves it: drawing must not round or clamp what the machine holds.
+pub(super) fn slider(ui: &mut Ui, v: f64, lo: f64, hi: f64, step: f64) -> Option<f64> {
+    let t = pal();
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let w = ui.spacing().slider_width.max(60.0);
+        let (rect, r) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click_and_drag());
+        let pad = 9.0;
+        let (x0, x1) = (rect.left() + pad, rect.right() - pad);
+        let frac = |x: f64| (((x - lo) / (hi - lo)).clamp(0.0, 1.0)) as f32;
+        let xat = |x: f64| x0 + (x1 - x0) * frac(x);
+        if (r.dragged() || r.clicked()) && hi > lo {
+            if let Some(p) = r.interact_pointer_pos() {
+                let f = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64;
+                let mut x = lo + (hi - lo) * f;
+                if step > 0.0 { x = (lo + ((x - lo) / step).round() * step).clamp(lo, hi) }
+                if (x - v).abs() > step.abs() * 1e-6 { out = Some(x) }
+            }
+        }
+        let shown = out.unwrap_or(v);
+        let p = ui.painter();
+        let cy = rect.center().y;
+        let track = egui::Rect::from_min_max(pos2(x0, cy - 3.0), pos2(x1, cy + 3.0));
+        p.rect_filled(track, 3.0, t.deep);
+        let from = if lo < 0.0 && hi > 0.0 { xat(0.0) } else { x0 };
+        let at = xat(shown);
+        let (a, b) = if at < from { (at, from) } else { (from, at) };
+        if b > a { p.rect_filled(egui::Rect::from_min_max(pos2(a, cy - 3.0), pos2(b, cy + 3.0)), 3.0, t.accent); }
+        let held = r.dragged() || r.is_pointer_button_down_on();
+        p.circle_filled(pos2(at, cy), if held { 9.0 } else { 7.5 }, t.fg);
+        // the value
+        let dec = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else if step >= 0.01 { 2 } else { 3 };
+        let mut x = shown;
+        ui.style_mut().override_font_id = Some(FontId::monospace(13.0));
+        let dr = ui.add_sized([VALUE_W, 32.0], egui::DragValue::new(&mut x).speed(step.max((hi - lo) / 400.0)).range(lo..=hi).clamp_existing_to_range(false).fixed_decimals(dec));
+        if dr.changed() && (x - v).abs() > step.abs() * 1e-6 { out = Some(x) }
+    });
+    out
 }
