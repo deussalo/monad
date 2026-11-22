@@ -1554,7 +1554,7 @@ pub(super) fn switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(52.0, 36.0), egui::Sense::click());
     let tr = Rect::from_center_size(rect.center(), vec2(48.0, 28.0));
     let p = ui.painter();
-    p.rect_filled(tr, 14.0, if on { pal().hot } else { pal().line });
+    p.rect_filled(tr, 14.0, if on { pal().accent } else { pal().line });
     p.circle_filled(pos2(if on { tr.right() - 14.0 } else { tr.left() + 14.0 }, tr.center().y), 10.0, if on { pal().ink } else { pal().caption });
     r
 }

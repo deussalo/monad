@@ -221,6 +221,8 @@ pub struct Stage {
     pub app: panel::AppInfo,
     /// The theme the ctx's visuals and the glow's palette were last set for.
     theme_seen: Option<usize>,
+    /// A theme the panel picked, switched to at the start of the next frame.
+    pub(crate) theme_next: Option<usize>,
     pub sel: Option<Sel>,
     pub group: Vec<Sel>,
     /// The room's bezel is up (a tap on empty ground with nothing selected).
@@ -366,6 +368,7 @@ impl Stage {
         Stage {
             glow: glow::GlowLayer::new(),
             theme_seen: None,
+            theme_next: None,
             app: Default::default(),
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
             pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
@@ -396,10 +399,16 @@ impl Stage {
         }
         self.now = ui.input(|i| i.time);
         // the theme: egui's own widgets and the glow follow it
+        if let Some(i) = self.theme_next.take() {
+            theme::set_theme_index(i);
+        }
         let ti = theme::theme_index();
         if self.theme_seen != Some(ti) {
             self.theme_seen = Some(ti);
-            ui.ctx().set_visuals(theme::visuals(pal()));
+            let mut v = theme::visuals(pal());
+            // Nord outside the sheets keeps egui's stock text colour, as it was first drawn (the sheets set their own)
+            if pal().stock_glyphs { v.override_text_color = None }
+            ui.ctx().set_visuals(v);
             if self.glow.follow_theme {
                 let g = pal().glow;
                 (self.glow.params.low, self.glow.params.mid, self.glow.params.high) = (g[0], g[1], g[2]);

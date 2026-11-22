@@ -10,7 +10,7 @@ code already converted has nothing left to match.
 """
 import pathlib, re, sys
 
-ROLES = ["BG", "FG", "BRIGHT", "DIM", "FAINT", "LINE", "HOT", "SEL", "BAD", "READ", "PAD", "DEEP", "CAPTION", "RAISE",
+ROLES = ["BG", "FG", "BRIGHT", "ACCENT", "DIM", "FAINT", "LINE", "HOT", "SEL", "BAD", "READ", "PAD", "DEEP", "CAPTION", "RAISE",
          "RAISE2", "INK", "ORANGE", "GREEN", "PURPLE", "BLUE", "DEEPBLUE"]
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APP = ROOT / "crates" / "cogs-app"

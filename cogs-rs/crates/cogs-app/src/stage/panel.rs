@@ -5,7 +5,7 @@
 
 use super::bezel::{Key, VERB_COLORS, VERB_MODES};
 use super::sheet::{choice_row, cogs_file, cogs_file_name, key_row, legend, num_row, switch, toggle_row, GRAB_H};
-use super::theme::{set_theme_index, theme_index, Theme, THEMES};
+use super::theme::{theme_index, Theme, THEMES};
 use super::*;
 use egui::{vec2, Align2, FontId, Response, RichText, Sense, Stroke, Ui};
 
@@ -59,7 +59,7 @@ fn on_card(ui: &mut Ui) {
         w.corner_radius = egui::CornerRadius::same(10);
         w.bg_stroke = Stroke::NONE;
     }
-    v.selection.bg_fill = t.hot;
+    v.selection.bg_fill = t.accent;
     v.selection.stroke = Stroke::new(1.0, t.ink);
     let s = ui.spacing_mut();
     s.item_spacing = vec2(8.0, 8.0);
@@ -82,7 +82,7 @@ fn choice(ui: &mut Ui, text: &str, on: bool) -> Response {
     let t = pal();
     let font = FontId::proportional(14.0);
     let tw = ui.painter().layout_no_wrap(text.to_string(), font, t.fg).size().x;
-    pill(ui, text, vec2(tw + 32.0, 40.0), on.then_some(t.hot), if on { t.ink } else { t.fg })
+    pill(ui, text, vec2(tw + 32.0, 40.0), on.then_some(t.accent), if on { t.ink } else { t.fg })
 }
 
 /// A theme as a tile: a corner of its stage (a disc with its stylus lit, a reader, a selected part, its glow behind)
@@ -122,12 +122,13 @@ fn swatch(ui: &Ui, r: egui::Rect, t: &Theme, on: bool) {
     let strip = egui::Rect::from_min_max(pos2(r.min.x, r.max.y - name_h), r.max);
     p.rect_filled(strip, egui::CornerRadius { nw: 0, ne: 0, sw: round as u8, se: round as u8 }, t.pad);
     p.text(pos2(strip.left() + 9.0, strip.center().y), Align2::LEFT_CENTER, t.name, FontId::proportional(12.0), if on { t.bright } else { t.fg });
-    // the part colours
+    // its signature accent as a little button, and the part colours
+    p.rect_filled(egui::Rect::from_min_size(pos2(view.left() + 8.0, view.top() + 6.0), vec2(18.0, 7.0)), 3.5, t.accent);
     for (k, col) in [t.bad, t.orange, t.green, t.blue, t.purple].iter().enumerate() {
-        p.circle_filled(pos2(view.right() - 8.0 - 8.0 * k as f32, view.top() + 9.0), 2.6, *col);
+        p.circle_filled(pos2(view.right() - 8.0 - 8.0 * k as f32, view.top() + 9.5), 2.6, *col);
     }
     if on {
-        p.rect_stroke(r, round, Stroke::new(2.0, pal().hot), egui::StrokeKind::Outside);
+        p.rect_stroke(r, round, Stroke::new(2.0, pal().accent), egui::StrokeKind::Outside);
     } else {
         p.rect_stroke(r, round, Stroke::new(1.0, pal().raise), egui::StrokeKind::Inside);
     }
@@ -154,7 +155,7 @@ impl Stage {
             let paused = w.clock.paused;
             let (rect, r) = ui.allocate_exact_size(vec2(112.0, ROW_H), Sense::click());
             let p = ui.painter();
-            p.rect_filled(rect, ROW_H / 2.0, if r.is_pointer_button_down_on() { t.hot.gamma_multiply(0.8) } else { t.hot });
+            p.rect_filled(rect, ROW_H / 2.0, if r.is_pointer_button_down_on() { t.accent.gamma_multiply(0.8) } else { t.accent });
             let ir = egui::Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(18.0, 18.0));
             self.icons.paint(p, if paused { "Play" } else { "Pause" }, false, ir, t.ink);
             p.text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, if paused { "play" } else { "pause" }, FontId::proportional(15.0), t.ink);
@@ -202,8 +203,9 @@ impl Stage {
                         let (r, resp) = ui.allocate_exact_size(vec2(tw, 78.0), Sense::click());
                         swatch(ui, r, t, i == cur);
                         if resp.clicked() && i != cur {
-                            set_theme_index(i);
+                            self.theme_next = Some(i);
                             self.out.push(StageOut::Theme(t.key));
+                            ui.ctx().request_repaint();
                         }
                     }
                 });

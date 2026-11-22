@@ -25,7 +25,7 @@ const TAB_NAMES: [&str; 9] = ["Main", "A", "B", "C", "Global", "Mod", "FX", "Mat
 /// A source's colour by kind: envelopes green, LFOs blue, macros orange, the rest violet.
 fn src_col(s: u8) -> Color32 {
     let s = s as usize;
-    if s < SRC_LFO0 { pal().green } else if s < SRC_MAC0 { pal().blue } else if s < SRC_VEL { pal().orange } else { pal().purple }
+    if s < SRC_LFO0 { pal().green } else if s < SRC_MAC0 { pal().blue } else if s < SRC_VEL { pal().accent } else { pal().purple }
 }
 /// A rounded panel holding one group of controls, its title small and dim.
 pub(crate) fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
@@ -81,7 +81,7 @@ pub(crate) fn knob_face(p: &egui::Painter, rect: Rect, k: KnobFace, inner: impl 
         p.line_segment([c + vec2(a.cos(), a.sin()) * 25.5, c + vec2(a.cos(), a.sin()) * 28.5], Stroke::new(1.5, pal().caption));
     }
     let z = k.zero.clamp(0., 1.);
-    p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., pal().orange)));
+    p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., pal().accent)));
     inner(p, c);
     if let Some(x) = k.live {
         let a = a0 + sw * x.clamp(0., 1.);
@@ -277,7 +277,7 @@ impl WaveEditor {
         egui::Window::new("wave synth").id(egui::Id::new("wave-editor")).title_bar(false).resizable(false).collapsible(false).frame(frame)
             .anchor(Align2::CENTER_BOTTOM, [0., -4. - self.safe_bottom]).fixed_size([wd, ht]).show(ctx, |ui| {
                 let v = ui.visuals_mut();
-                v.selection.bg_fill = pal().orange; v.selection.stroke = Stroke::new(1., pal().ink);
+                v.selection.bg_fill = pal().accent; v.selection.stroke = Stroke::new(1., pal().ink);
                 v.widgets.inactive.weak_bg_fill = pal().line; v.widgets.inactive.bg_fill = pal().line;
                 v.widgets.hovered.weak_bg_fill = pal().raise; v.widgets.active.weak_bg_fill = pal().raise2;
                 for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { w.corner_radius = 8.into(); w.bg_stroke = Stroke::NONE; }
@@ -319,7 +319,7 @@ impl WaveEditor {
             let w = (ui.available_width() - 36. - 6. - 60. - 6. - 36. - 12.).max(60.);
             ui.add_sized([w, 34.], egui::Label::new(egui::RichText::new(name).size(16.).color(if said.is_some() { pal().blue } else { pal().bright }).strong()).truncate());
             if ibtn(ui, Ico::Next, vec2(36., 34.), true, false).clicked() { self.browse(1) }
-            if ui.add(egui::Button::new(egui::RichText::new("play").color(pal().ink).strong()).fill(pal().orange).min_size(vec2(60., 34.))).clicked() { out.push(EditorOut::Audition(self.part.id())) }
+            if ui.add(egui::Button::new(egui::RichText::new("play").color(pal().ink).strong()).fill(pal().accent).min_size(vec2(60., 34.))).clicked() { out.push(EditorOut::Audition(self.part.id())) }
             if ibtn(ui, Ico::Close, vec2(36., 34.), true, false).clicked() { out.push(EditorOut::Close) }
         });
     }
@@ -483,7 +483,7 @@ impl WaveEditor {
         let val = match armed { Some(j) => { let m = &self.p.mods[j]; format!("{} {}{}", src_label(m.src), if m.amt > 0. { "+" } else { "" }, (m.amt * 100.).round()) }
             None => value_text(d, driven.map_or(self.p.values[i], |x| wave_denorm(d, x))) };
         let mods = &self.p.mods;
-        knob_face(p, rect, KnobFace { n, zero: z, pressed: resp.is_pointer_button_down_on(), ring, ticks: &[], live, label: &name, label_col: if pinned { pal().orange } else { pal().caption },
+        knob_face(p, rect, KnobFace { n, zero: z, pressed: resp.is_pointer_button_down_on(), ring, ticks: &[], live, label: &name, label_col: if pinned { pal().accent } else { pal().caption },
             value: &val, value_col: match armed { Some(j) => src_col(mods[j].src), None => pal().bright }, value_y: if bare { 59. } else { 71. } }, |p, c| {
             let (a0, sw) = (PI * 0.75, PI * 1.5);
             let mut r = 16.;
@@ -537,7 +537,7 @@ impl WaveEditor {
         let (rect, r) = ui.allocate_exact_size(vec2(44. + tw, 32.), Sense::click());
         let tr = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.), vec2(36., 20.));
         let p = ui.painter();
-        p.rect_filled(tr, 10., if *v { pal().orange } else { pal().line });
+        p.rect_filled(tr, 10., if *v { pal().accent } else { pal().line });
         p.circle_filled(pos2(if *v { tr.right() - 10. } else { tr.left() + 10. }, tr.center().y), 7., if *v { pal().ink } else { pal().caption });
         p.text(pos2(tr.right() + 8., rect.center().y), Align2::LEFT_CENTER, label, font, if *v { pal().bright } else { pal().caption });
         if r.clicked() { *v = !*v; true } else { false }
@@ -603,7 +603,7 @@ impl WaveEditor {
         let vals = self.p.values;
         let v = |k: usize| vals[i * OSC_N + k];
         let (a, d, s, r) = (v(O_A), v(O_D), v(O_S), v(O_R));
-        card(ui, "amp envelope", |ui| self.env_knobs(ui, &g(&["a", "d", "s", "r"]), (a, d, s, r), pal().orange));
+        card(ui, "amp envelope", |ui| self.env_knobs(ui, &g(&["a", "d", "s", "r"]), (a, d, s, r), pal().accent));
         card(ui, "filter", |ui| self.knobs(ui, &g(&["cut", "res", "drive", "key"])));
         let (a, d, s, r) = (v(O_FA), v(O_FD), v(O_FS), v(O_FR));
         card(ui, "filter envelope", |ui| { env_graph(ui, a, d, s, r, pal().blue); self.knobs(ui, &g(&["famt", "fa", "fd", "fs", "fr"])) });
@@ -625,7 +625,7 @@ impl WaveEditor {
         let p = ui.painter();
         p.line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1., pal().raise));
         let pts: Vec<Pos2> = ys.iter().enumerate().map(|(s, y)| pos2(rect.left() + s as f32 / 96. * rect.width(), rect.center().y - (*y / peak) as f32 * (rect.height() / 2. - 4.))).collect();
-        p.add(Shape::line(pts, Stroke::new(1.5, if o.on { pal().orange } else { pal().caption })));
+        p.add(Shape::line(pts, Stroke::new(1.5, if o.on { pal().accent } else { pal().caption })));
     }
     /// The additive table's own harmonics: drag across the bars to draw levels.
     fn harmonics(&mut self, ui: &mut Ui, i: usize) {
@@ -646,7 +646,7 @@ impl WaveEditor {
             let x = rect.left() + k as f32 * bw;
             p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.top()), pos2(x + bw - 1., rect.bottom())), 0., pal().pad);
             let h = self.p.osc[i].harm[k] as f32 * (rect.height() - 4.);
-            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.bottom() - h), pos2(x + bw - 1., rect.bottom())), 0., pal().orange);
+            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.bottom() - h), pos2(x + bw - 1., rect.bottom())), 0., pal().accent);
         }
     }
     fn tab_voice(&mut self, ui: &mut Ui) {
@@ -659,7 +659,7 @@ impl WaveEditor {
             }
             let v = &self.p.values;
             let adsr = (v[P_AMP0], v[P_AMP0 + 1], v[P_AMP0 + 2], v[P_AMP0 + 3]);
-            self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("amp.{k}")), adsr, pal().orange);
+            self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("amp.{k}")), adsr, pal().accent);
         });
         card(ui, "", |ui| {
             let mut on = self.p.fx_on[FX_EQ];
@@ -712,12 +712,12 @@ impl WaveEditor {
         for f in [100., 1000., 10000.] { let x = xf(f); p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1., pal().raise.gamma_multiply(0.5))); }
         p.line_segment([pos2(rect.left(), yd(0.)), pos2(rect.right(), yd(0.))], Stroke::new(1., pal().raise));
         let pts: Vec<Pos2> = (0..=120).map(|k| { let x = rect.left() + rect.width() * k as f32 / 120.; pos2(x, yd(cogs_dsp::wave::eq_db(&v, fx(x), 48000.) as f32)) }).collect();
-        p.add(Shape::line(pts, Stroke::new(2., pal().orange)));
+        p.add(Shape::line(pts, Stroke::new(2., pal().accent)));
         for b in 0..4 {
             let c = node(&v, b);
             let held = self.eq_grab == Some(b);
-            p.circle_filled(c, if held { 12. } else { 9. }, if held { pal().orange } else { pal().line });
-            p.circle_stroke(c, if held { 12. } else { 9. }, Stroke::new(1.5, pal().orange));
+            p.circle_filled(c, if held { 12. } else { 9. }, if held { pal().accent } else { pal().line });
+            p.circle_stroke(c, if held { 12. } else { 9. }, Stroke::new(1.5, pal().accent));
             p.text(c, Align2::CENTER_CENTER, BANDS[b].2, FontId::proportional(10.), if held { pal().ink } else { pal().bright });
         }
         self.knobs(ui, &["low", "lowf", "high", "highf", "m1", "m1f", "m1q", "m2", "m2f", "m2q"].map(|k| format!("eq.{k}")));
