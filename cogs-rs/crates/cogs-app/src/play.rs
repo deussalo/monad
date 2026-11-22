@@ -360,7 +360,8 @@ impl Sync {
                 let set = smp.map(|sample| {
                     let secs = sample.secs();
                     let start = dv.start.min((secs - 0.02).max(0.));
-                    let len = dv.len.min(secs - start).max(0.02);
+                    // a roll: the audio loops the slice (the disc's phase comes n times faster, deck.rs)
+                    let len = dv.heard_len().min(secs - start).max(0.02);
                     // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
                     let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
                     // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)

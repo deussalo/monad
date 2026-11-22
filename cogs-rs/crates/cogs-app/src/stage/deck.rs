@@ -173,20 +173,32 @@ pub fn draw_deck_face(pen: &Pen, c: &Cog, th: f64, x: f64, y: f64, lib: Option<&
     // the loop round the record: the point at angle th - dir * u * TAU is u of the way through the loop
     let n = ((TAU * r / px / 2.5) as usize).clamp(48, 360);
     let icon = lib.is_none();
+    // rolled: the loop's first 1/roll, roll times round
+    let (rn, sl) = (d.roll_n(), d.heard_len());
     if peaks.is_some() || icon {
         for k in 0..n {
             let (u0, u1) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
             let a = th - dir * (u0 + u1) / 2.0 * TAU;
             let p = match peaks {
-                Some(pk) => pk.peak(d.start + u0 * d.len, d.start + u1 * d.len) as f64,
+                Some(pk) => {
+                    let (v0, v1) = (u0 * rn, u1 * rn);
+                    let f = v0 - v0.floor();
+                    pk.peak(d.start + f * sl, d.start + (f + (v1 - v0)).min(1.0) * sl) as f64
+                }
                 None => 0.25 + 0.6 * ((k as f64 * 0.7).sin() * (k as f64 * 0.13).cos()).abs(),
             };
             let h = (p.min(1.0).sqrt() * half).max(0.6 * px);
             let (ca, sa) = (a.cos(), a.sin());
             pen.line(x + ca * (mid - h), y + sa * (mid - h), x + ca * (mid + h), y + sa * (mid + h), 1.0, if icon { DIM } else { READ });
         }
-        // the loop's seam
+        // the loop's seam; rolled, each repeat's too, thinner
         pen.line(x + th.cos() * r0, y + th.sin() * r0, x + th.cos() * r1, y + th.sin() * r1, 1.5, HOT);
+        if rn > 1.0 && peaks.is_some() {
+            for k in 1..rn as usize {
+                let a = th - dir * k as f64 / rn * TAU;
+                pen.line(x + a.cos() * r0, y + a.sin() * r0, x + a.cos() * r1, y + a.sin() * r1, 0.75, alpha(HOT, 0.7));
+            }
+        }
     }
     pen.fill(x, y, r0 * 0.92, if peaks.is_some() || icon { PURPLE } else { RAISE });
     if let Some(l) = lib {
@@ -384,6 +396,11 @@ impl Stage {
             let tx = |t: f64| r.left() + ((t - v.0) / (v.1 - v.0)) as f32 * r.width();
             let (a, b) = (tx(d.start).max(r.left()), tx(d.start + d.len).min(r.right()));
             if b > a { p.rect_filled(Rect::from_min_max(pos2(a, r.top()), pos2(b, r.bottom())), 0.0, alpha(ACC, 0.14)); }
+            // rolled: the slice heard, more strongly
+            if d.roll_n() > 1.0 {
+                let b = tx(d.start + d.heard_len()).min(r.right());
+                if b > a { p.rect_filled(Rect::from_min_max(pos2(a, r.top()), pos2(b, r.bottom())), 0.0, alpha(ACC, 0.22)); }
+            }
             let n = r.width().max(1.0) as usize;
             // close up (a pixel finer than two of the overview's levels): the waveform itself, its lows and highs
             let close = r == detail && !pk.fine.is_empty() && (v.1 - v.0) / (n as f64) < 2.0 * secs / pk.bins.len().max(1) as f64;
@@ -586,73 +603,98 @@ impl Stage {
                 if tog(ui, kw, if d.flip { "flip · rev" } else { "flip" }, d.flip, if d.flip { Icon::Ccw } else { Icon::Cw }, Seg::Neutral).on_hover_text("the record read the other way round").clicked() { d.flip = !d.flip }
             });
             ui.add_space(2.0);
-            // cues: the loop saved, a pad each; a tap on a set pad plays that loop from its start at once, on an
-            // empty one saves the loop there; held (or right-clicked), gone
+            // the pads' row: cues or loop rolls, and what they do
+            let roll_now = d.roll_n();
+            let mut roll_off = false;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let n = cogs_sim::deck::CUES;
-                let pw = ((ui.available_width() - 4.0 * (n as f32 - 1.0)) / n as f32).floor();
-                let have = d.cues.iter().any(|c| is_cue(&d, c));
-                let mut gone = None;
-                let mut add = false;
-                for k in 0..n {
-                    let q = d.cues.get(k).copied();
-                    let free = q.is_none() && k == d.cues.len() && !have && !d.sample.is_empty();
-                    let (r, resp) = ui.allocate_exact_size(vec2(pw, 46.0), if q.is_some() || free { egui::Sense::click() } else { egui::Sense::hover() });
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(m) = mode_switch(ui, self.deck_roll_mode) { self.deck_roll_mode = m; self.buzz(3) }
+                if !self.deck_roll_mode && roll_now > 1.0 {
+                    // a roll latched while the cues show: lit, a tap lets it go
+                    let g = ui.painter().layout_no_wrap(format!("roll {}", roll_name(roll_now)), FontId::proportional(11.5), INK);
+                    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 38.0, 24.0), egui::Sense::click());
                     let p = ui.painter();
-                    match q {
-                        Some(q) => {
-                            let on = is_cue(&d, &q);
-                            p.rect_filled(r, 8.0, if on { ACC } else if resp.is_pointer_button_down_on() { RAISE2 } else { RAISE });
-                            // the cue's loop, small
-                            if let Some(pk) = &pk {
-                                let m = (r.width() - 8.0).max(1.0) as usize;
-                                for i in 0..m {
-                                    let (t0, t1) = (q.0 + q.1 * i as f64 / m as f64, q.0 + q.1 * (i + 1) as f64 / m as f64);
-                                    let h = (pk.peak(t0, t1).min(1.0).sqrt() * 11.0).max(0.5);
-                                    let x = r.left() + 4.0 + i as f32 + 0.5;
-                                    p.line_segment([pos2(x, r.center().y + 5.0 - h), pos2(x, r.center().y + 5.0 + h)], Stroke::new(1.0, if on { alpha(INK, 0.55) } else { READ }));
-                                }
-                            }
-                            p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), if on { INK } else { FG });
-                            // held: it fills from the bottom, red, till it goes
-                            if resp.is_pointer_button_down_on() {
-                                let (now, t0) = ui.input(|i| (i.time, i.pointer.press_start_time()));
-                                let lim = ui.ctx().options(|o| o.input_options.max_click_duration);
-                                if let Some(t0) = t0 {
-                                    let f = (((now - t0) - 0.15) / (lim - 0.15)).clamp(0.0, 1.0) as f32;
-                                    if f > 0.0 {
-                                        p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - r.height() * f), r.max), 8.0, alpha(BAD, 0.75));
-                                        if f > 0.3 { p.text(r.center() + vec2(0.0, 4.0), Align2::CENTER_CENTER, "remove", FontId::proportional(9.5), INK); }
+                    p.rect_filled(r, 12.0, if resp.is_pointer_button_down_on() { alpha(ACC, 0.7) } else { ACC });
+                    p.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, INK);
+                    // a drawn cross (fonts may lack the glyph)
+                    let c = pos2(r.right() - 14.0, r.center().y);
+                    p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], Stroke::new(1.6, INK));
+                    p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], Stroke::new(1.6, INK));
+                    if resp.clicked() { roll_off = true }
+                } else {
+                    let hint = if self.deck_roll_mode { "tap latches · hold rolls · slide across" }
+                        else if d.cues.is_empty() { "tap + to keep this loop as a cue" } else { "tap to jump · hold to remove" };
+                    ui.label(RichText::new(hint).size(10.5).color(DIM));
+                }
+            });
+            if self.deck_roll_mode {
+                self.roll_pads(ui, id, &d);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let n = cogs_sim::deck::CUES;
+                    let pw = ((ui.available_width() - 4.0 * (n as f32 - 1.0)) / n as f32).floor();
+                    let have = d.cues.iter().any(|c| is_cue(&d, c));
+                    let mut gone = None;
+                    let mut add = false;
+                    for k in 0..n {
+                        let q = d.cues.get(k).copied();
+                        let free = q.is_none() && k == d.cues.len() && !have && !d.sample.is_empty();
+                        let (r, resp) = ui.allocate_exact_size(vec2(pw, 46.0), if q.is_some() || free { egui::Sense::click() } else { egui::Sense::hover() });
+                        let p = ui.painter();
+                        match q {
+                            Some(q) => {
+                                let on = is_cue(&d, &q);
+                                p.rect_filled(r, 8.0, if on { ACC } else if resp.is_pointer_button_down_on() { RAISE2 } else { RAISE });
+                                // the cue's loop, small
+                                if let Some(pk) = &pk {
+                                    let m = (r.width() - 8.0).max(1.0) as usize;
+                                    for i in 0..m {
+                                        let (t0, t1) = (q.0 + q.1 * i as f64 / m as f64, q.0 + q.1 * (i + 1) as f64 / m as f64);
+                                        let h = (pk.peak(t0, t1).min(1.0).sqrt() * 11.0).max(0.5);
+                                        let x = r.left() + 4.0 + i as f32 + 0.5;
+                                        p.line_segment([pos2(x, r.center().y + 5.0 - h), pos2(x, r.center().y + 5.0 + h)], Stroke::new(1.0, if on { alpha(INK, 0.55) } else { READ }));
                                     }
-                                    ui.ctx().request_repaint();
                                 }
+                                p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), if on { INK } else { FG });
+                                // held: it fills from the bottom, red, till it goes
+                                if resp.is_pointer_button_down_on() {
+                                    let (now, t0) = ui.input(|i| (i.time, i.pointer.press_start_time()));
+                                    let lim = ui.ctx().options(|o| o.input_options.max_click_duration);
+                                    if let Some(t0) = t0 {
+                                        let f = (((now - t0) - 0.15) / (lim - 0.15)).clamp(0.0, 1.0) as f32;
+                                        if f > 0.0 {
+                                            p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - r.height() * f), r.max), 8.0, alpha(BAD, 0.75));
+                                            if f > 0.3 { p.text(r.center() + vec2(0.0, 4.0), Align2::CENTER_CENTER, "remove", FontId::proportional(9.5), INK); }
+                                        }
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                                if resp.long_touched() || resp.secondary_clicked() { gone = Some(k) } else if resp.clicked() { cue_tap = Some(k) }
                             }
-                            if resp.long_touched() || resp.secondary_clicked() { gone = Some(k) } else if resp.clicked() { cue_tap = Some(k) }
-                        }
-                        None => {
-                            if free { p.rect_stroke(r, 8.0, Stroke::new(1.5, alpha(ACC, 0.8)), egui::StrokeKind::Inside); }
-                            else {
-                                // an empty slot: a faint dashed outline
-                                let q = r.shrink(1.0);
-                                let pts = vec![q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()];
-                                p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, LINE), 4.0, 4.0));
-                            }
-                            if free {
-                                let c = r.center() - vec2(0.0, 4.0);
-                                p.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(2.0, ACC));
-                                p.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(2.0, ACC));
-                                p.text(pos2(r.center().x, r.bottom() - 8.0), Align2::CENTER_CENTER, "cue", FontId::proportional(9.5), ACC);
-                                if resp.clicked() { add = true }
+                            None => {
+                                if free { p.rect_stroke(r, 8.0, Stroke::new(1.5, alpha(ACC, 0.8)), egui::StrokeKind::Inside); }
+                                else {
+                                    // an empty slot: a faint dashed outline
+                                    let q = r.shrink(1.0);
+                                    let pts = vec![q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()];
+                                    p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, LINE), 4.0, 4.0));
+                                }
+                                if free {
+                                    let c = r.center() - vec2(0.0, 4.0);
+                                    p.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(2.0, ACC));
+                                    p.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(2.0, ACC));
+                                    p.text(pos2(r.center().x, r.bottom() - 8.0), Align2::CENTER_CENTER, "cue", FontId::proportional(9.5), ACC);
+                                    if resp.clicked() { add = true }
+                                }
                             }
                         }
                     }
-                }
-                if add { d.cues.push((d.start, d.len)); self.buzz(4) }
-                if let Some(k) = gone { d.cues.remove(k); self.buzz(8); }
-            });
-            let hint = if d.cues.is_empty() { "tap + to keep this loop as a cue" } else { "tap a cue to jump to it · hold one to remove it" };
-            ui.label(RichText::new(hint).size(10.5).color(DIM));
+                    if add { d.cues.push((d.start, d.len)); self.buzz(4) }
+                    if let Some(k) = gone { d.cues.remove(k); self.buzz(8); }
+                });
+            }
+            if roll_off { self.deck_roll_pending = Some((id, 1.0)) }
         });
 
         // ---------- the tabs: the loop finely, the tone, the files ----------
@@ -763,6 +805,7 @@ impl Stage {
             if d.snap { self.deck_autostart = Some((id, f.clone())) }
             self.out.push(StageOut::LoadSample(f));
         }
+        self.roll_step(w, ci, id, &mut d);
         if d != before {
             d.start = d.start.max(0.0);
             d.len = d.len.max(0.02);
@@ -773,6 +816,131 @@ impl Stage {
             if w.deck_cue(ci, k) { self.buzz(6); self.changed(w, false) }
         }
     }
+}
+
+/// The loop rolls on the pads, by size: halves to thirty-seconds of the loop (thirds, sixths and twelfths are the
+/// triplets).
+const ROLLS: [f64; 8] = [2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0];
+/// A press this short, not slid, is a tap: it latches the roll (else the roll lasts while held).
+const ROLL_TAP: f64 = 0.3;
+fn roll_name(n: f64) -> String { format!("1/{}", n as u32) }
+fn triplet(n: f64) -> bool { (n as u32) % 3 == 0 }
+
+/// A finger on the roll pads.
+#[derive(Clone, Copy, Debug)]
+pub struct RollPress { t0: f64, k: usize, x0: f32, slid: bool, latch: f64 }
+
+impl Stage {
+    /// The eight roll pads, one gesture across them all: the pad under the finger rolls while it is down and sliding
+    /// changes which; a short tap latches it (the lit one, tapped, lets go); a hold goes back to what was latched.
+    fn roll_pads(&mut self, ui: &mut egui::Ui, id: u32, d: &Deck) {
+        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), egui::Sense::click_and_drag());
+        let gap = 4.0;
+        let pw = ((row.width() - gap * 7.0) / 8.0).floor();
+        let pad_at = |x: f32| (((x - row.left() + gap / 2.0) / (pw + gap)).floor().max(0.0) as usize).min(7);
+        let ok = |k: usize| !d.sample.is_empty() && d.len / ROLLS[k] >= 0.02;
+        let (now, pos, held, origin) = ui.input(|i| (i.time, i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.press_origin()));
+        // egui lets go of a widget under a finger held still past a long touch: the press is the pointer's, from
+        // where it came down till it lifts
+        let down = if self.deck_roll_press.is_some() { held } else { resp.is_pointer_button_down_on() || (held && origin.map_or(false, |o| row.contains(o))) };
+        let latch_now = self.deck_roll_pending.filter(|p| p.0 == id).map_or(d.roll_n(), |p| p.1);
+        let mut want = None;
+        let mut buzz = 0;
+        match (&mut self.deck_roll_press, down) {
+            (None, true) => if let Some(q) = pos {
+                let k = pad_at(q.x);
+                self.deck_roll_press = Some(RollPress { t0: now, k, x0: q.x, slid: false, latch: latch_now });
+                if ok(k) { want = Some(ROLLS[k]); buzz = 3 }
+            },
+            (Some(p), true) => {
+                if let Some(q) = pos {
+                    let k = pad_at(q.x);
+                    if k != p.k { p.k = k; p.slid = true; if ok(k) { buzz = 2 } }
+                    if (q.x - p.x0).abs() > 12.0 { p.slid = true }
+                }
+                want = Some(if ok(p.k) { ROLLS[p.k] } else { p.latch });
+                ui.ctx().request_repaint();
+            }
+            (Some(p), false) => {
+                let p = *p;
+                self.deck_roll_press = None;
+                let tap = !p.slid && now - p.t0 < ROLL_TAP && ok(p.k);
+                want = Some(if tap { if p.latch == ROLLS[p.k] { 1.0 } else { ROLLS[p.k] } } else { p.latch });
+            }
+            (None, false) => {}
+        }
+        if buzz > 0 { self.buzz(buzz) }
+        if let Some(n) = want.filter(|&n| n != latch_now) {
+            self.deck_roll_pending = if n == d.roll_n() { None } else { Some((id, n)) };
+        }
+        // the pads: the roll heard lit, the one asked for (waiting for its edge) outlined, what a hold goes back to
+        // marked
+        let p = ui.painter();
+        let press = self.deck_roll_press;
+        let asked = self.deck_roll_pending.filter(|q| q.0 == id).map(|q| q.1);
+        for (k, &n) in ROLLS.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(row.left() + k as f32 * (pw + gap), row.top()), vec2(pw, row.height()));
+            let en = ok(k);
+            let lit = d.roll_n() == n;
+            let pressed = press.map_or(false, |q| q.k == k);
+            p.rect_filled(r, 8.0, if lit { ACC } else if pressed && en { RAISE2 } else { RAISE });
+            if asked == Some(n) && !lit { p.rect_stroke(r, 8.0, Stroke::new(1.5, ACC), egui::StrokeKind::Inside); }
+            if press.map_or(false, |q| q.latch == n && q.latch > 1.0) && !lit { p.rect_stroke(r.shrink(3.0), 6.0, Stroke::new(1.0, alpha(ACC, 0.7)), egui::StrokeKind::Inside); }
+            let ink = if !en { DIM } else if lit { INK } else { FG };
+            // the fraction, stacked: 1 over a bar over the divisor
+            let cx = r.center().x;
+            p.text(pos2(cx, r.top() + 9.0), Align2::CENTER_CENTER, "1", FontId::proportional(11.5), ink);
+            p.line_segment([pos2(cx - 7.0, r.top() + 16.5), pos2(cx + 7.0, r.top() + 16.5)], Stroke::new(1.2, ink));
+            p.text(pos2(cx, r.top() + 25.0), Align2::CENTER_CENTER, format!("{}", n as u32), FontId::proportional(13.5), ink);
+            // the triplets, quietly
+            if triplet(n) { p.text(r.right_top() + vec2(-4.0, 3.0), Align2::RIGHT_TOP, "T", FontId::proportional(8.5), if lit { alpha(INK, 0.6) } else { CAPTION }); }
+            // n repeats, small
+            let (x0, x1, y) = (r.left() + 5.0, r.right() - 5.0, r.bottom() - 9.0);
+            let tw = (x1 - x0) / n as f32;
+            let col = if !en { alpha(DIM, 0.6) } else if lit { alpha(INK, 0.6) } else { READ };
+            for i in 0..n as usize {
+                let a = x0 + i as f32 * tw;
+                let b = if tw >= 3.0 { a + tw - 1.0 } else { a + tw * 0.6 };
+                p.rect_filled(Rect::from_min_max(pos2(a, y - 3.0), pos2(b.max(a + 0.6), y + 3.0)), if tw >= 4.0 { 1.0 } else { 0.0 }, col);
+            }
+        }
+    }
+    /// A roll asked for takes on the next edge of a slice (the finer of the old and new), so it lands in time; at once
+    /// when the disc is stopped or a hand has it.
+    fn roll_step(&mut self, w: &World, ci: usize, id: u32, d: &mut Deck) {
+        let Some((pid, n)) = self.deck_roll_pending else { return };
+        if pid != id { self.deck_roll_pending = None; return }
+        if n == d.roll_n() { self.deck_roll_pending = None; return }
+        let c = &w.cogs[ci];
+        let stopped = w.clock.paused || c.w == 0.0 || w.deck_held.contains(&id);
+        let grid = d.roll_n().max(n);
+        let idx = w.deck_phase(ci).map(|ph| ((ph - ph.floor()) * grid).floor() as i64);
+        let crossed = match idx { Some(i) => { let was = self.deck_roll_slice; self.deck_roll_slice = (id, grid, i); was.0 == id && was.1 == grid && was.2 != i } None => true };
+        if stopped || crossed {
+            d.roll = n;
+            self.deck_roll_pending = None;
+        }
+    }
+}
+
+/// The pads' mode: cues or loop rolls, as a segmented switch. Some(the mode) when tapped to the other.
+fn mode_switch(ui: &mut egui::Ui, roll: bool) -> Option<bool> {
+    let (r, resp) = ui.allocate_exact_size(vec2(112.0, 24.0), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 7.0, RAISE);
+    let half = r.width() / 2.0;
+    let mut out = None;
+    for (i, t) in ["CUE", "ROLL"].iter().enumerate() {
+        let on = (i == 1) == roll;
+        let h = Rect::from_min_size(pos2(r.left() + i as f32 * half, r.top()), vec2(half, r.height()));
+        if on {
+            p.rect_filled(h.shrink(1.0), 6.0, alpha(ACC, 0.18));
+            p.rect_stroke(h.shrink(1.0), 6.0, Stroke::new(1.5, ACC), egui::StrokeKind::Inside);
+        }
+        p.text(h.center(), Align2::CENTER_CENTER, *t, FontId::proportional(11.0), if on { ACC } else { CAPTION });
+        if resp.clicked() && !on && resp.interact_pointer_pos().map_or(false, |q| h.contains(q)) { out = Some(i == 1) }
+    }
+    out
 }
 
 /// The deck sheet's accent: the synth editor's, so the two sheets read as one app.

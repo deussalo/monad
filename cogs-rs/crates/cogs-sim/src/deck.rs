@@ -44,6 +44,9 @@ pub struct Deck {
     /// keylock: the loop keeps its pitch (its own, moved by oct and semi) whatever the disc's speed; the tempo still
     /// follows the disc
     pub keylock: bool,
+    /// loop roll: the loop's first 1/roll played roll times a turn (1 off). The disc keeps its turn, so a roll let go
+    /// lands where the whole loop would have been (slip)
+    pub roll: f64,
 }
 /// At most this many cues on a deck.
 pub const CUES: usize = 8;
@@ -51,7 +54,7 @@ pub const EQ_MIN: f64 = -24.0;
 pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
     fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
-        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false } }
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0 } }
 }
 impl Deck {
     pub fn from_json(v: &Value) -> Deck {
@@ -83,6 +86,7 @@ impl Deck {
             },
             snap: v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false),
             keylock: v.get("keylock").and_then(|x| x.as_bool()).unwrap_or(false),
+            roll: f("roll", 1.0).round().clamp(1.0, 64.0),
         }
     }
     pub fn to_json(&self) -> Value {
@@ -96,6 +100,7 @@ impl Deck {
             if self.kill != [false; 3] { o.insert("kill".into(), json!(self.kill)); }
             if self.snap { o.insert("snap".into(), json!(true)); }
             if self.keylock { o.insert("keylock".into(), json!(true)); }
+            if self.roll != 1.0 { o.insert("roll".into(), json!(self.roll)); }
         }
         j
     }
@@ -104,6 +109,10 @@ impl Deck {
     /// The re-pitch in semitones.
     pub fn pitch(&self) -> f64 { self.oct * 12.0 + self.semi }
     fn dir(&self) -> f64 { if self.flip { -1.0 } else { 1.0 } }
+    /// The roll's divisor (1 when off).
+    pub fn roll_n(&self) -> f64 { if self.roll.is_finite() { self.roll.max(1.0) } else { 1.0 } }
+    /// The slice heard: the loop's length over the roll (never under 0.02 s).
+    pub fn heard_len(&self) -> f64 { (self.len / self.roll_n()).max(0.02) }
 }
 
 impl Cog {
@@ -149,12 +158,13 @@ impl World {
         for rd in &self.readers {
             let Some(ci) = self.reader_deck(rd) else { continue };
             let c = &self.cogs[ci];
-            let dir = c.deck().map_or(1.0, |d| d.dir());
+            let (dir, n) = c.deck().map_or((1.0, 1.0), |d| (d.dir(), d.roll_n()));
             // the stylus: where the reader crosses the disc's middle radius, else the angle of the reader's middle
             let phi = crossing(c.x, c.y, c.radius() * GROOVE, rd)
                 .unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x));
             let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
-            out(DeckMotion { reader: rd.id, t0, ph0: dir * (th - phi) / TAU, rate, held: self.deck_held.contains(&c.id) });
+            // a roll plays the slice n times a turn: the audio's loop is the slice (play.rs), its phase n times the disc's
+            out(DeckMotion { reader: rd.id, t0, ph0: n * dir * (th - phi) / TAU, rate: n * rate, held: self.deck_held.contains(&c.id) });
         }
     }
     /// Where each reader on deck c is in its sample now, as drawn (seconds into the sample, in the loop).
@@ -164,9 +174,19 @@ impl World {
         let th = self.render_th(c);
         self.readers.iter().filter(|rd| self.reader_deck(rd) == Some(c)).map(|rd| {
             let phi = crossing(cg.x, cg.y, cg.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cg.y).atan2((rd.x1 + rd.x2) / 2.0 - cg.x));
-            let ph = d.dir() * (th - phi) / TAU;
-            d.start + (ph - ph.floor()) * d.len
+            let ph = d.roll_n() * d.dir() * (th - phi) / TAU;
+            d.start + (ph - ph.floor()) * d.len / d.roll_n()
         }).collect()
+    }
+    /// The first reader's place on deck c in turns of the disc (as drawn, unwrapped as the angle is: 0 .. 1 is one
+    /// pass of the whole loop), if a reader is on it.
+    pub fn deck_phase(&self, c: usize) -> Option<f64> {
+        let cg = self.cogs.get(c)?;
+        let d = cg.deck()?;
+        let th = self.render_th(c);
+        let rd = self.readers.iter().find(|rd| self.reader_deck(rd) == Some(c))?;
+        let phi = crossing(cg.x, cg.y, cg.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cg.y).atan2((rd.x1 + rd.x2) / 2.0 - cg.x));
+        Some(d.dir() * (th - phi) / TAU)
     }
     /// Cue k of deck c: its loop now, played from its start at once (the record turned so the first reader is at the
     /// loop's seam, as heard: the audio jumps there with a short crossfade).
@@ -188,7 +208,7 @@ impl World {
     /// reader on it hears that place a touch delay from now.
     pub fn deck_touch(&mut self, c: usize, a: f64, release: bool) {
         let Some(cg) = self.cogs.get(c) else { return };
-        let (id, dir, cx, cy, rad, w) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.x, cg.y, cg.radius(), cg.w);
+        let (id, dir, n, cx, cy, rad, w) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.deck().map_or(1.0, |d| d.roll_n()), cg.x, cg.y, cg.radius(), cg.w);
         if release {
             // the audio reaches the finger's last place a touch delay from now, and runs on from there as thrown: the
             // disc now is that far short of it, so its program, sent from here on, picks up where the audio is
@@ -201,7 +221,7 @@ impl World {
             if self.reader_deck(rd) != Some(c) { continue }
             let phi = crossing(cx, cy, rad * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cy).atan2((rd.x1 + rd.x2) / 2.0 - cx));
             if self.touches.len() >= TOUCH_QUEUE { self.touches.remove(0); }
-            self.touches.push(DeckTouch { reader: rd.id, t, ph: dir * (a - phi) / TAU, release });
+            self.touches.push(DeckTouch { reader: rd.id, t, ph: n * dir * (a - phi) / TAU, release });
         }
         if release { self.deck_held.retain(|&x| x != id) } else if !self.deck_held.contains(&id) { self.deck_held.push(id) }
     }
