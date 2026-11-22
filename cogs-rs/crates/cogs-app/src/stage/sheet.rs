@@ -26,12 +26,14 @@ pub enum SheetKind {
 pub struct Sheet {
     pub kind: SheetKind,
     pub min: bool,
+    /// Raised past its usual height (the deck sheet, to show a tab's page).
+    pub tall: bool,
     /// The grab being dragged: start y and how far.
     drag: Option<(f64, f64)>,
 }
 impl Sheet {
     pub(super) fn new(kind: SheetKind) -> Sheet {
-        Sheet { kind, min: false, drag: None }
+        Sheet { kind, min: false, tall: false, drag: None }
     }
     pub(super) fn dragging(&self) -> bool {
         self.drag.is_some()
@@ -146,19 +148,19 @@ impl Stage {
             Some(r) => r.retarget(c),
             None => self.roll = Some(Roll::new(c)),
         }
-        self.sheet = Some(Sheet { kind: SheetKind::Notes, min: false, drag: None });
+        self.sheet = Some(Sheet { kind: SheetKind::Notes, min: false, tall: false, drag: None });
     }
     pub fn open_balls(&mut self) {
         if matches!(self.sel, Some(Sel::Pit(_))) {
             self.pop = None;
             self.pop_rect = None;
-            self.sheet = Some(Sheet { kind: SheetKind::Balls, min: false, drag: None });
+            self.sheet = Some(Sheet { kind: SheetKind::Balls, min: false, tall: false, drag: None });
         }
     }
     pub fn toggle_panel(&mut self) {
         self.sheet = match &self.sheet {
             Some(s) if s.kind == SheetKind::Panel => None,
-            _ => Some(Sheet { kind: SheetKind::Panel, min: false, drag: None }),
+            _ => Some(Sheet { kind: SheetKind::Panel, min: false, tall: false, drag: None }),
         };
     }
     pub fn close_sheet(&mut self) {
@@ -182,12 +184,14 @@ impl Stage {
             }
             SheetKind::Panel => (0.28 * self.ch).max(self.safe_top + 120.0),
             SheetKind::Balls => (self.ch - self.strip_h(SheetKind::Balls) - BALLS_HEAD - self.ball_rows as f64 * BALLS_ROW).max(self.safe_top + 60.0),
-            SheetKind::Deck => (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h()).max(self.safe_top + 60.0),
+            SheetKind::Deck => (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(s.tall)).max(self.safe_top + 60.0),
         };
+        // the deck sheet can be pulled up from low to raised
+        let highest = if s.kind == SheetKind::Deck { (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(true)).max(self.safe_top + 60.0) } else { full };
         let strip = self.ch - self.strip_h(s.kind);
         let base = if s.min { strip } else { full };
         let dy = s.drag.map(|d| d.1).unwrap_or(0.0);
-        Some((base + dy).clamp(full, self.ch - 20.0))
+        Some((base + dy).clamp(highest, self.ch - 20.0))
     }
     fn strip_h(&self, k: SheetKind) -> f64 {
         match k {
@@ -333,7 +337,15 @@ impl Stage {
                 } else {
                     let h = self.ch - self.sheet_top().unwrap_or(0.0);
                     if let Some(sh) = &mut self.sheet {
-                        sh.min = dy > h * 0.3 || dy > 120.0;
+                        if sh.kind == SheetKind::Deck && dy < -40.0 {
+                            sh.tall = true;
+                        } else if sh.tall && dy > 40.0 {
+                            // down from raised: low, or tucked if pulled most of the way
+                            sh.tall = false;
+                            sh.min = dy > h * 0.6;
+                        } else {
+                            sh.min = dy > h * 0.3 || dy > 120.0;
+                        }
                     }
                 }
                 self.buzz(6);

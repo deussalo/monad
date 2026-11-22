@@ -312,6 +312,9 @@ pub struct Stage {
     deck_zoom: Option<(u32, String, f64, f64)>, deck_pinch: bool,
     /// A deck just given a sample while snapping: its loop goes to the first transient once the sample is loaded.
     deck_autostart: Option<(u32, String)>,
+    /// The deck sheet's tab (loop, tone, files), and whether a finger chose it (else a deck with no sample opens on
+    /// its files).
+    deck_tab: u8, deck_tab_set: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,7 +339,7 @@ impl Stage {
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, roll_content: 400.0,
         }
     }
 
@@ -637,7 +640,7 @@ impl Stage {
         }
         let at = if want == 1 {
             let f = self.fit_target(w);
-            self.balls_frame(w).unwrap_or((f.0, f.1, f.2))
+            self.balls_frame(w).or_else(|| self.deck_frame(w)).unwrap_or((f.0, f.1, f.2))
         } else {
             self.room_target(w)
         };
@@ -654,6 +657,19 @@ impl Stage {
         let (t, b) = self.free_area();
         let z = (self.cw.min(b - t) * 0.86 / p.w).min(4.0);
         Some((p.x, p.y - ((t + b) / 2.0 - self.ch / 2.0) / z, z))
+    }
+    /// The deck whose sheet is up, filling the space above the sheet with its cue circles round it: the record is
+    /// the instrument, and the sheet's strips read what it plays.
+    fn deck_frame(&self, w: &World) -> Option<(f64, f64, f64)> {
+        if self.sheet.as_ref()?.kind != sheet::SheetKind::Deck {
+            return None;
+        }
+        let Some(Sel::Cog(id)) = self.sel else { return None };
+        let c = w.cog(id)?;
+        let (t, b) = self.free_area();
+        let room = self.cw.min(b - t) / 2.0 - deck::CUE_OUT - deck::CUE_R - 6.0;
+        let z = (room / c.radius()).clamp(ZMIN, 4.0);
+        Some((c.x, c.y - ((t + b) / 2.0 - self.ch / 2.0) / z, z))
     }
     /// No part of the machine is in the free area: the fit button lights.
     pub(crate) fn machine_lost(&self, w: &World) -> bool {

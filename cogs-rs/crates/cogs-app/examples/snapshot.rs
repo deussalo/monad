@@ -60,10 +60,13 @@ fn main() {
     let mut deck_id = None;
     if deck {
         let mut j: serde_json::Value = serde_json::from_str(&text).expect("world json");
-        let on = cogs_sim::World::from_str(&text).ok().and_then(|w| w.readers.first().and_then(|r| r.on)).expect("a reader on a disc");
+        let probe = cogs_sim::World::from_str(&text).expect("load");
+        let on = probe.readers.first().and_then(|r| r.on).expect("a reader on a disc");
+        // flipped where the disc turns backwards, so the loop plays forwards
+        let flip = probe.cog(on).map_or(false, |c| c.w < 0.0);
         for c in j["cogs"].as_array_mut().unwrap() { if c["id"].as_u64() == Some(on as u64) {
             c["track"]["dots"] = serde_json::json!([]);
-            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3});
+            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3,"flip":flip});
         } }
         text = j.to_string();
         deck_id = Some(on);
