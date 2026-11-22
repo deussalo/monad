@@ -53,6 +53,11 @@ impl Peaks {
     pub fn nearest_onset(&self, t: f64) -> Option<f64> {
         self.onsets.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
     }
+    /// The transient nearest t if it is within `tol` seconds (a magnet), else t.
+    pub fn magnet(&self, t: f64, tol: f64) -> f64 { self.nearest_onset(t).filter(|o| (o - t).abs() <= tol).unwrap_or(t) }
+    /// The first transient after t (by more than a millisecond), or the last before it.
+    pub fn onset_after(&self, t: f64) -> Option<f64> { self.onsets.iter().copied().filter(|o| *o > t + 1e-3).min_by(|a, b| a.total_cmp(b)) }
+    pub fn onset_before(&self, t: f64) -> Option<f64> { self.onsets.iter().copied().filter(|o| *o < t - 1e-3).max_by(|a, b| a.total_cmp(b)) }
     /// The peak between two times in seconds (0 outside the sample).
     /// The waveform's lowest and highest (-1 .. 1) from t0 to t1, close up; None without the fine levels.
     pub fn fine_range(&self, t0: f64, t1: f64) -> Option<(f32, f32)> {
@@ -236,17 +241,18 @@ impl Stage {
         if !matches!(&self.sheet, Some(s) if s.kind == SheetKind::Deck) { return Vec::new() }
         let c = &w.cogs[ci];
         let Some(d) = c.deck() else { return Vec::new() };
-        if !self.is_sel(Sel::Cog(c.id)) || d.cues.is_empty() { return Vec::new() }
+        let set: Vec<(usize, (f64, f64))> = d.cues.iter().enumerate().filter_map(|(k, q)| Some((k, (*q)?))).collect();
+        if !self.is_sel(Sel::Cog(c.id)) || set.is_empty() { return Vec::new() }
         let k = self.to_screen(w, c.x, c.y);
         let rr = c.radius() * w.s.zoom + CUE_OUT;
         // spaced by a circle and a half each, centred on the bottom
         let step = (CUE_R * 2.6 / rr).min(std::f64::consts::PI / 5.0);
-        let n = d.cues.len() as f64;
-        d.cues.iter().enumerate().map(|(i, q)| {
-            // the first on the left
+        let n = set.len() as f64;
+        set.iter().enumerate().map(|(i, &(pad, q))| {
+            // the first on the left (each says its pad)
             let a = std::f64::consts::FRAC_PI_2 - (i as f64 - (n - 1.0) / 2.0) * step;
-            let on = (q.0 - d.start).abs() < 1e-6 && (q.1 - d.len).abs() < 1e-6;
-            ((k.0 + a.cos() * rr, k.1 + a.sin() * rr), i, on)
+            let on = is_cue(&d, &q);
+            ((k.0 + a.cos() * rr, k.1 + a.sin() * rr), pad, on)
         }).collect()
     }
     pub fn open_deck(&mut self, w: &World) {
@@ -255,6 +261,12 @@ impl Stage {
         self.pop = None;
         self.pop_rect = None;
         self.sheet = Some(super::sheet::Sheet::new(SheetKind::Deck));
+        self.deck_del = false;
+        // no sample yet: straight to the files, raised
+        if w.cog(c).and_then(|c| c.deck()).map_or(false, |d| d.sample.is_empty()) {
+            self.deck_tab = 2;
+            if let Some(sh) = &mut self.sheet { sh.tall = true }
+        }
     }
     /// The deck sheet's height under its grab: low, the header, the strips, the play card and the tab bar, the disc
     /// framed above; raised (a tab tapped, the grab pulled up), the tab's page under them too.
@@ -271,6 +283,8 @@ impl Stage {
         let ui = &mut cui;
         deck_style(ui);
         let before = d.clone();
+        // what to flash in the header's status line (else it is worked out from what changed)
+        let mut say: Option<String> = None;
         let state = lib.state(&d.sample);
         // a file chosen (the header's arrows, the files tab): its loop from the start, or from its first transient
         let mut choose: Option<String> = None;
@@ -283,37 +297,64 @@ impl Stage {
         let dir = if d.flip { -1.0 } else { 1.0 };
         let rate = d.len * rpm_now / 60.0 * dir;
 
-        // ---------- the header: the sample, stepped through the folder ----------
+        // ---------- the header: the sample, stepped through the folder, in one pill; the close button well apart ----------
+        let now_t = ui.input(|i| i.time);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if glyph_btn(ui, vec2(40.0, 38.0), nf > 0, |p, c, col| { p.add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, 0.0), c + vec2(5.0, -7.0), c + vec2(5.0, 7.0)], col, Stroke::NONE)); }).clicked() {
-                choose = Some(lib.files[cur.map_or(nf - 1, |i| (i + nf - 1) % nf)].clone());
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (cw, gap, h) = (40.0, 14.0, 46.0);
+            let (pill, _) = ui.allocate_exact_size(vec2((ui.available_width() - cw - gap).max(120.0), h), egui::Sense::hover());
+            let p = ui.painter().clone();
+            p.rect_filled(pill, 12.0, RAISE);
+            let aw = 44.0;
+            let (lr, rr) = (Rect::from_min_size(pill.min, vec2(aw, h)), Rect::from_min_size(pos2(pill.right() - aw, pill.top()), vec2(aw, h)));
+            let mid = Rect::from_min_max(pos2(lr.right(), pill.top()), pos2(rr.left(), pill.bottom()));
+            for (r, back) in [(lr, true), (rr, false)] {
+                let resp = ui.interact(r, ui.scope_id().with(("deck-step", back)), if nf > 0 { egui::Sense::click() } else { egui::Sense::hover() });
+                if resp.is_pointer_button_down_on() { p.rect_filled(r.shrink(3.0), 9.0, RAISE2); }
+                let (c, sg) = (r.center(), if back { -1.0 } else { 1.0 });
+                p.add(egui::Shape::convex_polygon(vec![c + vec2(6.0 * sg, 0.0), c + vec2(-5.0 * sg, -7.0), c + vec2(-5.0 * sg, 7.0)], if nf > 0 { FG } else { LINE }, Stroke::NONE));
+                if resp.clicked() {
+                    choose = Some(lib.files[if back { cur.map_or(nf - 1, |i| (i + nf - 1) % nf) } else { cur.map_or(0, |i| (i + 1) % nf) }].clone());
+                }
             }
-            let wd = (ui.available_width() - 2.0 * 46.0).max(60.0);
-            let (r, resp) = ui.allocate_exact_size(vec2(wd, 38.0), egui::Sense::click());
+            // between them a hairline each side, so the arrows read as the pill's ends
+            for x in [lr.right(), rr.left()] { p.line_segment([pos2(x, pill.top() + 10.0), pos2(x, pill.bottom() - 10.0)], Stroke::new(1.0, LINE)); }
+            let resp = ui.interact(mid, ui.scope_id().with("deck-name"), egui::Sense::click());
             if resp.clicked() { self.deck_tab = 2; self.deck_tab_set = true; if let Some(sh) = &mut self.sheet { sh.tall = true } }
-            let p = ui.painter();
-            let name = if d.sample.is_empty() { "no sample".to_string() } else { short(&d.sample, 40) };
-            let galley = p.layout(name, FontId::proportional(16.0), if d.sample.is_empty() { DIM } else { FG }, wd - 8.0);
+            let wd = mid.width();
+            let name = if d.sample.is_empty() { "choose a sample".to_string() } else { short(&d.sample, 40) };
+            let galley = p.layout(name, FontId::proportional(16.0), if d.sample.is_empty() { ACC } else { FG }, wd - 24.0);
             let gw = galley.size().x;
-            p.galley(pos2(r.center().x - gw / 2.0 - 6.0, r.top() + 1.0), galley, FG);
+            p.galley(pos2(mid.center().x - gw / 2.0 - 6.0, mid.top() + 3.0), galley, FG);
             // a small chevron: the name opens the folder's files
-            let v = pos2(r.center().x + gw / 2.0 + 4.0, r.top() + 11.0);
+            let v = pos2(mid.center().x + gw / 2.0 + 4.0, mid.top() + 13.0);
             p.add(egui::Shape::line(vec![v + vec2(-4.0, -2.0), v + vec2(0.0, 2.0), v + vec2(4.0, -2.0)], Stroke::new(1.5, if resp.is_pointer_button_down_on() { ACC } else { CAPTION })));
+            // the status line: what was just changed, for a moment; else how the deck plays
             let bad = state == "missing" || state == "can't read";
-            let play = if d.sample.is_empty() || !state.is_empty() { String::new() }
-                else if rate.abs() < 1e-3 { if d.hold { " · stopped: holding".into() } else { " · stopped".into() } }
-                else { format!(" · playing{}", if rate < 0.0 { " backwards" } else { "" }) };
-            let cap = format!("DECK {id}{}{play}", if state.is_empty() { String::new() } else { format!(" · {state}") });
-            p.text(pos2(r.center().x, r.bottom() - 6.0), Align2::CENTER_CENTER, cap, FontId::proportional(10.5), if bad { BAD } else { CAPTION });
-            if glyph_btn(ui, vec2(40.0, 38.0), nf > 0, |p, c, col| { p.add(egui::Shape::convex_polygon(vec![c + vec2(6.0, 0.0), c + vec2(-5.0, -7.0), c + vec2(-5.0, 7.0)], col, Stroke::NONE)); }).clicked() {
-                choose = Some(lib.files[cur.map_or(0, |i| (i + 1) % nf)].clone());
-            }
-            if glyph_btn(ui, vec2(40.0, 38.0), true, |p, c, col| {
-                let s = Stroke::new(2.0, col);
-                p.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], s);
-                p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], s);
-            }).clicked() { self.deck_close = true }
+            let flash = self.deck_say.as_ref().filter(|x| now_t < x.1).map(|x| x.0.clone());
+            if flash.is_some() { ui.ctx().request_repaint() }
+            let (cap, col) = match flash {
+                Some(t) => (t, ACC),
+                None => {
+                    let play = if rate.abs() < 1e-3 { if d.hold { "holding" } else { "stopped" } } else if rate < 0.0 { "backwards" } else { "playing" };
+                    let speed = if rate.abs() < 1e-3 { String::new() } else { format!(" · ×{:.2}", rate.abs()) };
+                    let roll = if d.roll_n() > 1.0 { format!(" · roll {}", roll_name(d.roll_n())) } else { String::new() };
+                    if d.sample.is_empty() { (format!("deck {id} · no sample"), CAPTION) }
+                    else if !state.is_empty() { (state.to_string(), if bad { BAD } else { CAPTION }) }
+                    else { (format!("{}{speed} · {play}{roll}", fmt_span(d.len)), CAPTION) }
+                }
+            };
+            let g = p.layout_no_wrap(cap, FontId::proportional(10.5), col);
+            let g = if g.size().x > wd - 8.0 { p.layout(g.job.text.clone(), FontId::proportional(10.5), col, wd - 8.0) } else { g };
+            p.galley(pos2(mid.center().x - g.size().x / 2.0, mid.bottom() - 8.0 - g.size().y / 2.0), g, col);
+            // close: quiet, apart
+            ui.add_space(gap);
+            let (r, resp) = ui.allocate_exact_size(vec2(cw, h), egui::Sense::click());
+            if resp.is_pointer_button_down_on() { p.rect_filled(r, 10.0, RAISE); }
+            let (c, st) = (r.center(), Stroke::new(2.0, CAPTION));
+            p.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], st);
+            p.line_segment([c + vec2(-7.0, 7.0), c + vec2(7.0, -7.0)], st);
+            if resp.clicked() { self.deck_close = true }
         });
         ui.add_space(4.0);
         let pk = lib.peaks.get(&d.sample).cloned();
@@ -325,7 +366,8 @@ impl Stage {
             }
         }
         // the transient nearest t, when snapping (else t itself)
-        let snap = |t: f64| if d.snap { pk.as_ref().and_then(|p| p.nearest_onset(t)).unwrap_or(t) } else { t };
+        // snapping: a transient within SNAP_PT of t, on the strip at hand (span seconds across wd points), takes it
+        let snap = |t: f64, span: f64, wd: f32| if d.snap { pk.as_ref().map_or(t, |p| p.magnet(t, SNAP_PT as f64 / wd.max(1.0) as f64 * span)) } else { t };
 
         // ---------- the hero: the whole sample, the loop lit; then the loop close up ----------
         let wd = ui.available_width();
@@ -431,7 +473,7 @@ impl Stage {
                 p.line_segment([pos2(xx, r.top() + 1.0), pos2(xx, r.top() + if r == detail { 8.0 } else { 5.0 })], Stroke::new(1.0, if d.snap { alpha(ACC, 0.8) } else { DIM }));
             }
             // the cues: a numbered flag at each one's start, along the bottom
-            for (k, q) in d.cues.iter().enumerate() {
+            for (k, q) in d.cues.iter().enumerate().filter_map(|(k, q)| Some((k, q.as_ref()?))) {
                 let xx = tx(q.0);
                 if xx < r.left() - 1.0 || xx > r.right() { continue }
                 let on = is_cue(&d, q);
@@ -467,6 +509,18 @@ impl Stage {
                     if r == detail { p.add(egui::Shape::convex_polygon(vec![pos2(xx - 5.0, r.top()), pos2(xx + 5.0, r.top()), pos2(xx, r.top() + 6.0)], FG, Stroke::NONE)); }
                 }
             }
+            // the overview: a bracket over what the close-up shows
+            if r == over {
+                let (a, b) = (tx(view.0).max(r.left() + 1.0), tx(view.1).min(r.right() - 1.0));
+                if b > a {
+                    let st = Stroke::new(1.5, alpha(FG, 0.75));
+                    for y in [r.top() + 0.75, r.bottom() - 0.75] { p.line_segment([pos2(a, y), pos2(b, y)], st); }
+                    for x in [a, b] {
+                        p.line_segment([pos2(x, r.top()), pos2(x, r.top() + 6.0)], st);
+                        p.line_segment([pos2(x, r.bottom() - 6.0), pos2(x, r.bottom())], st);
+                    }
+                }
+            }
             if r == detail {
                 let f = FontId::proportional(10.0);
                 // the loop's length, in a chip at the top; zoomed by hand, what is shown
@@ -489,7 +543,9 @@ impl Stage {
                         let tx = |t: f64| r.left() + ((t - view.0) / (view.1 - view.0)) as f32 * r.width();
                         let (ds, de) = ((q.x - tx(d.start) - 9.0).abs(), (q.x - tx(d.start + d.len) + 9.0).abs());
                         let pick = if ds < 26.0 && de < 26.0 { Some(if q.y < r.center().y { 0 } else { 1 }) } else if ds < 26.0 { Some(0) } else if de < 26.0 { Some(1) } else { None };
-                        if let Some(k) = pick { self.deck_end = k; self.buzz(3) }
+                        // a tap on the loop itself: the nudges move the whole loop
+                        let body = q.x > tx(d.start) && q.x < tx(d.start + d.len);
+                        if let Some(k) = pick.or(body.then_some(2)) { self.deck_end = k; self.buzz(3) }
                     }
                 }
                 // two fingers on the close-up zoom it: no marker moves under them
@@ -504,11 +560,11 @@ impl Stage {
                         let (ds, de) = ((t - d.start).abs(), (t - d.start - d.len).abs());
                         let what = if ds < grab && de < grab { if q.y < r.center().y { 0 } else { 1 } }
                             else if ds < grab { 0 } else if de < grab { 1 } else { 2 };
-                        if what < 2 { self.deck_end = what }
+                        self.deck_end = what;
                         // the whole sample: a press off the loop brings the loop there (snapping: starting on the
                         // transient nearest the press)
                         if big && what == 2 && (t < d.start || t > d.start + d.len) {
-                            d.start = if d.snap { snap(t) } else { t - d.len / 2.0 }.clamp(0.0, (secs - d.len).max(0.0))
+                            d.start = if d.snap { snap(t, secs, r.width()) } else { t - d.len / 2.0 }.clamp(0.0, (secs - d.len).max(0.0))
                         }
                         self.deck_drag = Some(DeckDrag { what, start0: d.start, len0: d.len, t0: t, view: v, close: !big });
                         self.buzz(4);
@@ -520,10 +576,12 @@ impl Stage {
                         let t = v.0 + ((q.x - r.left()) / r.width()) as f64 * (v.1 - v.0);
                         let dt = t - g.t0;
                         let end0 = g.start0 + g.len0;
+                        let (span, wd) = (v.1 - v.0, r.width());
+                        // the in point keeps the out where it is, the out keeps the in, the body moves both
                         match g.what {
-                            0 => { d.start = snap(g.start0 + dt).clamp(0.0, end0 - 0.02); d.len = end0 - d.start }
-                            1 => d.len = (g.len0 + dt).clamp(0.02, (secs - d.start).max(0.02)),
-                            _ => d.start = snap(g.start0 + dt).clamp(0.0, (secs - d.len).max(0.0)),
+                            0 => { d.start = snap(g.start0 + dt, span, wd).clamp(0.0, end0 - 0.02); d.len = end0 - d.start }
+                            1 => d.len = (snap(end0 + dt, span, wd) - d.start).clamp(0.02, (secs - d.start).max(0.02)),
+                            _ => d.start = snap(g.start0 + dt, span, wd).clamp(0.0, (secs - d.len).max(0.0)),
                         }
                     }
                 }
@@ -532,15 +590,36 @@ impl Stage {
                 }
             }
         }
-        // the nudges: the chosen end (a handle tapped) moved by a little; the start keeps the length, the end changes it
+        // the nudges, under the close-up, as its handles move: IN moves the start (the end stays), OUT the end (the
+        // start stays), MOVE the whole loop; |< >| to the transient before or after
         {
-            let end = self.deck_end == 1;
-            let (v, lo, hi) = if end { (d.start + d.len, d.start + 0.02, if secs > 0.0 { secs } else { 1e6 }) }
-                else { (d.start, 0.0, if secs > 0.0 { (secs - d.len).max(0.0) } else { 1e6 }) };
-            if let Some(t) = stepper(ui, if end { "end" } else { "start" }, v, lo, hi.max(lo)) {
-                if end { d.len = (t - d.start).max(0.02) } else { d.start = t }
-                self.buzz(3);
-            }
+            let hi_s = if secs > 0.0 { secs } else { 1e6 };
+            let what = self.deck_end.min(2);
+            let v = if what == 1 { d.start + d.len } else { d.start };
+            let (lo, hi) = match what { 0 => (0.0, d.start + d.len - 0.02), 1 => (d.start + 0.02, hi_s), _ => (0.0, (hi_s - d.len).max(0.0)) };
+            let set = |d: &mut Deck, t: f64| {
+                let t = t.clamp(lo, hi.max(lo));
+                match what { 0 => { let e = d.start + d.len; d.start = t; d.len = e - t } 1 => d.len = t - d.start, _ => d.start = t }
+            };
+            let mut go = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(k) = seg3(ui, ["IN", "MOVE", "OUT"], [0, 2, 1].iter().position(|x| *x == what).unwrap_or(0)) { self.deck_end = [0u8, 2, 1][k]; self.buzz(3) }
+                let vw = 78.0;
+                let bw = ((ui.available_width() - vw - 4.0 * 4.0) / 4.0).floor().max(30.0);
+                let ons = pk.as_ref().filter(|p| !p.onsets.is_empty());
+                if glyph_btn(ui, vec2(bw, 36.0), ons.and_then(|p| p.onset_before(v)).is_some(), |p, c, col| jump_glyph(p, c, col, -1.0)).clicked() {
+                    go = ons.and_then(|p| p.onset_before(v));
+                }
+                if let Some(n) = repeat_btn(ui, "−", vec2(bw, 36.0), v > lo + 1e-9) { go = Some(v - 0.001 * n) }
+                let mut x = v;
+                if ui.add_sized([vw, 36.0], egui::DragValue::new(&mut x).range(lo..=hi.max(lo)).speed(0.001).max_decimals(3).custom_formatter(|x, _| fmt_t3(x))).changed() { go = Some(x) }
+                if let Some(n) = repeat_btn(ui, "+", vec2(bw, 36.0), v < hi - 1e-9) { go = Some(v + 0.001 * n) }
+                if glyph_btn(ui, vec2(bw, 36.0), ons.and_then(|p| p.onset_after(v)).is_some(), |p, c, col| jump_glyph(p, c, col, 1.0)).clicked() {
+                    go = ons.and_then(|p| p.onset_after(v));
+                }
+            });
+            if let Some(t) = go { set(&mut d, t); self.buzz(3) }
         }
 
         // ---------- play: the controls a set needs at hand ----------
@@ -559,7 +638,9 @@ impl Stage {
                 // speed in it unless keylocked
                 let semis = d.oct * 12.0 + d.semi;
                 let heard = if d.keylock || rate.abs() < 1e-3 { semis } else { semis + 12.0 * rate.abs().log2() };
-                let ptxt = if semis == 0.0 { "0 st".to_string() } else { format!("{:+} st", semis as i32) };
+                let st = |x: f64| { let n = x.round() as i32; if n == 0 { "0".to_string() } else if n < 0 { format!("−{}", -n) } else { format!("+{n}") } };
+                // the pitch heard, when the disc's speed moves it off the setting
+                let ptxt = if (heard - semis).abs() > 0.5 { format!("{} st › {}", st(semis), st(heard)) } else { format!("{} st", st(semis)) };
                 let k = knob(ui, "deck-pitch", kw, "pitch", &ptxt, (semis + 36.0) / 72.0, 0.5,
                     &[12.0 / 72.0, 24.0 / 72.0, 48.0 / 72.0, 60.0 / 72.0], ((heard - semis).abs() > 0.05).then(|| ((heard + 36.0) / 72.0).clamp(0.0, 1.0)));
                 if let Some(n) = k.to {
@@ -576,9 +657,8 @@ impl Stage {
                 }
                 if k.reset { d.filter = 0.0 }
                 // the speed: the loop against the disc's turn, live (left backwards, right forwards, top stopped)
-                let st = if rate.abs() < 1e-3 { "speed 0".to_string() } else { format!("speed ×{:.2}{}", rate.abs(), if rate < 0.0 { " back" } else { "" }) };
-                let k = gauge(ui, kw, &st, (rate / 4.0 + 0.5).clamp(0.0, 1.0), turn > 0.0);
-                if k.tap {
+                let at_turn = turn > 0.0 && ((d.len - turn) / turn).abs() < 2e-3;
+                if speed_tile(ui, kw, rate, turn > 0.0, at_turn) {
                     d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
                     self.buzz(4);
                 }
@@ -591,108 +671,54 @@ impl Stage {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let hw = ((kw - 2.0) / 2.0).floor();
                     // vinyl winds down to silence, hold stutters a slice where it stopped
-                    if tog(ui, hw, "vinyl", !d.hold, Icon::Vinyl, Seg::Left).on_hover_text("stopped, the record goes quiet").clicked() { d.hold = false }
-                    if tog(ui, kw - 2.0 - hw, "hold", d.hold, Icon::Hold, Seg::Right).on_hover_text("stopped, a slice where it stopped loops on").clicked() { d.hold = true }
+                    if tog(ui, hw, "vinyl", !d.hold, Icon::Vinyl, Seg::Left).clicked() { d.hold = false }
+                    if tog(ui, kw - 2.0 - hw, "hold", d.hold, Icon::Hold, Seg::Right).clicked() { d.hold = true }
                 });
-                if tog(ui, kw, "key", d.keylock, Icon::Lock(d.keylock), Seg::One).on_hover_text("keylock: the pitch stays put whatever the disc's speed").clicked() { d.keylock = !d.keylock }
-                if tog(ui, kw, "snap", d.snap, Icon::Snap, Seg::One).on_hover_text("the loop's start snaps to transients").clicked() {
+                if tog(ui, kw, "key", d.keylock, Icon::Lock(d.keylock), Seg::One).clicked() { d.keylock = !d.keylock }
+                if tog(ui, kw, "snap", d.snap, Icon::Snap, Seg::One).clicked() {
                     d.snap = !d.snap;
                     // turned on: onto the transient nearest where it is
-                    if d.snap { if let Some(t) = pk.as_ref().and_then(|p| p.nearest_onset(d.start)) { d.start = t.min((secs - d.len).max(0.0)) } }
+                    if d.snap { if let Some(p) = pk.as_ref() { d.start = p.magnet(d.start, SNAP_PT as f64 / detail.width() as f64 * (view.1 - view.0)).min((secs - d.len).max(0.0)) } }
                 }
-                if tog(ui, kw, if d.flip { "flip · rev" } else { "flip" }, d.flip, if d.flip { Icon::Ccw } else { Icon::Cw }, Seg::Neutral).on_hover_text("the record read the other way round").clicked() { d.flip = !d.flip }
+                if tog(ui, kw, if d.flip { "flip · rev" } else { "flip" }, d.flip, if d.flip { Icon::Ccw } else { Icon::Cw }, Seg::One).clicked() { d.flip = !d.flip }
             });
             ui.add_space(2.0);
             // the pads' row: cues or loop rolls, and what they do
             let roll_now = d.roll_n();
             let mut roll_off = false;
+            if self.deck_roll_mode { self.deck_del = false }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(m) = mode_switch(ui, self.deck_roll_mode) { self.deck_roll_mode = m; self.buzz(3) }
+                let del_w = if self.deck_roll_mode { 0.0 } else { 48.0 };
                 if !self.deck_roll_mode && roll_now > 1.0 {
                     // a roll latched while the cues show: lit, a tap lets it go
-                    let g = ui.painter().layout_no_wrap(format!("roll {}", roll_name(roll_now)), FontId::proportional(11.5), INK);
-                    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 38.0, 24.0), egui::Sense::click());
-                    let p = ui.painter();
-                    p.rect_filled(r, 12.0, if resp.is_pointer_button_down_on() { alpha(ACC, 0.7) } else { ACC });
-                    p.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, INK);
-                    // a drawn cross (fonts may lack the glyph)
-                    let c = pos2(r.right() - 14.0, r.center().y);
-                    p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], Stroke::new(1.6, INK));
-                    p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], Stroke::new(1.6, INK));
-                    if resp.clicked() { roll_off = true }
+                    if chip(ui, &format!("roll {}", roll_name(roll_now)), true, ACC, true).clicked() { roll_off = true }
                 } else {
+                    let any = d.cues.iter().any(|c| c.is_some());
                     let hint = if self.deck_roll_mode { "tap latches · hold rolls · slide across" }
-                        else if d.cues.is_empty() { "tap + to keep this loop as a cue" } else { "tap to jump · hold to remove" };
-                    ui.label(RichText::new(hint).size(10.5).color(DIM));
+                        else if self.deck_del { "tap a cue to clear it" }
+                        else if !any { "tap a pad to keep this loop there" } else { "tap a cue to jump · + keeps the loop" };
+                    let wd = (ui.available_width() - del_w - 8.0).max(0.0);
+                    ui.add_sized([wd, 24.0], egui::Label::new(RichText::new(hint).size(10.5).color(if self.deck_del { BAD } else { DIM })).truncate());
+                }
+                if !self.deck_roll_mode {
+                    // delete: armed, the next cue tapped is cleared (then it disarms)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let any = d.cues.iter().any(|c| c.is_some());
+                        let r = ui.add_enabled_ui(any || self.deck_del, |ui| chip(ui, "del", self.deck_del, BAD, false)).inner;
+                        if r.clicked() { self.deck_del = !self.deck_del; self.buzz(3) }
+                    });
                 }
             });
             if self.deck_roll_mode {
                 self.roll_pads(ui, id, &d);
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let n = cogs_sim::deck::CUES;
-                    let pw = ((ui.available_width() - 4.0 * (n as f32 - 1.0)) / n as f32).floor();
-                    let have = d.cues.iter().any(|c| is_cue(&d, c));
-                    let mut gone = None;
-                    let mut add = false;
-                    for k in 0..n {
-                        let q = d.cues.get(k).copied();
-                        let free = q.is_none() && k == d.cues.len() && !have && !d.sample.is_empty();
-                        let (r, resp) = ui.allocate_exact_size(vec2(pw, 46.0), if q.is_some() || free { egui::Sense::click() } else { egui::Sense::hover() });
-                        let p = ui.painter();
-                        match q {
-                            Some(q) => {
-                                let on = is_cue(&d, &q);
-                                p.rect_filled(r, 8.0, if on { ACC } else if resp.is_pointer_button_down_on() { RAISE2 } else { RAISE });
-                                // the cue's loop, small
-                                if let Some(pk) = &pk {
-                                    let m = (r.width() - 8.0).max(1.0) as usize;
-                                    for i in 0..m {
-                                        let (t0, t1) = (q.0 + q.1 * i as f64 / m as f64, q.0 + q.1 * (i + 1) as f64 / m as f64);
-                                        let h = (pk.peak(t0, t1).min(1.0).sqrt() * 11.0).max(0.5);
-                                        let x = r.left() + 4.0 + i as f32 + 0.5;
-                                        p.line_segment([pos2(x, r.center().y + 5.0 - h), pos2(x, r.center().y + 5.0 + h)], Stroke::new(1.0, if on { alpha(INK, 0.55) } else { READ }));
-                                    }
-                                }
-                                p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), if on { INK } else { FG });
-                                // held: it fills from the bottom, red, till it goes
-                                if resp.is_pointer_button_down_on() {
-                                    let (now, t0) = ui.input(|i| (i.time, i.pointer.press_start_time()));
-                                    let lim = ui.ctx().options(|o| o.input_options.max_click_duration);
-                                    if let Some(t0) = t0 {
-                                        let f = (((now - t0) - 0.15) / (lim - 0.15)).clamp(0.0, 1.0) as f32;
-                                        if f > 0.0 {
-                                            p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - r.height() * f), r.max), 8.0, alpha(BAD, 0.75));
-                                            if f > 0.3 { p.text(r.center() + vec2(0.0, 4.0), Align2::CENTER_CENTER, "remove", FontId::proportional(9.5), INK); }
-                                        }
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                                if resp.long_touched() || resp.secondary_clicked() { gone = Some(k) } else if resp.clicked() { cue_tap = Some(k) }
-                            }
-                            None => {
-                                if free { p.rect_stroke(r, 8.0, Stroke::new(1.5, alpha(ACC, 0.8)), egui::StrokeKind::Inside); }
-                                else {
-                                    // an empty slot: a faint dashed outline
-                                    let q = r.shrink(1.0);
-                                    let pts = vec![q.left_top(), q.right_top(), q.right_bottom(), q.left_bottom(), q.left_top()];
-                                    p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, LINE), 4.0, 4.0));
-                                }
-                                if free {
-                                    let c = r.center() - vec2(0.0, 4.0);
-                                    p.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(2.0, ACC));
-                                    p.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 6.0)], Stroke::new(2.0, ACC));
-                                    p.text(pos2(r.center().x, r.bottom() - 8.0), Align2::CENTER_CENTER, "cue", FontId::proportional(9.5), ACC);
-                                    if resp.clicked() { add = true }
-                                }
-                            }
-                        }
-                    }
-                    if add { d.cues.push((d.start, d.len)); self.buzz(4) }
-                    if let Some(k) = gone { d.cues.remove(k); self.buzz(8); }
-                });
+            } else if let Some(t) = self.cue_pads(ui, &mut d, pk.as_ref()) {
+                match t {
+                    CueAct::Play(k) => cue_tap = Some(k),
+                    CueAct::Kept(k) => say = Some(format!("Cue {} · kept {}", k + 1, fmt_span(d.len))),
+                    CueAct::Cleared(k) => say = Some(format!("Cue {} · cleared", k + 1)),
+                }
             }
             if roll_off { self.deck_roll_pending = Some((id, 1.0)) }
         });
@@ -707,8 +733,17 @@ impl Stage {
             let tw = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
             for (i, t) in ["Loop", "Tone", "Files"].iter().enumerate() {
                 let on = self.deck_tab == i as u8;
-                let txt = RichText::new(*t).size(12.5).color(if on && tall { INK } else { FG });
-                if ui.add_sized([tw, 32.0], egui::Button::new(txt).selected(on && tall)).clicked() {
+                let txt = RichText::new(*t).size(13.0).color(if on && tall { INK } else { FG });
+                let r = ui.add_sized([tw, 40.0], egui::Button::new(txt).selected(on && tall));
+                // the tone tab says when the sound is shaped: a band killed (red), the isolator or resonance moved
+                if i == 1 {
+                    let dot = if d.kill.iter().any(|k| *k) { Some(BAD) } else if d.eq != [0.0; 3] || d.res != 0.0 { Some(ACC) } else { None };
+                    if let Some(c) = dot.map(|c| if on && tall && c == ACC { INK } else { c }) {
+                        let g = ui.painter().layout_no_wrap(t.to_string(), FontId::proportional(13.0), FG);
+                        ui.painter().circle_filled(pos2(r.rect.center().x + g.size().x / 2.0 + 8.0, r.rect.center().y - 5.0), 3.5, c);
+                    }
+                }
+                if r.clicked() {
                     // a tab raises the sheet to show it; the shown one, tapped, lowers it again
                     let was = on && tall;
                     self.deck_tab = i as u8;
@@ -733,7 +768,7 @@ impl Stage {
                         let mut l = d.len;
                         if ui.add_sized([96.0, 36.0], egui::DragValue::new(&mut l).range(0.02..=max.min(60.0)).speed(0.002).max_decimals(3).custom_formatter(|x, _| fmt_t3(x))).changed() { d.len = l }
                         if ui.add_enabled(d.len * 2.0 <= max + 1e-9, egui::Button::new("×2").min_size(vec2(48.0, 36.0))).clicked() { d.len = (d.len * 2.0).min(max) }
-                        if ui.add_enabled(turn > 0.0, egui::Button::new("1 turn").min_size(vec2(0.0, 36.0))).on_hover_text("the loop as long as one turn of the disc: the sample at its own speed").clicked() {
+                        if ui.add_enabled(turn > 0.0, egui::Button::new("1 turn").min_size(vec2(0.0, 36.0))).clicked() {
                             d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
                         }
                     });
@@ -743,11 +778,10 @@ impl Stage {
                     tone_graph(ui, &d);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let kw = ((ui.available_width() - 8.0) / 5.0).floor();
-                        let k = knob(ui, "deck-filter2", kw, "filter", &filter_text(d.filter), (d.filter + 1.0) / 2.0, 0.5, &[], None);
-                        if let Some(n) = k.to { let f = n * 2.0 - 1.0; d.filter = if f.abs() < 0.04 { 0.0 } else { (f.clamp(-1.0, 1.0) * 200.0).round() / 200.0 } }
-                        if k.reset { d.filter = 0.0 }
+                        // the filter's own knob is in the play card above: here its resonance and the isolator, four
+                        // columns as the play card has
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let kw = ((ui.available_width() - 12.0) / 4.0).floor();
                         let k = knob(ui, "deck-res", kw, "resonance", &format!("{}%", (d.res * 100.0).round()), d.res, 0.0, &[], None);
                         if let Some(n) = k.to { d.res = (n.clamp(0.0, 1.0) * 100.0).round() / 100.0 }
                         if k.reset { d.res = 0.0 }
@@ -764,7 +798,7 @@ impl Stage {
                                     if k.reset { d.eq[i] = 0.0 }
                                 });
                                 let kill = d.kill[i];
-                                let r = ui.add_sized([kw - 6.0, 30.0], egui::Button::new(RichText::new("kill").size(12.0).color(if kill { INK } else { FG })).fill(if kill { BAD } else { LINE }));
+                                let r = ui.add_sized([kw, 44.0], egui::Button::new(RichText::new("kill").size(13.0).color(if kill { INK } else { FG })).fill(if kill { BAD } else { LINE }));
                                 if r.clicked() { d.kill[i] = !d.kill[i] }
                             });
                         }
@@ -806,6 +840,9 @@ impl Stage {
             self.out.push(StageOut::LoadSample(f));
         }
         self.roll_step(w, ci, id, &mut d);
+        if let Some(t) = say.or_else(|| (d.sample == before.sample).then(|| describe(&before, &d)).flatten()) {
+            self.deck_say = Some((t, ui.input(|i| i.time) + 1.8));
+        }
         if d != before {
             d.start = d.start.max(0.0);
             d.len = d.len.max(0.02);
@@ -813,7 +850,10 @@ impl Stage {
             self.changed(w, false);
         }
         if let Some(k) = cue_tap {
-            if w.deck_cue(ci, k) { self.buzz(6); self.changed(w, false) }
+            if w.deck_cue(ci, k) {
+                self.buzz(6); self.changed(w, false);
+                if let Some(Some(q)) = d.cues.get(k) { self.deck_say = Some((format!("Cue {} · {}", k + 1, fmt_span(q.1)), ui.input(|i| i.time) + 1.8)) }
+            }
         }
     }
 }
@@ -826,6 +866,104 @@ const ROLL_TAP: f64 = 0.3;
 fn roll_name(n: f64) -> String { format!("1/{}", n as u32) }
 fn triplet(n: f64) -> bool { (n as u32) % 3 == 0 }
 
+/// How near (points) a transient must be for snapping to take it.
+const SNAP_PT: f32 = 14.0;
+
+/// Three segments, one chosen: Some(the one tapped) when another is.
+fn seg3(ui: &mut egui::Ui, names: [&str; 3], on: usize) -> Option<usize> {
+    let (r, resp) = ui.allocate_exact_size(vec2(132.0, 36.0), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 8.0, RAISE);
+    let w = r.width() / 3.0;
+    let mut out = None;
+    for (i, t) in names.iter().enumerate() {
+        let h = Rect::from_min_size(pos2(r.left() + i as f32 * w, r.top()), vec2(w, r.height()));
+        if i == on {
+            p.rect_filled(h.shrink(1.5), 7.0, alpha(ACC, 0.18));
+            p.rect_stroke(h.shrink(1.5), 7.0, Stroke::new(1.5, ACC), egui::StrokeKind::Inside);
+        }
+        p.text(h.center(), Align2::CENTER_CENTER, *t, FontId::proportional(11.0), if i == on { ACC } else { CAPTION });
+        if resp.clicked() && i != on && resp.interact_pointer_pos().map_or(false, |q| h.contains(q)) { out = Some(i) }
+    }
+    out
+}
+/// A button that steps on the press and, held, repeats: a step a frame-ish after a moment, ten at a time after a
+/// second. Some(how many steps) when it steps.
+fn repeat_btn(ui: &mut egui::Ui, label: &str, size: egui::Vec2, enabled: bool) -> Option<f64> {
+    let resp = ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(16.0)).min_size(size).sense(egui::Sense::click()));
+    let key = resp.id.with("rep");
+    let (now, pressed, held, origin) = ui.input(|i| (i.time, i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin()));
+    let mine = enabled && origin.map_or(false, |o| resp.rect.contains(o));
+    if !enabled || !held || !mine { ui.data_mut(|m| m.remove::<(f64, f64)>(key)); return None }
+    if pressed { ui.data_mut(|m| m.insert_temp(key, (now, now))); return Some(1.0) }
+    let Some((t0, last)) = ui.data(|m| m.get_temp::<(f64, f64)>(key)) else { return None };
+    ui.ctx().request_repaint();
+    let held_for = now - t0;
+    if held_for < 0.4 || now - last < 0.06 { return None }
+    ui.data_mut(|m| m.insert_temp(key, (t0, now)));
+    Some(if held_for > 1.2 { 10.0 } else { 1.0 })
+}
+
+/// What changed on a deck, said plainly for the header's status line.
+fn describe(a: &Deck, b: &Deck) -> Option<String> {
+    let band = ["Low", "Mid", "High"];
+    let on = |x: bool| if x { "on" } else { "off" };
+    Some(if a.level != b.level { format!("Level · {}%", (b.level * 100.0).round()) }
+    else if a.pitch() != b.pitch() { if b.pitch() == 0.0 { "Pitch · 0 st".into() } else { format!("Pitch · {:+} st", b.pitch() as i32) } }
+    else if a.filter != b.filter { format!("Filter · {}", filter_text(b.filter)) }
+    else if a.res != b.res { format!("Resonance · {}%", (b.res * 100.0).round()) }
+    else if let Some(i) = (0..3).find(|&i| a.kill[i] != b.kill[i]) { format!("{} · {}", band[i], if b.kill[i] { "killed" } else { "back" }) }
+    else if let Some(i) = (0..3).find(|&i| a.eq[i] != b.eq[i]) { if b.eq[i] == 0.0 { format!("{} · 0 dB", band[i]) } else { format!("{} · {:+.1} dB", band[i], b.eq[i]) } }
+    else if a.hold != b.hold { if b.hold { "Hold · stopped, a slice loops on".into() } else { "Vinyl · stopped, it goes quiet".into() } }
+    else if a.keylock != b.keylock { format!("Key lock · {}{}", on(b.keylock), if b.keylock { ": the pitch stays put" } else { ": the pitch follows the speed" }) }
+    else if a.snap != b.snap { format!("Snap · {}{}", on(b.snap), if b.snap { ": the loop's ends cling to transients" } else { "" }) }
+    else if a.flip != b.flip { if b.flip { "Flip · the record reads backwards".into() } else { "Flip · off".into() } }
+    else if a.roll_n() != b.roll_n() { if b.roll_n() > 1.0 { format!("Roll · {}", roll_name(b.roll_n())) } else { "Roll · off".into() } }
+    else if a.len != b.len && a.start == b.start { format!("Out · {} · loop {}", fmt_t3(b.start + b.len), fmt_t3(b.len)) }
+    else if a.start != b.start && (a.start + a.len - b.start - b.len).abs() < 1e-9 { format!("In · {} · loop {}", fmt_t3(b.start), fmt_t3(b.len)) }
+    else if a.start != b.start && a.len == b.len { format!("Loop at {}", fmt_t3(b.start)) }
+    else if a.len != b.len { format!("Out · {} · loop {}", fmt_t3(b.start + b.len), fmt_t3(b.len)) }
+    else { return None })
+}
+
+/// The pads: eight in a row, or four by two where a row's would be narrower than a thumb.
+const PAD_H: f32 = 46.0;
+const PAD_GAP: f32 = 4.0;
+const PAD_MIN_W: f32 = 44.0;
+fn pad_cols(wd: f32) -> usize { if (wd - PAD_GAP * 7.0) / 8.0 >= PAD_MIN_W { 8 } else { 4 } }
+fn pads_h(wd: f32) -> f32 { if pad_cols(wd) == 8 { PAD_H } else { PAD_H * 2.0 + PAD_GAP } }
+fn pad_rects(area: Rect) -> Vec<Rect> {
+    let cols = pad_cols(area.width());
+    let pw = ((area.width() - PAD_GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+    (0..8).map(|k| Rect::from_min_size(pos2(area.left() + (k % cols) as f32 * (pw + PAD_GAP), area.top() + (k / cols) as f32 * (PAD_H + PAD_GAP)), vec2(pw, PAD_H))).collect()
+}
+/// The pad nearest a point (the gaps belong to the nearer pad).
+fn pad_near(rects: &[Rect], q: Pos2) -> usize {
+    (0..rects.len()).min_by(|&a, &b| rects[a].distance_sq_to_pos(q).total_cmp(&rects[b].distance_sq_to_pos(q))).unwrap_or(0)
+}
+/// What a cue pad did.
+enum CueAct { Play(usize), Kept(usize), Cleared(usize) }
+
+/// A small rounded chip: lit (filled with `col`) or quiet (outlined); a drawn cross after the text if `cross`.
+fn chip(ui: &mut egui::Ui, text: &str, lit: bool, col: Color32, cross: bool) -> egui::Response {
+    let en = ui.is_enabled();
+    let ink = if lit { INK } else if en { col } else { DIM };
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.5), ink);
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + if cross { 38.0 } else { 24.0 }, 24.0), egui::Sense::click());
+    let p = ui.painter();
+    let down = resp.is_pointer_button_down_on();
+    if lit { p.rect_filled(r, 12.0, if down { alpha(col, 0.7) } else { col }); }
+    else { p.rect_filled(r, 12.0, if down { RAISE2 } else { RAISE }); p.rect_stroke(r, 12.0, Stroke::new(1.0, if en { alpha(col, 0.7) } else { LINE }), egui::StrokeKind::Inside); }
+    p.galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, ink);
+    if cross {
+        // drawn (fonts may lack the glyph)
+        let c = pos2(r.right() - 14.0, r.center().y);
+        p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], Stroke::new(1.6, ink));
+        p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], Stroke::new(1.6, ink));
+    }
+    resp
+}
+
 /// A finger on the roll pads.
 #[derive(Clone, Copy, Debug)]
 pub struct RollPress { t0: f64, k: usize, x0: f32, slid: bool, latch: f64 }
@@ -834,10 +972,10 @@ impl Stage {
     /// The eight roll pads, one gesture across them all: the pad under the finger rolls while it is down and sliding
     /// changes which; a short tap latches it (the lit one, tapped, lets go); a hold goes back to what was latched.
     fn roll_pads(&mut self, ui: &mut egui::Ui, id: u32, d: &Deck) {
-        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), egui::Sense::click_and_drag());
-        let gap = 4.0;
-        let pw = ((row.width() - gap * 7.0) / 8.0).floor();
-        let pad_at = |x: f32| (((x - row.left() + gap / 2.0) / (pw + gap)).floor().max(0.0) as usize).min(7);
+        let wd = ui.available_width();
+        let (row, resp) = ui.allocate_exact_size(vec2(wd, pads_h(wd)), egui::Sense::click_and_drag());
+        let rects = pad_rects(row);
+        let pad_at = |q: Pos2| pad_near(&rects, q);
         let ok = |k: usize| !d.sample.is_empty() && d.len / ROLLS[k] >= 0.02;
         let (now, pos, held, origin) = ui.input(|i| (i.time, i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.press_origin()));
         // egui lets go of a widget under a finger held still past a long touch: the press is the pointer's, from
@@ -848,13 +986,13 @@ impl Stage {
         let mut buzz = 0;
         match (&mut self.deck_roll_press, down) {
             (None, true) => if let Some(q) = pos {
-                let k = pad_at(q.x);
+                let k = pad_at(q);
                 self.deck_roll_press = Some(RollPress { t0: now, k, x0: q.x, slid: false, latch: latch_now });
                 if ok(k) { want = Some(ROLLS[k]); buzz = 3 }
             },
             (Some(p), true) => {
                 if let Some(q) = pos {
-                    let k = pad_at(q.x);
+                    let k = pad_at(q);
                     if k != p.k { p.k = k; p.slid = true; if ok(k) { buzz = 2 } }
                     if (q.x - p.x0).abs() > 12.0 { p.slid = true }
                 }
@@ -879,7 +1017,7 @@ impl Stage {
         let press = self.deck_roll_press;
         let asked = self.deck_roll_pending.filter(|q| q.0 == id).map(|q| q.1);
         for (k, &n) in ROLLS.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(row.left() + k as f32 * (pw + gap), row.top()), vec2(pw, row.height()));
+            let r = rects[k];
             let en = ok(k);
             let lit = d.roll_n() == n;
             let pressed = press.map_or(false, |q| q.k == k);
@@ -904,6 +1042,73 @@ impl Stage {
                 p.rect_filled(Rect::from_min_max(pos2(a, y - 3.0), pos2(b.max(a + 0.6), y + 3.0)), if tw >= 4.0 { 1.0 } else { 0.0 }, col);
             }
         }
+    }
+    /// The eight cue pads: they act as the finger comes down (a set one plays its loop, an empty one keeps the loop
+    /// now; with delete armed, a set one is cleared and delete disarms). A finger held on one does nothing more.
+    fn cue_pads(&mut self, ui: &mut egui::Ui, d: &mut Deck, pk: Option<&Peaks>) -> Option<CueAct> {
+        let wd = ui.available_width();
+        let (area, _) = ui.allocate_exact_size(vec2(wd, pads_h(wd)), egui::Sense::click());
+        let rects = pad_rects(area);
+        let (pressed, origin, held) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin(), i.pointer.primary_down()));
+        // only a press that lands here (not one under a window over the sheet)
+        let mine = ui.ctx().layer_id_at(origin.unwrap_or(area.center())) == Some(ui.layer_id());
+        let at = origin.filter(|o| mine && area.contains(*o)).map(|o| pad_near(&rects, o));
+        let mut act = None;
+        if pressed {
+            if let Some(k) = at {
+                let q = d.cues.get(k).copied().flatten();
+                match (q, self.deck_del) {
+                    (Some(_), true) => { d.set_cue(k, None); self.deck_del = false; self.buzz(8); act = Some(CueAct::Cleared(k)) }
+                    (Some(_), false) => act = Some(CueAct::Play(k)),
+                    (None, false) if !d.sample.is_empty() => { d.set_cue(k, Some((d.start, d.len))); self.buzz(4); act = Some(CueAct::Kept(k)) }
+                    _ => {}
+                }
+            }
+        }
+        let p = ui.painter();
+        for (k, &r) in rects.iter().enumerate() {
+            let q = d.cues.get(k).copied().flatten();
+            let down = held && at == Some(k);
+            match q {
+                Some(q) => {
+                    let on = is_cue(d, &q);
+                    p.rect_filled(r, 8.0, if on { ACC } else if down { RAISE2 } else { RAISE });
+                    // the cue's loop, small
+                    if let Some(pk) = pk {
+                        let m = (r.width() - 8.0).max(1.0) as usize;
+                        for i in 0..m {
+                            let (t0, t1) = (q.0 + q.1 * i as f64 / m as f64, q.0 + q.1 * (i + 1) as f64 / m as f64);
+                            let h = (pk.peak(t0, t1).min(1.0).sqrt() * 11.0).max(0.5);
+                            let x = r.left() + 4.0 + i as f32 + 0.5;
+                            p.line_segment([pos2(x, r.center().y + 5.0 - h), pos2(x, r.center().y + 5.0 + h)], Stroke::new(1.0, if on { alpha(INK, 0.55) } else { READ }));
+                        }
+                    }
+                    p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), if on { INK } else { FG });
+                    if self.deck_del {
+                        // armed: each set pad tinted, a cross in its corner
+                        p.rect_filled(r, 8.0, alpha(BAD, 0.35));
+                        p.rect_stroke(r, 8.0, Stroke::new(1.5, BAD), egui::StrokeKind::Inside);
+                        let c = r.right_top() + vec2(-9.0, 9.0);
+                        p.line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], Stroke::new(1.6, FG));
+                        p.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], Stroke::new(1.6, FG));
+                    }
+                }
+                None => {
+                    // an empty pad: a faint dashed outline, its number, a + (a tap keeps the loop there)
+                    let qr = r.shrink(1.0);
+                    let pts = vec![qr.left_top(), qr.right_top(), qr.right_bottom(), qr.left_bottom(), qr.left_top()];
+                    if down && !self.deck_del { p.rect_filled(r, 8.0, RAISE); }
+                    p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, LINE), 4.0, 4.0));
+                    let ink = if d.sample.is_empty() || self.deck_del { LINE } else { CAPTION };
+                    p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), ink);
+                    let c = r.center() + vec2(0.0, 3.0);
+                    p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.5, ink));
+                    p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], Stroke::new(1.5, ink));
+                }
+            }
+        }
+        if held && at.is_some() { ui.ctx().request_repaint() }
+        act
     }
     /// A roll asked for takes on the next edge of a slice (the finer of the old and new), so it lands in time; at once
     /// when the disc is stopped or a hand has it.
@@ -970,7 +1175,7 @@ fn arc_pts(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
     (0..=n).map(|k| { let a = a0 + (a1 - a0) * k as f32 / n as f32; c + vec2(a.cos(), a.sin()) * r }).collect()
 }
 /// What a finger did to a knob: where it turned it to (0 .. 1), a double tap (back to its default), a tap.
-struct KnobOut { to: Option<f64>, reset: bool, tap: bool }
+struct KnobOut { to: Option<f64>, reset: bool }
 /// A knob: the synth editor's own (its face, its drag: up to turn it up, a full sweep over KNOB_TRAVEL points, finer
 /// as the finger strays sideways; a double tap resets), with ticks at marked places and a blue dot where the sound
 /// has it now (`live`).
@@ -995,52 +1200,45 @@ fn knob(ui: &mut egui::Ui, id: &str, wd: f32, label: &str, text: &str, n: f64, z
     if zero > 0.0 { tk.push(zero as f32) }
     knob_face(ui.painter(), rect, KnobFace { n: n as f32, zero: zero as f32, pressed: resp.is_pointer_button_down_on(), ring: None, ticks: &tk, live: live.map(|x| x as f32),
         label, label_col: KNOB_LABEL, value: text, value_col: KNOB_VALUE, value_y: 71.0 }, |_, _| {});
-    KnobOut { to, reset: resp.double_clicked(), tap: resp.clicked() }
+    KnobOut { to, reset: resp.double_clicked() }
 }
 /// The speed: a needle from the top (stopped) out to n, as a speedometer reads, ×1 ticked each way; under it its
 /// name and value, and a pill that sets the loop to one turn when there is a turn to set it to.
-fn gauge(ui: &mut egui::Ui, wd: f32, label: &str, n: f64, tappable: bool) -> KnobOut {
-    let (rect, resp) = ui.allocate_exact_size(vec2(wd, KNOB_H), if tappable { egui::Sense::click() } else { egui::Sense::hover() });
-    let p = ui.painter();
-    let c = pos2(rect.center().x, rect.top() + 27.0);
-    let (a0, sw) = (PI32 * 0.75, PI32 * 1.5);
-    let nn = n.clamp(0.0, 1.0) as f32;
-    p.circle_filled(c, 17.0, DEEP);
-    p.add(egui::Shape::line(arc_pts(c, 22.0, a0, a0 + sw), Stroke::new(4.0, RAISE)));
-    p.add(egui::Shape::line(arc_pts(c, 22.0, a0 + sw * 0.5f32.min(nn), a0 + sw * 0.5f32.max(nn) + 0.001), Stroke::new(4.0, READ)));
-    for (t, big) in [(0.25, true), (0.75, true), (0.5, false), (0.375, false), (0.625, false)] {
-        let a = a0 + sw * t;
-        p.line_segment([c + vec2(a.cos(), a.sin()) * 25.5, c + vec2(a.cos(), a.sin()) * if big { 30.0 } else { 27.5 }], Stroke::new(1.5, if big { FG } else { CAPTION }));
-    }
-    let a = a0 + sw * nn;
-    p.line_segment([c, c + vec2(a.cos(), a.sin()) * 18.0], Stroke::new(2.0, READ));
-    p.circle_filled(c, 3.0, READ);
-    p.text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, label, FontId::proportional(10.5), KNOB_LABEL);
-    if tappable {
-        // it reads the disc, and a tap sets the loop to one turn: said where its value would be
-        let down = resp.is_pointer_button_down_on();
-        if down { p.circle_stroke(c, 26.0, Stroke::new(1.5, ACC)); }
-        p.text(pos2(rect.center().x, rect.top() + 71.0), Align2::CENTER_CENTER, "tap = 1 turn", FontId::proportional(11.0), ACC);
-    } else {
-        p.text(pos2(rect.center().x, rect.top() + 71.0), Align2::CENTER_CENTER, "no motor", FontId::proportional(11.0), KNOB_VALUE);
-    }
-    KnobOut { to: None, reset: false, tap: resp.clicked() }
+/// The speed: not a knob, a readout of the loop against the disc (×1.00 is the sample at its own speed), with a
+/// button under it to make the loop one turn long (quiet when it already is). True when that was tapped.
+fn speed_tile(ui: &mut egui::Ui, wd: f32, rate: f64, motor: bool, at_turn: bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(wd, KNOB_H), egui::Sense::hover());
+    let p = ui.painter().clone();
+    let tile = Rect::from_min_max(rect.min + vec2(2.0, 2.0), pos2(rect.right() - 2.0, rect.top() + 50.0));
+    p.rect_filled(tile, 8.0, DEEP);
+    p.text(pos2(tile.center().x, tile.top() + 9.0), Align2::CENTER_CENTER, "speed", FontId::proportional(10.0), KNOB_LABEL);
+    let (big, sub) = if !motor { ("—".to_string(), "no motor") } else if rate.abs() < 1e-3 { ("×0".to_string(), "stopped") } else { (format!("×{:.2}", rate.abs()), if rate < 0.0 { "backwards" } else { "" }) };
+    p.text(pos2(tile.center().x, tile.top() + 27.0), Align2::CENTER_CENTER, big, FontId::monospace(17.0), if rate.abs() < 1e-3 { CAPTION } else { FG });
+    if !sub.is_empty() { p.text(pos2(tile.center().x, tile.top() + 42.0), Align2::CENTER_CENTER, sub, FontId::proportional(9.5), CAPTION); }
+    // = 1 turn
+    let br = Rect::from_min_max(pos2(rect.left() + 2.0, tile.bottom() + 5.0), pos2(rect.right() - 2.0, rect.bottom() - 1.0));
+    let live = motor && !at_turn;
+    let resp = ui.interact(br, ui.scope_id().with("deck-1turn"), if live { egui::Sense::click() } else { egui::Sense::hover() });
+    let down = resp.is_pointer_button_down_on();
+    p.rect_filled(br, 8.0, if down { RAISE2 } else if live { RAISE } else { LINE });
+    if live { p.rect_stroke(br, 8.0, Stroke::new(1.0, alpha(ACC, 0.7)), egui::StrokeKind::Inside); }
+    p.text(br.center(), Align2::CENTER_CENTER, if at_turn { "at 1 turn" } else { "= 1 turn" }, FontId::proportional(11.5), if live { ACC } else { DIM });
+    resp.clicked()
 }
 const PI32: f32 = std::f32::consts::PI;
 #[derive(Clone, Copy)]
 enum Icon { Vinyl, Hold, Cw, Ccw, Lock(bool), Snap }
 /// A toggle as a tile: its picture over its name, filled with the accent when on.
 /// How a tile reads: a switch (on: the accent's outline and icon on a tint; off: dim), a segment of a choice (the
-/// chosen one raised, an accent bar under it), or neutral (it shows a state, not on or off).
+/// chosen one raised, an accent bar under it).
 #[derive(Clone, Copy, PartialEq)]
-enum Seg { One, Left, Right, Neutral }
+enum Seg { One, Left, Right }
 fn tog(ui: &mut egui::Ui, wd: f32, label: &str, on: bool, icon: Icon, seg: Seg) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(wd, 48.0), egui::Sense::click());
     let p = ui.painter();
-    let round = match seg { Seg::One | Seg::Neutral => egui::CornerRadius::same(8), Seg::Left => egui::CornerRadius { nw: 8, sw: 8, ne: 2, se: 2 }, Seg::Right => egui::CornerRadius { nw: 2, sw: 2, ne: 8, se: 8 } };
+    let round = match seg { Seg::One => egui::CornerRadius::same(8), Seg::Left => egui::CornerRadius { nw: 8, sw: 8, ne: 2, se: 2 }, Seg::Right => egui::CornerRadius { nw: 2, sw: 2, ne: 8, se: 8 } };
     let down = resp.is_pointer_button_down_on();
     let (fill, col, text) = match seg {
-        Seg::Neutral => (if down { RAISE } else { LINE }, FG, FG),
         Seg::One if on => (alpha(ACC, if down { 0.3 } else { 0.16 }), ACC, ACC),
         Seg::One => (if down { RAISE } else { LINE }, CAPTION, CAPTION),
         _ if on => (RAISE2, ACC, FG),
@@ -1096,29 +1294,11 @@ fn tog(ui: &mut egui::Ui, wd: f32, label: &str, on: bool, icon: Icon, seg: Seg) 
 }
 /// A time nudged by a little each way about its readout (dragged, or typed): −10 −1 [readout] +1 +10 ms. Where it
 /// went, inside lo .. hi.
-fn stepper(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64) -> Option<f64> {
-    let mut go = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.add_sized([44.0, 36.0], egui::Label::new(RichText::new(label).size(11.0).color(CAPTION)));
-        let bw = ((ui.available_width() - 96.0 - 4.0 * 4.0) / 4.0).floor().max(36.0);
-        let mut step = |ui: &mut egui::Ui, l: &str, dt: f64| {
-            let t = (v + dt).clamp(lo, hi);
-            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).clicked() { go = Some(t) }
-        };
-        step(ui, "−10 ms", -0.01);
-        step(ui, "−1", -0.001);
-        let mut x = v;
-        if ui.add_sized([96.0, 36.0], egui::DragValue::new(&mut x).range(lo..=hi.max(lo)).speed(0.001).max_decimals(3).custom_formatter(|x, _| fmt_t3(x))).changed() { go = Some(x) }
-        let mut step = |ui: &mut egui::Ui, l: &str, dt: f64| {
-            let t = (v + dt).clamp(lo, hi);
-            if ui.add_enabled((t - v).abs() > 1e-9, egui::Button::new(RichText::new(l).size(13.0)).min_size(vec2(bw, 36.0))).clicked() { go = Some(t) }
-        };
-        step(ui, "+1", 0.001);
-        step(ui, "+10 ms", 0.01);
-    });
-    if go.is_some() { ui.ctx().request_repaint() }
-    go
+/// |< or >|: a bar and a triangle pointing at it (to the transient before or after).
+fn jump_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
+    let x = c.x + 5.0 * dir;
+    p.line_segment([pos2(x, c.y - 6.0), pos2(x, c.y + 6.0)], Stroke::new(2.0, col));
+    p.add(egui::Shape::convex_polygon(vec![pos2(x - 1.5 * dir, c.y), pos2(x - 10.0 * dir, c.y - 6.0), pos2(x - 10.0 * dir, c.y + 6.0)], col, Stroke::NONE));
 }
 /// The filter's name and corner.
 fn filter_text(f: f64) -> String {
