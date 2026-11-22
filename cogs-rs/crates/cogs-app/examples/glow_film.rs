@@ -4,13 +4,14 @@
 //!
 //! cargo run -p cogs-app --release --example glow_film -- [--world 0|1|2|PATH] [--secs 20] [--fps 30] [--size 720x1560]
 //!   [--ppp 2] [--out /tmp/glow.mp4] [--ffmpeg /srv/rig/tools/ffmpeg] [--zoom-out 0.3] [--no-glow] [--still SECS:PNG]
-//!   [--glow DIR] [--dump-glow DIR] [--theme ember|ice|rose]
+//!   [--glow DIR] [--dump-glow DIR] [--theme ember|ice|rose] [--look nord|black|tokyo-night|...]
 //! COGS_GLOW_BYTES=1 pretends half-float buffers are missing (the 8-bit fallback).
 //! --glow DIR takes the glow's look from DIR without a rebuild: params.json (GlowParams' knobs, any subset) and
 //! emit.frag, blur.frag, comp.frag (each optional; see the uniforms in stage/glow.rs). --dump-glow DIR writes the
 //! built-in ones there (a starting point) and exits. A shader that fails to compile stops the film with its log.
 //! The camera holds the fitted view, eases out to --zoom-out × it over the middle third (sources seen from far off),
-//! and comes back. --still writes one frame as a PNG too (several allowed).
+//! and comes back. --still writes one frame as a PNG too (several allowed). --look draws in that app theme (stage/theme.rs),
+//! the glow in its palette unless --theme or --glow says otherwise.
 use cogs::stage::{Stage, StageIo};
 use egui::{pos2, vec2, RawInput, Rect, ViewportId};
 use glow::HasContext;
@@ -68,6 +69,7 @@ fn main() {
         .stdin(std::process::Stdio::piped()).spawn().expect("ffmpeg");
     let mut pipe = ff.stdin.take().unwrap();
 
+    if let Some(t) = arg(&args, "--look") { assert!(cogs::stage::theme::set_theme(t), "no theme {t}") }
     let mut stage = Stage::new();
     if let Some(d) = arg(&args, "--dump-glow") {
         std::fs::create_dir_all(d).unwrap();

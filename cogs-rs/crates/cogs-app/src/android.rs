@@ -220,6 +220,8 @@ fn android_main(app: AndroidApp) {
             prev(info);
         }));
     }
+    // the theme chosen last (ui.rs keeps it)
+    if let Some(t) = data.as_ref().and_then(|d| std::fs::read_to_string(d.join("theme")).ok()) { crate::stage::theme::set_theme(&t); }
     // The world as it was left; the first launch (or a save that no longer loads) starts on the default world.
     let saved = data.as_ref().and_then(|d| std::fs::read_to_string(d.join("world.json")).ok()).and_then(|s| cogs_sim::World::from_str(&s).ok());
     // `world=N` in the launch options starts on a shipped world, for testing

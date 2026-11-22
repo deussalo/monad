@@ -151,36 +151,27 @@ impl eframe::App for App {
         let io = StageIo { heard: self.sh.heard(), safe_top: inset(0, 28.0), safe_bottom: inset(1, 16.0), busy: self.panel || self.editor.is_some(), recording: self.rec.is_some(), can_record: self.can_record,
             midi_label: Some(if connected { "keyboard" } else { "MIDI" }), midi_connected: connected };
         let mut outs = Vec::new();
-        let mut load_req = None;
         crate::wave_ui::strip_foreign(&ctx, &mut self.foreign);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             if let Ok(mut w) = self.sh.world.lock() {
                 if !self.fitted { self.stage.fit_now(&mut w, ui.max_rect().size(), &io); self.fitted = true }
-                // the app's rows in the stage's panel: the keyboard, the shipped worlds, audio readouts
-                let (sh, status, ix) = (self.sh.clone(), self.status.clone(), self.world_ix);
-                let mut connect = false;
-                let load = &mut load_req;
-                outs = self.stage.show_with(ui, &mut w, &io, &mut |ui, _w| {
-                    let m = &sh.meters;
-                    ui.label(egui::RichText::new(status.lock().map(|s| s.clone()).unwrap_or_default()).size(12.0));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_sized([150.0, 40.0], egui::Button::new("connect keyboard")).clicked() { connect = true }
-                        for (i, (name, _)) in crate::WORLDS.iter().enumerate() {
-                            if ui.add(egui::Button::new(*name).selected(i == ix).min_size(egui::vec2(0.0, 40.0))).clicked() { *load = Some(i) }
-                        }
-                    });
+                // what the panel shows of the app: the keyboard, the shipped world, the sound's numbers
+                if self.stage.sheet_open() {
+                    let m = &self.sh.meters;
                     let sr = m.sample_rate.load(Relaxed).max(1) as f32;
-                    ui.label(egui::RichText::new(format!("audio {} Hz · buffer {:.1} ms · out {:.1} ms · glitches {} · busy {}% · keys {} · notes {}",
-                        sr as u32, m.buffer.load(Relaxed) as f32 / sr * 1000.0, m.latency_us.load(Relaxed) as f32 / 1000.0, m.xruns.load(Relaxed),
-                        m.busy.load(Relaxed), m.notes.load(Relaxed), m.events.load(Relaxed))).size(11.0));
-                });
-                if connect { (self.connect)() }
+                    self.stage.app = crate::stage::panel::AppInfo {
+                        status: self.status.lock().map(|s| s.clone()).unwrap_or_default(), connected, world: Some(self.world_ix),
+                        audio: vec![("rate Hz", format!("{}", sr as u32)), ("buffer ms", format!("{:.1}", m.buffer.load(Relaxed) as f32 / sr * 1000.0)),
+                            ("out ms", format!("{:.1}", m.latency_us.load(Relaxed) as f32 / 1000.0)), ("glitches", m.xruns.load(Relaxed).to_string()),
+                            ("busy", format!("{}%", m.busy.load(Relaxed))), ("keys", m.notes.load(Relaxed).to_string()), ("notes", m.events.load(Relaxed).to_string())],
+                    };
+                }
+                outs = self.stage.show(ui, &mut w, &io);
                 if let Some(p) = Self::keyboard_part(&w, self.stage.sel) { self.sh.midi_part.store(p, Relaxed) }
                 self.can_record = rec::target(&w, self.stage.sel).map_or(false, |(_, r)| r.is_some());
                 if let Some(r) = &self.rec { self.sh.midi_part.store(r.reader, Relaxed) }
             }
         });
-        if let Some(i) = load_req { self.load(i) }
         { let sh = self.sh.clone(); if let Ok(w) = sh.world.lock() { self.step_samples(&w, ctx.input(|i| i.time)) }; }
         // a file the picker handed back: open it as the stage's panel does
         if let Some(r) = FILE_IN.lock().ok().and_then(|mut f| f.take()) {
@@ -198,6 +189,9 @@ impl eframe::App for App {
         for o in outs {
             match o {
                 StageOut::ConnectMidi => (self.connect)(),
+                StageOut::LoadWorld(i) => self.load(i),
+                // the theme for the next launch, beside the world (android.rs reads it before the first frame)
+                StageOut::Theme(key) => if let Some(d) = &self.data { let _ = std::fs::create_dir_all(d); let _ = std::fs::write(d.join("theme"), key); },
                 StageOut::TogglePanel => self.panel = !self.panel,
                 StageOut::Audition { part, midi, key } => self.sh.midi(Midi::Audition { part: part.map(|p| p.id()).unwrap_or(0), midi: midi as f32, key }),
                 StageOut::OpenEditor("patch") => {

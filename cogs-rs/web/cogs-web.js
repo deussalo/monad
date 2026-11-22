@@ -27,6 +27,9 @@
       return audio + (names.length ? ' · keyboard: ' + names.join(', ') + ` (${this.keys} keys)` : this.midiMsg ? ' · MIDI: ' + this.midiMsg : '');
     },
     buzz(ms) { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} },
+    // settings kept between visits (the theme)
+    prefGet(k) { try { return localStorage.getItem('cogs.' + k); } catch (e) { return null; } },
+    prefSet(k, v) { try { localStorage.setItem('cogs.' + k, v); } catch (e) {} },
     async start() {
       if (this.starting) return this.starting;
       return this.starting = (async () => {

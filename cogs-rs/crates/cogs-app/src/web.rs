@@ -45,6 +45,11 @@ extern "C" {
     /// A load's outcome: `{"name","secs","bins":[..]}` or `{"name","err"}`.
     #[wasm_bindgen(js_namespace = cogs, js_name = sampleDone)]
     fn js_sample_done() -> Option<String>;
+    /// A setting kept in the browser between visits (localStorage), or None.
+    #[wasm_bindgen(js_namespace = cogs, js_name = prefGet)]
+    fn js_pref_get(key: &str) -> Option<String>;
+    #[wasm_bindgen(js_namespace = cogs, js_name = prefSet)]
+    fn js_pref_set(key: &str, value: &str);
 }
 
 /// A decoded sample's transients, four numbers each: where a loop snaps (seconds, for the page to send back with its
@@ -102,6 +107,7 @@ pub struct WebApp {
 impl WebApp {
     pub fn new() -> Self {
         let world = World::from_str(crate::WORLDS[0].1).unwrap_or_else(|_| World::demo());
+        if let Some(t) = js_pref_get("theme") { crate::stage::theme::set_theme(&t); }
         WebApp { world, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, sent: Value::Null, checked: f64::NEG_INFINITY,
             ready: false, wall: None, state: Value::Null, balls: None, part: u32::MAX, listen: String::new(), listen_at: f64::NEG_INFINITY, rec: None, can_record: false, offs: Vec::new(),
             editor: None, foreign: Default::default(), watched: None, mods: Vec::new(), samples: Default::default() }
@@ -262,6 +268,11 @@ impl eframe::App for WebApp {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             size = ui.max_rect().size();
             if !self.fitted { self.stage.fit_now(&mut self.world, size, &io); self.fitted = true }
+            if self.stage.sheet_open() {
+                let n = |k: &str| self.state.get(k).and_then(|v| v.as_f64()).unwrap_or(0.);
+                self.stage.app = crate::stage::panel::AppInfo { status: status.clone(), connected, world: Some(self.world_ix),
+                    audio: vec![("keys", format!("{}", n("notes"))), ("notes", format!("{}", n("events"))), ("voices", format!("{}", n("voices"))), ("peak", format!("{:.2}", n("peak")))] };
+            }
             outs = self.stage.show(ui, &mut self.world, &io);
         });
         self.can_record = rec::target(&self.world, self.stage.sel).map_or(false, |(_, r)| r.is_some());
@@ -286,6 +297,8 @@ impl eframe::App for WebApp {
                 StageOut::Record => self.toggle_rec(connected, now),
                 StageOut::SampleFolder => js_pick_folder(),
                 StageOut::LoadSample(n) => self.samples.want(&n, &mut |n| js_load_sample(n)),
+                StageOut::LoadWorld(i) => { self.load(i); force = true }
+                StageOut::Theme(key) => js_pref_set("theme", key),
             }
         }
         if let Some(ed) = self.editor.as_mut() {

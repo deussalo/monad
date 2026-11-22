@@ -16,6 +16,7 @@ pub mod glow;
 mod gesture;
 mod icon_data;
 pub mod icons;
+pub mod panel;
 pub mod pen;
 pub mod theme;
 pub mod roll;
@@ -121,6 +122,10 @@ pub enum StageOut {
     SampleFolder,
     /// Load this file of the samples folder into memory, for a turntable.
     LoadSample(String),
+    /// The panel's worlds: load crate::WORLDS[i].
+    LoadWorld(usize),
+    /// The panel switched the theme to this one (already current): keep it for the next launch.
+    Theme(&'static str),
 }
 
 /// What the app tells the stage each frame.
@@ -212,6 +217,8 @@ struct LastTap {
 pub struct Stage {
     /// The background glow (feed it each frame: `glow.feed`).
     pub glow: glow::GlowLayer,
+    /// What the app tells the panel about itself (status, keyboard, the world, the sound's numbers).
+    pub app: panel::AppInfo,
     /// The theme the ctx's visuals and the glow's palette were last set for.
     theme_seen: Option<usize>,
     pub sel: Option<Sel>,
@@ -359,6 +366,7 @@ impl Stage {
         Stage {
             glow: glow::GlowLayer::new(),
             theme_seen: None,
+            app: Default::default(),
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
             pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,

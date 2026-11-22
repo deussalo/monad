@@ -103,7 +103,6 @@ fn main() {
     // --safe TOP,BOTTOM: the phone's insets in points (the Moto G57: 47,48 at ppp 2.5)
     let (safe_top, safe_bottom) = arg(&args, "--safe").map(pair).unwrap_or((0.0, 0.0));
     let mut io = StageIo { heard: t_end - lead, safe_top, safe_bottom, ..Default::default() };
-    let old_rows = args.iter().any(|a| a == "--old-rows");
     // --theme NAME: draw in that theme (nord, black, tokyo-night, catppuccin, gruvbox, everforest, kanagawa, rose-pine)
     if let Some(t) = arg(&args, "--theme") {
         if !cogs::stage::theme::set_theme(t) { panic!("no theme {t}: {:?}", cogs::stage::theme::THEMES.iter().map(|t| t.key).collect::<Vec<_>>()) }
@@ -306,18 +305,10 @@ fn main() {
         let mut outs = Vec::new();
         let full = ctx.run_ui(raw, |ui| {
             if editor.is_some() { cogs::wave_ui::strip_foreign(ui.ctx(), &mut foreign); }
-            // rows like the app's in the panel (ui.rs); --old-rows sizes the chips as ui.rs did at b11f9b2
-            outs = stage.show_with(ui, &mut w, &io, &mut |ui, _w| {
-                ui.label(egui::RichText::new("No keyboard · tap Connect").size(12.0));
-                ui.horizontal_wrapped(|ui| {
-                    let _ = ui.add_sized([150.0, 40.0], egui::Button::new("connect keyboard"));
-                    for (i, (name, _)) in cogs::WORLDS.iter().enumerate() {
-                        let b = egui::Button::new(*name).selected(i == 0);
-                        let _ = if old_rows { ui.add_sized([0.0, 40.0], b) } else { ui.add(b.min_size(vec2(0.0, 40.0))) };
-                    }
-                });
-                ui.label(egui::RichText::new("audio 48000 Hz · buffer 40.0 ms · out 113.0 ms · glitches 0 · busy 11% · keys 0 · notes 38250").size(11.0));
-            });
+            // what the app tells the panel (ui.rs)
+            stage.app = cogs::stage::panel::AppInfo { status: "No keyboard · tap Connect".into(), connected: false, world: Some(0),
+                audio: [("rate Hz", "48000"), ("buffer ms", "40.0"), ("out ms", "113.0"), ("glitches", "0"), ("busy", "11%"), ("keys", "0"), ("notes", "38250")].iter().map(|(k, v)| (*k, v.to_string())).collect() };
+            outs = stage.show(ui, &mut w, &io);
             if let Some(e) = editor.as_mut() { let ctx = ui.ctx().clone(); let _ = e.show_in(&ctx, &mut |f| f(&mut w)); }
         });
         for o in outs {

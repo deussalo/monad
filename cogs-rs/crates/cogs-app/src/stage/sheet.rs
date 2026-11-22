@@ -63,7 +63,7 @@ impl Default for Brush {
     }
 }
 
-const GRAB_H: f64 = 28.0;
+pub(super) const GRAB_H: f64 = 28.0;
 /// The deck sheet raised stops this far under the safe inset: a strip of the stage stays above it.
 const DECK_TOP_MIN: f64 = 12.0;
 /// The notes sheet's two rows of tools.
@@ -1021,188 +1021,7 @@ impl Stage {
             self.out.push(StageOut::Changed);
         }
     }
-    // ---------- the panel ----------
-    fn show_panel(&mut self, ui: &mut egui::Ui, w: &mut World, top: f64, min: bool, extra: &mut dyn FnMut(&mut egui::Ui, &mut World)) {
-        if min {
-            return;
-        }
-        let area = Rect::from_min_max(self.scr((16.0, top + GRAB_H)), self.scr((self.cw - 16.0, self.ch - INTERACTION_H as f64 - self.safe_bot)));
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        egui::ScrollArea::vertical().id_salt("panel").max_height(area.height()).show(&mut cui, |ui| {
-            ui.set_width(area.width() - 4.0);
-            self.panel_body(ui, w, extra);
-        });
-    }
-    fn panel_body(&mut self, ui: &mut egui::Ui, w: &mut World, extra: &mut dyn FnMut(&mut egui::Ui, &mut World)) {
-        let mut changed = false;
-        let mut structural = false;
-        ui.style_mut().spacing.slider_width = (ui.available_width() - 190.0).max(100.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("close").clicked() {
-                self.close_sheet();
-            }
-            if ui.button(if w.clock.paused { "play" } else { "pause" }).clicked() {
-                let p = !w.clock.paused;
-                let from_start = w.set_paused(p);
-                self.out.push(StageOut::Paused { paused: p, from_start });
-            }
-            if ui.add_enabled(self.edits.can_undo(), egui::Button::new("undo")).clicked() {
-                self.undo(w);
-            }
-            if ui.add_enabled(self.edits.can_redo(), egui::Button::new("redo")).clicked() {
-                self.redo(w);
-            }
-        });
-        // the app's own rows (keyboard, worlds, audio)
-        legend(ui, "keyboard and worlds");
-        extra(ui, w);
-        legend(ui, &self.sel_title(w));
-        let (c, s) = self.inspector(ui, w);
-        changed |= c;
-        structural |= s;
-        if self.sel.is_some() && ui.add(egui::Button::new(RichText::new("delete this part").color(pal().bad))).clicked() {
-            self.remove_sel(w);
-        }
-        legend(ui, "room");
-        egui::Grid::new("room").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            changed |= choice_row(ui, "mode", &Key::Space("mode"), w, &VERB_MODES);
-            changed |= choice_row(ui, "color", &Key::Space("color"), w, &VERB_COLORS);
-            for (k, l, a, b, st) in [("wet", "wet", 0.0, 1.5, 0.001), ("size", "size", 0.0, 1.0, 0.01), ("decay", "decay s", 0.2, 60.0, 0.01),
-                ("highCut", "high cut Hz", 1000.0, 20000.0, 10.0), ("shimmer", "shimmer", 0.0, 1.0, 0.01)]
-            {
-                changed |= key_row(ui, l, &Key::Space(k), w, a, b, st);
-            }
-            changed |= toggle_row(ui, "freeze", &Key::Space("freeze"), w);
-            changed |= key_row(ui, "master", &Key::S("master"), w, 0.0, 1.5, 0.01);
-            let s1 = key_row(ui, "bpm lock", &Key::S("bpm"), w, 0.0, 300.0, 1.0);
-            let s2 = key_row(ui, "beats/bar", &Key::S("beats"), w, 1.0, 16.0, 1.0);
-            structural |= s1 || s2;
-        });
-        legend(ui, "master · climax");
-        egui::Grid::new("climax").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            changed |= toggle_row(ui, "line amp", &Key::Climax("on"), w);
-            for (k, l, a, b, st) in [("drive", "drive dB", -6.0, 12.0, 0.1), ("sat", "saturation %", 0.0, 150.0, 1.0)] {
-                changed |= key_row(ui, l, &Key::Climax(k), w, a, b, st);
-            }
-            changed |= toggle_row(ui, "class A", &Key::Climax("classA"), w);
-            for (k, l, a, b, st) in [("excite", "excite", 0.0, 10.0, 0.1), ("air", "air", 0.0, 10.0, 0.1), ("airFreq", "air Hz", 5000.0, 16000.0, 100.0),
-                ("low", "low boost", 0.0, 10.0, 0.1), ("lowFreq", "low Hz", 40.0, 500.0, 1.0), ("high", "high boost", 0.0, 10.0, 0.1),
-                ("highFreq", "high Hz", 150.0, 5000.0, 10.0), ("mix", "mix", 0.0, 1.0, 0.01), ("out", "out dB", -24.0, 6.0, 0.1)]
-            {
-                changed |= key_row(ui, l, &Key::Climax(k), w, a, b, st);
-            }
-        });
-        legend(ui, "file");
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("save file").clicked() {
-                self.out.push(StageOut::SaveFile { name: cogs_file_name(), text: cogs_file(w) });
-            }
-            if ui.button("open file").clicked() {
-                self.out.push(StageOut::OpenFile);
-            }
-        });
-        if let Some(m) = &self.file_msg {
-            ui.label(RichText::new(m).color(pal().dim));
-        }
-        // what throws the machine away asks twice
-        legend(ui, "start over");
-        ui.horizontal_wrapped(|ui| {
-            if self.confirm_button(ui, "demo", "load the demo", "tap again: replace this machine") {
-                let paused = w.clock.paused;
-                *w = World::demo();
-                w.set_paused(paused);
-                self.loaded(w);
-                self.fly_fit(w);
-                self.out.push(StageOut::Changed);
-            }
-            if self.confirm_button(ui, "clear", "clear the machine", "tap again: remove every part") {
-                let mut j = w.serialize();
-                for k in ["cogs", "arms", "pads", "readers", "belts", "strings", "cams", "pits", "probes", "fields"] {
-                    j[k] = serde_json::json!([]);
-                }
-                if w.reload(&j).is_ok() {
-                    self.loaded(w);
-                    self.out.push(StageOut::Changed);
-                }
-            }
-        });
-        egui::CollapsingHeader::new(RichText::new("advanced").color(pal().dim)).id_salt("advanced").show(ui, |ui| {
-            legend(ui, "world");
-            egui::Grid::new("world-s").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                let s = &mut w.s;
-                for (l, v, a, b, st, solve) in [("seed", &mut s.seed, 0.0, 9999.0, 1.0, false), ("mesh tol", &mut s.mesh_tol, 0.0, 20.0, 0.5, true),
-                    ("coax tol", &mut s.coax_tol, 0.0, 20.0, 0.5, true), ("snap tol", &mut s.snap_tol, 0.0, 60.0, 1.0, false), ("v ref px/s", &mut s.v_ref, 20.0, 3000.0, 1.0, false),
-                    ("vel curve", &mut s.vel_curve, 0.1, 3.0, 0.01, false), ("lookahead s", &mut s.lookahead, 0.12, 0.5, 0.005, false), ("step rad", &mut s.max_step, 0.005, 0.3, 0.005, false),
-                    ("zoom", &mut s.zoom, 0.1, 8.0, 0.01, false)]
-                {
-                    if let Some(x) = num_row(ui, l, *v, a, b, st) {
-                        *v = x;
-                        changed = true;
-                        structural |= solve;
-                    }
-                }
-                for (l, v) in [("windows", &mut s.windows), ("ids", &mut s.ids), ("ratio snap", &mut s.ratios)] {
-                    ui.label(l);
-                    let on = *v != 0.0;
-                    if ui.add(egui::Button::new(if on { "on" } else { "off" }).selected(on)).clicked() {
-                        *v = if on { 0.0 } else { 1.0 };
-                        changed = true;
-                    }
-                    ui.end_row();
-                }
-            });
-            legend(ui, "space");
-            egui::Grid::new("space-all").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                changed |= key_row(ui, "dry", &Key::Space("dry"), w, 0.0, 1.0, 0.001);
-                for (k, a, b) in [("predelay", 0.0, 500.0), ("attack", 0.0, 1.0), ("early", 0.0, 1.0), ("late", 0.0, 1.0), ("modRate", 0.05, 10.0), ("modDepth", 0.0, 1.0),
-                    ("lowCut", 10.0, 1000.0), ("bassMult", 0.25, 4.0), ("bassXover", 50.0, 2000.0), ("highShelf", -24.0, 0.0), ("highFreq", 500.0, 16000.0),
-                    ("earlyLate", 0.0, 1.0), ("width", 0.0, 1.5), ("shimmerPitch", -12.0, 24.0)]
-                {
-                    let st = if b - a >= 100.0 { 1.0 } else { 0.01 };
-                    changed |= key_row(ui, k, &Key::Space(k), w, a, b, st);
-                }
-            });
-            legend(ui, "stats");
-            ui.label(format!("t={:.2} {} · events {} · steps {}", w.clock.view, if w.clock.paused { "paused" } else { "run" }, w.stats.events, w.stats.steps));
-            ui.label(format!("world: c{} a{} p{} r{} b{} s{} cam{} sph{} pr{} fx{}", w.cogs.len(), w.arms.len(), w.pads.len(), w.readers.len(), w.belts.len(),
-                w.strings.len(), w.cams.len(), w.pits.len(), w.probes.len(), w.fields.len()));
-            legend(ui, "json");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("export").clicked() {
-                    self.json = w.to_string();
-                    self.file_msg = Some("ok".into());
-                }
-                if ui.button("import").clicked() {
-                    let text = self.json.clone();
-                    let msg = self.open_text(w, &text);
-                    self.file_msg = Some(msg);
-                }
-            });
-            ui.add(egui::TextEdit::multiline(&mut self.json).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-        });
-        ui.add_space(48.0);
-        if changed || structural {
-            self.changed(w, structural);
-        }
-    }
-
-    /// A button that acts on its second tap within 3 s; the first turns it red and says so.
-    fn confirm_button(&mut self, ui: &mut egui::Ui, id: &'static str, label: &str, again: &str) -> bool {
-        let armed = self.confirm.map_or(false, |(k, t)| k == id && self.now - t < 3.0);
-        let text = if armed { RichText::new(again).color(pal().bad) } else { RichText::new(label) };
-        if !ui.button(text).clicked() {
-            return false;
-        }
-        if armed {
-            self.confirm = None;
-            return true;
-        }
-        self.confirm = Some((id, self.now));
-        self.buzz(10);
-        false
-    }
-
-    fn sel_title(&self, w: &World) -> String {
+    pub(super) fn sel_title(&self, w: &World) -> String {
         match self.sel {
             None => "selection".into(),
             Some(Sel::Cog(i)) => {
@@ -1214,7 +1033,7 @@ impl Stage {
     }
 
     /// buildInspector: the selection's rows. Returns (changed, structural).
-    fn inspector(&mut self, ui: &mut egui::Ui, w: &mut World) -> (bool, bool) {
+    pub(super) fn inspector(&mut self, ui: &mut egui::Ui, w: &mut World) -> (bool, bool) {
         let (mut ch, mut st) = (false, false);
         let Some(sel) = self.sel else {
             ui.label(RichText::new("nothing selected").color(pal().dim));
@@ -1611,7 +1430,7 @@ fn stepper_label(ui: &mut egui::Ui, v: f64, lo: f64, hi: f64, label: &str) -> Op
     });
     out
 }
-fn legend(ui: &mut egui::Ui, t: &str) {
+pub(super) fn legend(ui: &mut egui::Ui, t: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(t).color(pal().dim));
 }
@@ -1697,7 +1516,7 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
     ui.end_row();
     ch
 }
-fn num_row(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64, step: f64) -> Option<f64> {
+pub(super) fn num_row(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64, step: f64) -> Option<f64> {
     ui.label(label);
     let mut x = v;
     // a slider only shows a value until a finger moves it: drawing must not round or clamp what the machine holds
@@ -1705,7 +1524,7 @@ fn num_row(ui: &mut egui::Ui, label: &str, v: f64, lo: f64, hi: f64, step: f64) 
     ui.end_row();
     if r.changed() && (x - v).abs() > step.abs() * 1e-6 { Some(x) } else { None }
 }
-fn key_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, lo: f64, hi: f64, step: f64) -> bool {
+pub(super) fn key_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, lo: f64, hi: f64, step: f64) -> bool {
     let v = get(w, k).n();
     match num_row(ui, label, v, lo, hi, step) {
         Some(x) => {
@@ -1717,10 +1536,10 @@ fn key_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, lo: f64, hi: 
         None => false,
     }
 }
-fn toggle_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World) -> bool {
+pub(super) fn toggle_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World) -> bool {
     ui.label(label);
     let on = get(w, k).n() != 0.0;
-    let r = ui.add(egui::Button::new(RichText::new(if on { "on" } else { "off" }).color(if on { pal().hot } else { pal().fg })).selected(on));
+    let r = switch(ui, on);
     ui.end_row();
     if r.clicked() {
         if set(w, k, Val::N(if on { 0.0 } else { 1.0 })) {
@@ -1730,8 +1549,17 @@ fn toggle_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World) -> bool {
     }
     false
 }
+/// An on/off switch (the synth editor's): a track lit when on, its knob at that end.
+pub(super) fn switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(52.0, 36.0), egui::Sense::click());
+    let tr = Rect::from_center_size(rect.center(), vec2(48.0, 28.0));
+    let p = ui.painter();
+    p.rect_filled(tr, 14.0, if on { pal().hot } else { pal().line });
+    p.circle_filled(pos2(if on { tr.right() - 14.0 } else { tr.left() + 14.0 }, tr.center().y), 10.0, if on { pal().ink } else { pal().caption });
+    r
+}
 /// A choice of indices, shown by name.
-fn choice_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, names: &[&str]) -> bool {
+pub(super) fn choice_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, names: &[&str]) -> bool {
     ui.label(label);
     let cur = get(w, k).n() as usize;
     let mut ch = false;
