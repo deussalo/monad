@@ -211,7 +211,7 @@ const DETAIL_H: f32 = 104.0;
 
 /// What a finger on a strip is doing: moving the loop's start, its end, or the whole loop; from where.
 #[derive(Clone, Copy, Debug)]
-pub struct DeckDrag { what: u8, start0: f64, len0: f64, t0: f64, view: (f64, f64) }
+pub struct DeckDrag { what: u8, start0: f64, len0: f64, t0: f64, view: (f64, f64), /** on the close-up (it holds still) */ close: bool }
 
 /// A cue's circle round a deck's rim, on screen: its radius (points), and how far out from the rim its centre is.
 pub(super) const CUE_R: f64 = 12.0;
@@ -320,10 +320,18 @@ impl Stage {
         let (over, _) = ui.allocate_exact_size(vec2(wd, OVER_H), egui::Sense::hover());
         ui.add_space(6.0);
         let (detail, _) = ui.allocate_exact_size(vec2(wd, DETAIL_H), egui::Sense::hover());
-        // a pinch (or ctrl + wheel) on the close-up zooms it about the fingers, and two fingers (or a sideways scroll)
-        // slide it; a double tap gives back the loop with its length each side
-        let zoom = self.deck_zoom.as_ref().filter(|z| z.0 == id && z.1 == d.sample).map(|z| (z.2, z.3));
-        let base = zoom.unwrap_or_else(|| detail_view(&d, secs));
+        // the close-up follows the loop: the loop and a little each side, gliding there whenever the loop moves or
+        // changes length. A pinch (or ctrl + wheel) zooms it about the fingers and two fingers (or a sideways scroll)
+        // slide it, to look around: that lasts till the loop changes, or a moment after the fingers lift; a double
+        // tap goes back at once
+        let now = ui.input(|i| i.time);
+        let touching = ui.input(|i| i.any_touches());
+        if self.deck_zoom.as_ref().map_or(false, |z| z.0 != id || z.1 != d.sample || (self.deck_zoom_loop.0 - d.start).abs() > 1e-9 || (self.deck_zoom_loop.1 - d.len).abs() > 1e-9
+            || (!touching && !self.deck_pinch && now > self.deck_zoom_until)) {
+            self.deck_zoom = None;
+        }
+        let shown = self.deck_shown.as_ref().filter(|z| z.0 == id && z.1 == d.sample).map(|z| (z.2, z.3));
+        let base = shown.or(self.deck_zoom.as_ref().map(|z| (z.2, z.3))).unwrap_or_else(|| detail_view(&d, secs));
         if pk.is_some() && secs > 0.0 {
             let (zd, multi, scroll, hover, touches) = ui.input(|i| (i.zoom_delta(), i.multi_touch(), i.smooth_scroll_delta, i.pointer.hover_pos(), i.any_touches()));
             let pinch = multi.filter(|m| detail.contains(m.center_pos));
@@ -342,11 +350,27 @@ impl Stage {
                 let mut a = c - (c - base.0) * ns / span - slide as f64 / detail.width() as f64 * ns;
                 a = a.clamp(-0.1 * ns, (secs - 0.9 * ns).max(-0.1 * ns));
                 self.deck_zoom = Some((id, d.sample.clone(), a, a + ns));
+                self.deck_zoom_loop = (d.start, d.len);
+                self.deck_shown = Some((id, d.sample.clone(), a, a + ns));
                 ui.ctx().request_repaint();
             }
+            if self.deck_zoom.is_some() && (self.deck_pinch || pinch.is_some()) { self.deck_zoom_until = now + ZOOM_HOLD }
         }
-        let base = self.deck_zoom.as_ref().filter(|z| z.0 == id && z.1 == d.sample).map_or(base, |z| (z.2, z.3));
-        let view = self.deck_view.filter(|_| self.deck_drag.is_some()).unwrap_or(base);
+        let zoomed = self.deck_zoom.is_some();
+        // glide from what was drawn to where it should be (a hand's zoom, else the loop)
+        let goal = self.deck_zoom.as_ref().map_or_else(|| detail_view(&d, secs), |z| (z.2, z.3));
+        let glide = match shown {
+            Some(s) => {
+                let k = 1.0 - (-(ui.input(|i| i.stable_dt).min(0.1) as f64) / GLIDE).exp();
+                let g = (s.0 + (goal.0 - s.0) * k, s.1 + (goal.1 - s.1) * k);
+                if ((g.0 - goal.0).abs() + (g.1 - goal.1).abs()) < 1e-4 * (goal.1 - goal.0) { goal } else { ui.ctx().request_repaint(); g }
+            }
+            None => goal,
+        };
+        // a finger moving a handle on the close-up holds it still under the finger
+        let held = self.deck_drag.filter(|g| g.close).map(|g| g.view);
+        let view = held.unwrap_or(glide);
+        self.deck_shown = Some((id, d.sample.clone(), view.0, view.1));
         self.deck_view = Some(view);
         let p = ui.painter().clone();
         let heads = if d.sample.is_empty() { Vec::new() } else { w.deck_playheads(ci) };
@@ -401,15 +425,20 @@ impl Stage {
             }
             // the loop's ends: a line each, and on the close-up a fat handle to hold (the start's at the top, the
             // end's at the bottom, so two close ones can both be taken)
-            for (t, k) in [(d.start, 0), (d.start + d.len, 1)] {
+            // the one the nudges move is lit, the other quieter
+            for (t, k) in [(d.start, 0u8), (d.start + d.len, 1u8)] {
                 let xx = tx(t);
+                let sel = self.deck_end == k;
                 if xx >= r.left() - 1.0 && xx <= r.right() + 1.0 {
-                    p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(2.0, ACC));
+                    p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(if sel { 2.5 } else { 1.5 }, if sel { ACC } else { alpha(ACC, 0.7) }));
+                    let (hw, hh) = if r == detail { (18.0, 26.0) } else { (9.0, 14.0) };
+                    let (hy, hx) = (if k == 0 { r.top() + hh / 2.0 } else { r.bottom() - hh / 2.0 }, if k == 0 { xx + hw / 2.0 } else { xx - hw / 2.0 });
+                    let hr = Rect::from_center_size(pos2(hx, hy), vec2(hw, hh));
+                    let round = if k == 0 { egui::CornerRadius { nw: 0, ne: 6, sw: 0, se: 6 } } else { egui::CornerRadius { nw: 6, ne: 0, sw: 6, se: 0 } };
+                    p.rect_filled(hr, round, if sel { ACC } else { RAISE2 });
                     if r == detail {
-                        let (hy, hx) = (if k == 0 { r.top() + 13.0 } else { r.bottom() - 13.0 }, if k == 0 { xx + 9.0 } else { xx - 9.0 });
-                        let hr = Rect::from_center_size(pos2(hx, hy), vec2(18.0, 26.0));
-                        p.rect_filled(hr, if k == 0 { egui::CornerRadius { nw: 0, ne: 6, sw: 0, se: 6 } } else { egui::CornerRadius { nw: 6, ne: 0, sw: 6, se: 0 } }, ACC);
-                        for dx in [-3.0, 3.0] { p.line_segment([pos2(hx + dx, hy - 6.0), pos2(hx + dx, hy + 6.0)], Stroke::new(1.5, alpha(INK, 0.7))); }
+                        if sel { p.rect_stroke(hr.expand(1.0), round, Stroke::new(1.5, FG), egui::StrokeKind::Outside); }
+                        for dx in [-3.0, 3.0] { p.line_segment([pos2(hx + dx, hy - 6.0), pos2(hx + dx, hy + 6.0)], Stroke::new(1.5, if sel { alpha(INK, 0.7) } else { ACC })); }
                     }
                 }
             }
@@ -424,7 +453,6 @@ impl Stage {
             if r == detail {
                 let f = FontId::proportional(10.0);
                 // the loop's length, in a chip at the top; zoomed by hand, what is shown
-                let zoomed = zoom.is_some() || self.deck_zoom.as_ref().map_or(false, |z| z.0 == id);
                 let s = if zoomed { format!("{} – {} · double-tap fits", fmt_t3(v.0.max(0.0)), fmt_t3(v.1.min(secs))) } else { format!("loop {}", fmt_span(d.len)) };
                 let g = p.layout_no_wrap(s, f.clone(), FG);
                 let cs = g.size() + vec2(14.0, 6.0);
@@ -438,6 +466,15 @@ impl Stage {
             for (r, big) in [(over, true), (detail, false)] {
                 let resp = ui.interact(r, ui.scope_id().with(("deck-strip", big)), if big { egui::Sense::drag() } else { egui::Sense::click_and_drag() });
                 if !big && resp.double_clicked() { self.deck_zoom = None; self.deck_drag = None }
+                // a tap on a handle of the close-up chooses it for the nudges
+                if !big && resp.clicked() {
+                    if let Some(q) = resp.interact_pointer_pos() {
+                        let tx = |t: f64| r.left() + ((t - view.0) / (view.1 - view.0)) as f32 * r.width();
+                        let (ds, de) = ((q.x - tx(d.start) - 9.0).abs(), (q.x - tx(d.start + d.len) + 9.0).abs());
+                        let pick = if ds < 26.0 && de < 26.0 { Some(if q.y < r.center().y { 0 } else { 1 }) } else if ds < 26.0 { Some(0) } else if de < 26.0 { Some(1) } else { None };
+                        if let Some(k) = pick { self.deck_end = k; self.buzz(3) }
+                    }
+                }
                 // two fingers on the close-up zoom it: no marker moves under them
                 if !big && self.deck_pinch { continue }
                 let v = if big { (0.0, secs) } else { view };
@@ -445,17 +482,18 @@ impl Stage {
                 if resp.drag_started() {
                     if let Some(q) = resp.interact_pointer_pos() {
                         let t = tof(q.x);
-                        let grab = 22.0 / r.width() as f64 * (v.1 - v.0);
+                        let grab = if big { 14.0 } else { 22.0 } / r.width() as f64 * (v.1 - v.0);
                         // near both ends (a short loop zoomed out): the handle's half of the strip says which
                         let (ds, de) = ((t - d.start).abs(), (t - d.start - d.len).abs());
-                        let what = if big { 2 } else if ds < grab && de < grab { if q.y < r.center().y { 0 } else { 1 } }
+                        let what = if ds < grab && de < grab { if q.y < r.center().y { 0 } else { 1 } }
                             else if ds < grab { 0 } else if de < grab { 1 } else { 2 };
+                        if what < 2 { self.deck_end = what }
                         // the whole sample: a press off the loop brings the loop there (snapping: starting on the
                         // transient nearest the press)
-                        if big && (t < d.start || t > d.start + d.len) {
+                        if big && what == 2 && (t < d.start || t > d.start + d.len) {
                             d.start = if d.snap { snap(t) } else { t - d.len / 2.0 }.clamp(0.0, (secs - d.len).max(0.0))
                         }
-                        self.deck_drag = Some(DeckDrag { what, start0: d.start, len0: d.len, t0: t, view: v });
+                        self.deck_drag = Some(DeckDrag { what, start0: d.start, len0: d.len, t0: t, view: v, close: !big });
                         self.buzz(4);
                     }
                 }
@@ -477,7 +515,16 @@ impl Stage {
                 }
             }
         }
-        ui.add_space(4.0);
+        // the nudges: the chosen end (a handle tapped) moved by a little; the start keeps the length, the end changes it
+        {
+            let end = self.deck_end == 1;
+            let (v, lo, hi) = if end { (d.start + d.len, d.start + 0.02, if secs > 0.0 { secs } else { 1e6 }) }
+                else { (d.start, 0.0, if secs > 0.0 { (secs - d.len).max(0.0) } else { 1e6 }) };
+            if let Some(t) = stepper(ui, if end { "end" } else { "start" }, v, lo, hi.max(lo)) {
+                if end { d.len = (t - d.start).max(0.02) } else { d.start = t }
+                self.buzz(3);
+            }
+        }
 
         // ---------- play: the controls a set needs at hand ----------
         let mut cue_tap = None;
@@ -635,14 +682,6 @@ impl Stage {
             ui.set_width(ui.available_width());
             match self.deck_tab {
                 0 => card(ui, "", |ui| {
-                    let top = if secs > 0.0 { secs } else { 600.0 };
-                    let lim_s = if secs > 0.0 { (secs - d.len).max(0.0) } else { f64::MAX };
-                    // the start nudged: the loop moved earlier or later by a little, its length kept
-                    if let Some(t) = stepper(ui, "start", d.start, 0.0, lim_s.min(top)) { d.start = t }
-                    // the end nudged: the loop's length by a little, its start kept
-                    let lim_e = if secs > 0.0 { secs } else { 1e6 };
-                    if let Some(e) = stepper(ui, "end", d.start + d.len, d.start + 0.02, lim_e) { d.len = (e - d.start).max(0.02) }
-                    ui.add_space(4.0);
                     // the length: halved, doubled, or one turn of the disc
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -967,12 +1006,16 @@ fn tone_graph(ui: &mut egui::Ui, d: &Deck) {
 fn fmt_t3(t: f64) -> String {
     if t >= 60.0 { format!("{}:{:06.3}", (t / 60.0) as u32, t % 60.0) } else { format!("{t:.3} s") }
 }
-/// The close-up's span: the loop with a loop's length (at least a second) each side, inside the sample.
-fn detail_view(d: &Deck, secs: f64) -> (f64, f64) {
-    let pad = d.len.max(0.5);
-    let (a, b) = ((d.start - pad).max(0.0), (d.start + d.len + pad).min(secs.max(d.start + d.len)));
+/// The close-up's span: the loop, centred, with an eighth of its length each side (room for its handles).
+fn detail_view(d: &Deck, _secs: f64) -> (f64, f64) {
+    let pad = (d.len * 0.125).max(0.002);
+    let (a, b) = (d.start - pad, d.start + d.len + pad);
     if b - a < 1e-3 { (0.0, 1.0) } else { (a, b) }
 }
+/// How long the close-up takes to glide to the loop (seconds, to about two thirds of the way).
+const GLIDE: f64 = 0.08;
+/// A hand's zoom of the close-up lasts this long after the fingers lift, then it goes back to following the loop.
+const ZOOM_HOLD: f64 = 1.5;
 /// The close-up's narrowest: a couple of milliseconds across the strip (a sample or so a point).
 const ZOOM_MIN: f64 = 0.002;
 fn fmt_span(s: f64) -> String { if s < 1.0 { format!("{:.1} ms", s * 1000.0) } else { fmt_t(s) } }
