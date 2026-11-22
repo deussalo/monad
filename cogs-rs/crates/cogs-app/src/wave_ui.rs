@@ -37,7 +37,7 @@ fn src_col(s: u8) -> Color32 {
     if s < SRC_LFO0 { ENVC } else if s < SRC_MAC0 { SEL } else if s < SRC_VEL { HOT } else { ODD }
 }
 /// A rounded panel holding one group of controls, its title small and dim.
-fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new().fill(CARD).corner_radius(10.).inner_margin(10.).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !title.is_empty() { ui.label(egui::RichText::new(title.to_uppercase()).size(10.5).color(DIM)); }
@@ -62,6 +62,48 @@ fn env_graph(ui: &mut Ui, a: f64, d: f64, s: f64, r: f64, col: Color32) {
     for k in 0..4 { p.add(Shape::convex_polygon(vec![pts[k], pts[k + 1], pos2(pts[k + 1].x, y(0.)), pos2(pts[k].x, y(0.))], col.gamma_multiply(0.15), Stroke::NONE)); }
     p.add(Shape::line(pts, Stroke::new(2., col)));
 }
+
+/// A knob's size, and how it turns: a full sweep for this many points dragged up (down to turn it back), each point
+/// worth less the further the finger strays sideways from where it began (finer by 1 + dx / KNOB_FINE).
+pub(crate) const KNOB_W: f32 = 62.;
+pub(crate) const KNOB_H: f32 = 78.;
+pub(crate) const KNOB_TRAVEL: f64 = 150.;
+pub(crate) const KNOB_FINE: f64 = 60.;
+/// What a knob shows: where it is (0 .. 1) and where its arc grows from, whether a finger is on it, a ring round it
+/// (a source armed, pinning), ticks at marked places, a blue dot where the sound has it now, its name and value.
+pub(crate) struct KnobFace<'a> {
+    pub n: f32, pub zero: f32, pub pressed: bool, pub ring: Option<Color32>, pub ticks: &'a [f32], pub live: Option<f32>,
+    pub label: &'a str, pub label_col: Color32, pub value: &'a str, pub value_col: Color32, pub value_y: f32,
+}
+/// Draw a knob in rect (KNOB_W wide or more, the knob centred): the well, the track, the value's arc, then `inner`
+/// (given the centre: routes' arcs), the live dot, the pointer, the name and the value.
+pub(crate) fn knob_face(p: &egui::Painter, rect: Rect, k: KnobFace, inner: impl FnOnce(&egui::Painter, Pos2)) {
+    let c = pos2(rect.center().x, rect.top() + 27.);
+    let (a0, sw) = (PI * 0.75, PI * 1.5);
+    let n = k.n.clamp(0., 1.);
+    p.circle_filled(c, 17., WELL);
+    if let Some(ring) = k.ring { p.circle_stroke(c, 26., Stroke::new(1., ring.gamma_multiply(0.35))); }
+    if k.pressed { p.circle_filled(c, 17., crate::stage::pen::RAISE); }
+    p.add(Shape::line(arc(c, 22., a0, a0 + sw), Stroke::new(4., LINE)));
+    for &t in k.ticks {
+        let a = a0 + sw * t;
+        p.line_segment([c + vec2(a.cos(), a.sin()) * 25.5, c + vec2(a.cos(), a.sin()) * 28.5], Stroke::new(1.5, DIM));
+    }
+    let z = k.zero.clamp(0., 1.);
+    p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., HOT)));
+    inner(p, c);
+    if let Some(x) = k.live {
+        let a = a0 + sw * x.clamp(0., 1.);
+        p.circle_filled(c + vec2(a.cos(), a.sin()) * 22., 3.5, SEL);
+    }
+    let a = a0 + sw * n;
+    p.line_segment([c + vec2(a.cos(), a.sin()) * 6., c + vec2(a.cos(), a.sin()) * 15.], Stroke::new(2.5, FG));
+    p.text(pos2(rect.center().x, rect.top() + 58.), Align2::CENTER_CENTER, k.label, FontId::proportional(10.5), k.label_col);
+    p.text(pos2(rect.center().x, rect.top() + k.value_y), Align2::CENTER_CENTER, k.value, FontId::proportional(11.), k.value_col);
+}
+/// The editor's caption colour and value colour, for a knob drawn outside it.
+pub(crate) const KNOB_LABEL: Color32 = DIM;
+pub(crate) const KNOB_VALUE: Color32 = FG;
 
 pub enum EditorOut {
     /// Sound the part once (the play button, a preset step).
@@ -370,7 +412,7 @@ impl WaveEditor {
     fn knob(&mut self, ui: &mut Ui, i: usize, label: Option<String>) {
         let d = &wave_params()[i];
         let bare = label.as_deref() == Some("");
-        let (rect, resp) = ui.allocate_exact_size(vec2(62., if bare { 66. } else { 78. }), Sense::click_and_drag());
+        let (rect, resp) = ui.allocate_exact_size(vec2(KNOB_W, if bare { 66. } else { KNOB_H }), Sense::click_and_drag());
         let now = ui.input(|x| x.time);
         let n = wave_norm(d, self.p.values[i]).clamp(0., 1.);
         let routes: Vec<usize> = self.p.mods.iter().enumerate().filter(|(_, m)| m.dst as usize == i).map(|(j, _)| j).collect();
@@ -398,8 +440,8 @@ impl WaveEditor {
                 if let Some((di, dr)) = self.drag.as_mut().filter(|(di, _)| *di == i) {
                     let _ = di;
                     let px = resp.interact_pointer_pos().map_or(dr.x0, |p| p.x);
-                    let fine = 1. + (px - dr.x0).abs() as f64 / 60.;
-                    dr.acc += -resp.drag_delta().y as f64 / (150. * fine);
+                    let fine = 1. + (px - dr.x0).abs() as f64 / KNOB_FINE;
+                    dr.acc += -resp.drag_delta().y as f64 / (KNOB_TRAVEL * fine);
                     let txt;
                     if let Some(s) = dr.route {
                         let a = ((dr.a0 + dr.acc).clamp(-1., 1.) * 1000.).round() / 1000.;
@@ -442,42 +484,31 @@ impl WaveEditor {
         let armed = self.arm.and_then(|s| self.p.mods.iter().position(|m| m.dst as usize == i && m.src == s));
         // draw
         let p = ui.painter();
-        let c = pos2(rect.center().x, rect.top() + 27.);
-        let (a0, sw) = (PI * 0.75, PI * 1.5);
         let driven = self.driven_at(i);
         let base = driven.unwrap_or_else(|| wave_norm(d, self.p.values[i]).clamp(0., 1.));
         let n = base as f32;
         let pinned = self.dial.contains(&d.path);
-        let ring = match self.arm { Some(s) => src_col(s), None if self.pin => FG, None => LINE };
-        p.circle_filled(c, 17., WELL);
-        if self.pin || self.arm.is_some() { p.circle_stroke(c, 26., Stroke::new(1., ring.gamma_multiply(0.35))); }
-        if resp.is_pointer_button_down_on() { p.circle_filled(c, 17., crate::stage::pen::RAISE); }
-        p.add(Shape::line(arc(c, 22., a0, a0 + sw), Stroke::new(4., LINE)));
+        let ring = match self.arm { Some(s) => Some(src_col(s)), None if self.pin => Some(FG), None => None };
         let z = if d.min < 0. && d.max > 0. { wave_norm(d, 0.) as f32 } else { 0. };
-        p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., HOT)));
-        let mut r = 16.;
-        for m in self.p.mods.iter().filter(|m| m.dst as usize == i) {
-            let (amt, nf) = (m.amt as f32, n);
-            let (lo, hi) = if m.bi { (nf - amt.abs(), nf + amt.abs()) } else { ((nf).min(nf + amt), nf.max(nf + amt)) };
-            let col = src_col(m.src);
-            let col = if m.off { col.gamma_multiply(0.3) } else { col };
-            p.add(Shape::line(arc(c, r, a0 + sw * lo.max(0.), a0 + sw * hi.min(1.) + 0.001), Stroke::new(3., col)));
-            r -= 4.;
-            if r < 6. { break }
-        }
-        if driven.is_none() {
-            if let Some(x) = self.moved_to(i, base) {
-                let a = a0 + sw * x.clamp(0., 1.);
-                p.circle_filled(c + vec2(a.cos(), a.sin()) * 22., 3.5, SEL);
-            }
-        }
-        let a = a0 + sw * n;
-        p.line_segment([c + vec2(a.cos(), a.sin()) * 6., c + vec2(a.cos(), a.sin()) * 15.], Stroke::new(2.5, FG));
+        let live = if driven.is_none() { self.moved_to(i, base) } else { None };
         let name = label.unwrap_or_else(|| d.label.to_string());
-        p.text(pos2(rect.center().x, rect.top() + 58.), Align2::CENTER_CENTER, name, FontId::proportional(10.5), if pinned { HOT } else { DIM });
         let val = match armed { Some(j) => { let m = &self.p.mods[j]; format!("{} {}{}", src_label(m.src), if m.amt > 0. { "+" } else { "" }, (m.amt * 100.).round()) }
             None => value_text(d, driven.map_or(self.p.values[i], |x| wave_denorm(d, x))) };
-        p.text(pos2(rect.center().x, rect.top() + if bare { 59. } else { 71. }), Align2::CENTER_CENTER, val, FontId::proportional(11.), match armed { Some(j) => src_col(self.p.mods[j].src), None => FG });
+        let mods = &self.p.mods;
+        knob_face(p, rect, KnobFace { n, zero: z, pressed: resp.is_pointer_button_down_on(), ring, ticks: &[], live, label: &name, label_col: if pinned { HOT } else { DIM },
+            value: &val, value_col: match armed { Some(j) => src_col(mods[j].src), None => FG }, value_y: if bare { 59. } else { 71. } }, |p, c| {
+            let (a0, sw) = (PI * 0.75, PI * 1.5);
+            let mut r = 16.;
+            for m in mods.iter().filter(|m| m.dst as usize == i) {
+                let (amt, nf) = (m.amt as f32, n);
+                let (lo, hi) = if m.bi { (nf - amt.abs(), nf + amt.abs()) } else { ((nf).min(nf + amt), nf.max(nf + amt)) };
+                let col = src_col(m.src);
+                let col = if m.off { col.gamma_multiply(0.3) } else { col };
+                p.add(Shape::line(arc(c, r, a0 + sw * lo.max(0.), a0 + sw * hi.min(1.) + 0.001), Stroke::new(3., col)));
+                r -= 4.;
+                if r < 6. { break }
+            }
+        });
     }
     fn k(&mut self, ui: &mut Ui, path: &str) { if let Some(i) = param_index(path) { self.knob(ui, i, None) } }
     fn group(&mut self, ui: &mut Ui, title: &str, paths: &[String]) {

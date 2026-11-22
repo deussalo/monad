@@ -312,6 +312,30 @@ pub struct Stage {
     deck_zoom: Option<(u32, String, f64, f64)>, deck_pinch: bool,
     /// A deck just given a sample while snapping: its loop goes to the first transient once the sample is loaded.
     deck_autostart: Option<(u32, String)>,
+    /// The deck sheet's tab (loop, tone, files), and whether a finger chose it (else a deck with no sample opens on
+    /// its files).
+    deck_tab: u8, deck_tab_set: bool,
+    /// The deck sheet's heights from the last frame: down to its tab bar, and its tab's page (the sheet is sized to them).
+    deck_low_h: f64, deck_page_h: f64,
+    /// The deck sheet's close button was pressed.
+    deck_close: bool,
+    /// The close-up as drawn (deck, sample, span): it glides to the loop (or to a hand's zoom) from here. The hand's
+    /// zoom lasts while the loop it was made on stands and for a moment after the fingers lift (till this time).
+    deck_shown: Option<(u32, String, f64, f64)>, deck_zoom_loop: (f64, f64), deck_zoom_until: f64,
+    /// The loop end the nudges move: 0 its start, 1 its end (a handle tapped or dragged chooses).
+    deck_end: u8,
+    /// The deck sheet's pads: cues (false) or loop rolls (true).
+    deck_roll_mode: bool,
+    /// A finger on the roll pads: which pad it is on, since when and from where, whether it has slid, and the roll
+    /// latched when it came down (a hold goes back to that).
+    deck_roll_press: Option<deck::RollPress>,
+    /// A roll asked for (deck, divisor), waiting for the next slice's edge; and the slice the first reader was in at
+    /// the last frame (deck, grid, index).
+    deck_roll_pending: Option<(u32, f64)>, deck_roll_slice: (u32, f64, i64),
+    /// The cue pads' delete is armed: the next set pad tapped is cleared.
+    deck_del: bool,
+    /// What the deck sheet's status line says for a moment (till the time), in place of how the deck plays.
+    deck_say: Option<(String, f64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,7 +360,7 @@ impl Stage {
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_say: None, roll_content: 400.0,
         }
     }
 
@@ -620,6 +644,16 @@ impl Stage {
         let panel = self.sheet.as_ref().map_or(false, |s| !s.min && s_not_dragged(s) && (s.kind == sheet::SheetKind::Panel || room_above));
         let want = if panel { 1 } else if self.room && self.sel.is_none() { 2 } else { 0 };
         let cur = self.framed.map_or(0, |f| f.kind);
+        // the deck sheet raised or lowered: the deck framed again in the room it leaves, unless the view was moved
+        if want == 1 && cur == 1 {
+            if let (Some(f), Some(at)) = (self.framed, self.deck_frame(w)) {
+                let unmoved = same_view(w, f.at) || self.fly.map_or(false, |m| m.x1 == f.at.0 && m.y1 == f.at.1 && m.z1 == f.at.2);
+                if unmoved && !same_view_at(f.at, at) {
+                    self.framed = Some(Framed { at, ..f });
+                    self.fly_to(w, at.0, at.1, at.2);
+                }
+            }
+        }
         if want == cur || (want == 0 && self.sheet.as_ref().map_or(false, |s| !s.min && s.dragging())) {
             return;
         }
@@ -637,7 +671,7 @@ impl Stage {
         }
         let at = if want == 1 {
             let f = self.fit_target(w);
-            self.balls_frame(w).unwrap_or((f.0, f.1, f.2))
+            self.balls_frame(w).or_else(|| self.deck_frame(w)).unwrap_or((f.0, f.1, f.2))
         } else {
             self.room_target(w)
         };
@@ -654,6 +688,19 @@ impl Stage {
         let (t, b) = self.free_area();
         let z = (self.cw.min(b - t) * 0.86 / p.w).min(4.0);
         Some((p.x, p.y - ((t + b) / 2.0 - self.ch / 2.0) / z, z))
+    }
+    /// The deck whose sheet is up, filling the space above the sheet with its cue circles round it: the record is
+    /// the instrument, and the sheet's strips read what it plays.
+    fn deck_frame(&self, w: &World) -> Option<(f64, f64, f64)> {
+        if self.sheet.as_ref()?.kind != sheet::SheetKind::Deck {
+            return None;
+        }
+        let Some(Sel::Cog(id)) = self.sel else { return None };
+        let c = w.cog(id)?;
+        let (t, b) = self.free_area();
+        let room = self.cw.min(b - t) / 2.0 - deck::CUE_OUT - deck::CUE_R - 6.0;
+        let z = (room / c.radius()).clamp(ZMIN, 4.0);
+        Some((c.x, c.y - ((t + b) / 2.0 - self.ch / 2.0) / z, z))
     }
     /// No part of the machine is in the free area: the fit button lights.
     pub(crate) fn machine_lost(&self, w: &World) -> bool {
@@ -1159,6 +1206,10 @@ fn voice_sig(w: &World) -> u64 {
 }
 fn s_not_dragged(s: &sheet::Sheet) -> bool {
     !s.dragging()
+}
+/// Two views the same, near enough not to fly between.
+fn same_view_at(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    (a.0 - b.0).abs() * b.2 < 0.5 && (a.1 - b.1).abs() * b.2 < 0.5 && (a.2 / b.2 - 1.0).abs() < 1e-3
 }
 fn same_view(w: &World, at: (f64, f64, f64)) -> bool {
     (w.view.x - at.0).abs() * w.s.zoom < 0.5 && (w.view.y - at.1).abs() * w.s.zoom < 0.5 && (w.s.zoom / at.2 - 1.0).abs() < 1e-3

@@ -2,7 +2,7 @@
 //! to a PNG. For looking at the stage without a phone.
 //!
 //! cargo run -p cogs-app --example snapshot -- [--world PATH] [--out PNG] [--size 1080x2340] [--ppp 3] [--t SECS]
-//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
+//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
 
 use cogs::stage::{Sel, Stage, StageIo};
@@ -53,7 +53,24 @@ fn main() {
     let mut painter = egui_glow::Painter::new(gl.clone(), "", None, false).expect("painter");
 
     // the world, run to t
-    let text = std::fs::read_to_string(&world_path).expect("world");
+    let mut text = std::fs::read_to_string(&world_path).expect("world");
+    // --deck: the disc under the first reader made a deck disc with a made-up beat loaded (deck_beat), selected, its
+    // sheet open
+    let deck = args.iter().any(|a| a == "--deck");
+    let mut deck_id = None;
+    if deck {
+        let mut j: serde_json::Value = serde_json::from_str(&text).expect("world json");
+        let probe = cogs_sim::World::from_str(&text).expect("load");
+        let on = probe.readers.first().and_then(|r| r.on).expect("a reader on a disc");
+        // flipped where the disc turns backwards, so the loop plays forwards
+        let flip = probe.cog(on).map_or(false, |c| c.w < 0.0);
+        for c in j["cogs"].as_array_mut().unwrap() { if c["id"].as_u64() == Some(on as u64) {
+            c["track"]["dots"] = serde_json::json!([]);
+            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3,"flip":flip});
+        } }
+        text = j.to_string();
+        deck_id = Some(on);
+    }
     let mut w = cogs_sim::World::from_str(&text).expect("load");
     w.set_paused(false);
     let mut t = 0.0;
@@ -116,6 +133,15 @@ fn main() {
         });
     }
 
+    if let Some(id) = deck_id {
+        let s = deck_beat();
+        let mut lib = cogs::stage::deck::SampleLib { folder: Some("Samples".into()), can_pick: true, ..Default::default() };
+        lib.files = ["beat.wav", "amen break.flac", "pad in C.wav", "vocal chop 3.opus", "bass loop 120.m4a"].map(String::from).to_vec();
+        lib.peaks.insert("beat.wav".into(), cogs::stage::deck::Peaks::of(&s));
+        stage.lib = Arc::new(lib);
+        if stage.sel.is_none() { stage.sel = Some(Sel::Cog(id)) }
+        stage.open_deck(&w);
+    }
     match arg(&args, "--open") {
         Some("notes") => stage.open_notes(&w),
         Some("panel") => stage.toggle_panel(),
@@ -327,4 +353,25 @@ fn main() {
     painter.destroy();
     eprintln!("wrote {out}: {} parts, zoom {:.3}, sel {:?}, group {}, undo {}, view {:.0},{:.0}, pins {}, hint {:?}", w.cogs.len() + w.pads.len() + w.readers.len(), w.s.zoom, stage.sel, stage.group.len(), stage.edits.can_undo(), w.view.x, w.view.y,
         w.cogs.iter().filter_map(|c| c.track.as_ref()).map(|t| t.dots.len()).sum::<usize>(), stage.hint());
+}
+
+/// A made-up beat for --deck: 8 s at 120 bpm, a kick on each beat, a snare on two and four, hats between, a bass line.
+fn deck_beat() -> cogs_dsp::Sample {
+    let sr = 44100.0;
+    let n = (8.0 * sr) as usize;
+    let mut seed = 1u32;
+    let mut noise = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0 };
+    let l: Vec<f32> = (0..n).map(|i| {
+        let t = i as f64 / sr;
+        let (b, u) = ((t / 0.5).floor() as i64, t % 0.5);
+        let kick = (std::f64::consts::TAU * (50.0 + 90.0 * (-u * 30.0).exp()) * u).sin() * (-u * 9.0).exp();
+        let nz = noise();
+        let snare = if b % 2 == 1 { nz * (-u * 18.0).exp() * 0.6 } else { 0.0 };
+        let h = (t - 0.25) % 0.5;
+        let hat = if t >= 0.25 { nz * (-h * 60.0).exp() * 0.25 } else { 0.0 };
+        let bass = (std::f64::consts::TAU * [55.0, 55.0, 65.4, 49.0][(b / 4 % 4) as usize] * t).sin() * 0.2 * (1.0 - (u * 1.6).min(1.0));
+        let swell = 0.6 + 0.4 * (t / 8.0 * std::f64::consts::PI).sin();
+        ((kick * 0.8 + snare + hat + bass) * swell) as f32
+    }).collect();
+    cogs_dsp::Sample { r: l.clone(), l, sr }
 }
