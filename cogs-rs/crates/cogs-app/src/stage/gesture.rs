@@ -220,6 +220,10 @@ impl Stage {
         }
         self.fingers.insert(id, Finger { pos: s, touch });
         self.down_t = self.now;
+        if self.fingers.len() == 1 {
+            self.bin_hot = false;
+            self.bin_live = false;
+        }
         self.fly = None;
         if self.fingers.len() >= 2 {
             if self.grip.is_some() {
@@ -272,7 +276,10 @@ impl Stage {
         }
         a.moved = true;
         let mut g = std::mem::replace(&mut a.g, Gesture::Glyph);
+        let was = self.bin_hot;
+        self.bin_hot = false;
         self.g_move(w, &mut g, s);
+        self.bin_check(w, &g, s);
         // the readout follows the gesture, from when its value first differs from the press. These have no value to
         // compare: moving at all is the news.
         let text = self.readout_of(w, &g);
@@ -286,6 +293,7 @@ impl Stage {
         if let (true, Some(t)) = (speak, text) {
             self.say(t, true);
         }
+        self.bin_hint(was);
     }
     fn up(&mut self, w: &mut World, id: u64, s: (f64, f64), cancel: bool) {
         if self.hands.contains_key(&id) {
@@ -339,7 +347,15 @@ impl Stage {
             return;
         }
         if a.moved || self.now - a.t0 > 0.45 {
+            let binned = std::mem::take(&mut self.bin_hot) && a.moved;
+            let carry = matches!(g, Gesture::Carry { .. } | Gesture::Shelf { .. });
+            // a carry hears of the bin itself, at its lift
+            self.bin_hot = binned && carry;
             self.g_up(w, &mut g, s);
+            self.bin_hot = false;
+            if binned && !carry {
+                self.say("deleted".into(), false);
+            }
             return;
         }
         let o = g.owner();
@@ -359,6 +375,7 @@ impl Stage {
             }
         }
         self.scrap = false;
+        self.bin_hot = false;
         self.crank = None;
         self.carrying = false;
         self.carry_ghost = None;
@@ -403,7 +420,9 @@ impl Stage {
     fn move_grip(&mut self, w: &mut World) {
         let Some(mut g) = self.grip.take() else { return };
         let (mid, d) = self.grip_now(&g);
-        self.scrap = self.off_stage(mid);
+        let was = self.bin_hot;
+        self.bin_hot = false;
+        self.scrap = self.scrap_at(mid);
         let spread = d - g.d0;
         let k = 1.0 + spread.signum() * (spread.abs() - SPREAD_DEAD).max(0.0) / g.d0;
         let m = ((mid.0 - g.mid0.0) / w.s.zoom, (mid.1 - g.mid0.1) / w.s.zoom);
@@ -414,6 +433,10 @@ impl Stage {
             self.say(text, true);
         }
         self.grip = Some(g);
+        if !self.near_bin(mid) {
+            self.bin_live = true;
+        }
+        self.bin_hint(was);
     }
 
     // ---------- what a press begins ----------
@@ -658,7 +681,7 @@ impl Stage {
             }
             Gesture::Marquee { a } => self.marquee = Some((*a, q)),
             Gesture::Group { p0, start, cogs, last } => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 let (dx, dy) = if self.scrap {
                     (q.0 - p0.0, q.1 - p0.1)
                 } else {
@@ -743,14 +766,14 @@ impl Stage {
                 }
             }
             Gesture::Cam(id) => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 if let Some(m) = w.cams.iter_mut().find(|m| m.id == *id) {
                     let c = &w.cogs[m.cog_ix];
                     m.ang = (q.1 - c.y).atan2(q.0 - c.x);
                 }
             }
             Gesture::Probe(id) => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 if !self.scrap {
                     if let Some(i) = idx(&w.probes, |p| p.id == *id) {
                         w.probe_attach(i, q.0, q.1, w.s.zoom, true);
@@ -767,11 +790,11 @@ impl Stage {
                     }
                 }
                 if !*edge {
-                    self.scrap = self.off_stage(s);
+                    self.scrap = self.scrap_at(s);
                 }
             }
             Gesture::Arm { id, shaft } => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 let Some(ai) = idx(&w.arms, |a| a.id == *id) else { return };
                 let ci = w.arms[ai].cog_ix;
                 let (cx, cy) = (w.cogs[ci].x, w.cogs[ci].y);
@@ -787,7 +810,7 @@ impl Stage {
             }
             Gesture::Pad { id, off, rim } => {
                 if !*rim {
-                    self.scrap = self.off_stage(s);
+                    self.scrap = self.scrap_at(s);
                 }
                 if let Some(o) = w.pads.iter_mut().find(|o| o.id == *id) {
                     if *rim {
@@ -801,7 +824,7 @@ impl Stage {
             Gesture::Span { reader, id, p0, k, end, note, turn } => {
                 let (dx, dy) = (q.0 - p0.0, q.1 - p0.1);
                 if *end == 0 {
-                    self.scrap = self.off_stage(s);
+                    self.scrap = self.scrap_at(s);
                 }
                 if *reader {
                     let Some(ri) = idx(&w.readers, |r| r.id == *id) else { return };
@@ -872,9 +895,9 @@ impl Stage {
                     }
                 }
             }
-            Gesture::Belt(_) | Gesture::ArmBody(_) => self.scrap = self.off_stage(s),
+            Gesture::Belt(_) | Gesture::ArmBody(_) => self.scrap = self.scrap_at(s),
             Gesture::Cog { p0, start, last, id } => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 let (dx, dy) = (q.0 - p0.0, q.1 - p0.1);
                 let ms: Vec<(usize, f64, f64)> = start.iter().filter_map(|c| w.cog_ix(c.0).map(|i| (i, c.1, c.2))).collect();
                 if self.scrap {
@@ -973,7 +996,7 @@ impl Stage {
                 self.put_pin(w, ci, cell, paint);
             }
             Gesture::PitBox { id, at } => {
-                self.scrap = self.off_stage(s);
+                self.scrap = self.scrap_at(s);
                 if let Some(p) = w.pits.iter_mut().find(|p| p.id == *id) {
                     p.shift(q.0 - at.0, q.1 - at.1);
                 }
@@ -1455,8 +1478,9 @@ impl Stage {
     // ---------- carrying a part in ----------
     fn carry_move(&mut self, w: &mut World, kind: &mut &'static str, made: &mut Option<PartRef>, belt_a: &mut Option<u32>, s: (f64, f64)) {
         let p = self.to_world(w, s);
+        self.bin_hot |= self.bin_live && self.near_bin(s);
         if *kind == "belt" {
-            let c = if self.off_stage(s) { None } else { w.pick_cog(p.0, p.1, false, 0.0) };
+            let c = if self.off_stage(s) || self.bin_hot { None } else { w.pick_cog(p.0, p.1, false, 0.0) };
             if belt_a.is_none() {
                 if let Some(c) = c {
                     *belt_a = Some(w.cogs[c].id);
@@ -1607,6 +1631,19 @@ impl Stage {
         self.carry_ghost = None;
         self.band = None;
         self.armed = None;
+        // let go over the bin: the placement is called off, and nothing is added
+        let binned = std::mem::take(&mut self.bin_hot);
+        if binned {
+            if let Some(m) = made.take() {
+                if exists(w, sel_of(m)) {
+                    w.remove(m);
+                    w.solve();
+                }
+            }
+            self.buzz(12);
+            self.say("placement cancelled".into(), false);
+            return;
+        }
         if *kind == "belt" {
             let p = self.to_world(w, s);
             let b = if self.off_stage(s) { None } else { w.pick_cog(p.0, p.1, false, 0.0).map(|c| w.cogs[c].id) };

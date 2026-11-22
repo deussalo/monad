@@ -98,15 +98,18 @@ impl Stage {
         }
         let clip = self.shelf_top() - 102.0;
         let mut x = 8.0;
-        if !self.group.is_empty() || matches!(self.sel, Some(s) if !matches!(s, Sel::Dot { .. })) {
+        // the bin takes their corner while a part is dragged
+        let bin = self.bin_shown();
+        if bin {
+        } else if !self.group.is_empty() || matches!(self.sel, Some(s) if !matches!(s, Sel::Dot { .. })) {
             out.push((Btn::Copy, r(x, clip, 44.0)));
             x += 52.0;
         }
-        if self.clip.is_some() {
+        if self.clip.is_some() && !bin {
             out.push((Btn::Paste, r(x, clip, 44.0)));
             x += 52.0;
         }
-        if self.sel.is_some() || !self.group.is_empty() {
+        if (self.sel.is_some() || !self.group.is_empty()) && !bin {
             out.push((Btn::Delete, r(x, clip, 44.0)));
         }
         let label = self.io.midi_label.unwrap_or("MIDI");
@@ -216,6 +219,7 @@ impl Stage {
         self.draw_shelf(p);
         self.draw_glyph(p, w);
         self.draw_buttons(p, w);
+        self.draw_bin(p);
     }
     fn draw_shelf(&mut self, p: &egui::Painter) {
         let top = self.shelf_top();
@@ -237,7 +241,7 @@ impl Stage {
                 p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal().hot), egui::StrokeKind::Inside);
             }
         }
-        if self.scrap {
+        if self.scrap && !self.bin_hot {
             // the tray dims, and pulses red: letting go here deletes
             p.rect_filled(r, 0.0, alpha(pal().bg, 0.65));
             let a = 0.2 + 0.08 * (self.now * 1000.0 / 90.0).sin();

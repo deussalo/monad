@@ -2,7 +2,7 @@
 //! to a PNG. For looking at the stage without a phone.
 //!
 //! cargo run -p cogs-app --example snapshot -- [--world PATH] [--out PNG] [--size 1080x2340] [--ppp 3] [--t SECS]
-//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--theme NAME] [--open panel|notes] [--editor TAB] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
+//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--theme NAME] [--open panel|notes] [--editor TAB] [--pads] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
 
 use cogs::stage::{Sel, Stage, StageIo};
@@ -327,6 +327,12 @@ fn main() {
     }
     if show_cogs {
         cogs_now(&w, "after ");
+    }
+    // --pads: where every pad stands after the script
+    if args.iter().any(|a| a == "--pads") {
+        for o in &w.pads {
+            eprintln!("pad {:>2}: at {:.1},{:.1}", o.id, o.x, o.y);
+        }
     }
     if let Some(r) = &stage.roll {
         eprintln!("roll: zoom across {:.3}, down {:.3}, scroll {:.0},{:.0}", r.zx, r.zy, r.sx, r.sy);
