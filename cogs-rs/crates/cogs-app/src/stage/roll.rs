@@ -938,7 +938,7 @@ impl Roll {
         let gh = g.grid_h();
         let grid = Rect::from_min_size(r.min, vec2(r.width(), gh as f32));
         let p = base.with_clip_rect(grid);
-        p.rect_filled(Rect::from_min_size(r.min, r.size()), 0.0, BG);
+        p.rect_filled(Rect::from_min_size(r.min, r.size()), 0.0, pal().bg);
         let gw = g.cw * g.div;
         let rh = g.row;
         let ox = r.min.x as f64 + LABEL - self.sx;
@@ -948,12 +948,12 @@ impl Roll {
         for row in 0..rings {
             let note = t.ring_note((rings - 1 - row) as i64) as i64;
             if note.rem_euclid(12) == (t.base() as i64).rem_euclid(12) {
-                p.rect_filled(Rect::from_min_max(xy(ox, oy + row as f64 * rh), xy(ox + gw, oy + (row + 1) as f64 * rh)), 0.0, PAD);
+                p.rect_filled(Rect::from_min_max(xy(ox, oy + row as f64 * rh), xy(ox + gw, oy + (row + 1) as f64 * rh)), 0.0, pal().pad);
             }
         }
         for k in 0..=(g.div as usize) {
             let x = (ox + k as f64 * g.cw).floor() + 0.5;
-            p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, if k % 4 != 0 { FAINT } else { DIM }));
+            p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, if k % 4 != 0 { pal().faint } else { pal().dim }));
         }
         // snap lines: whole snaps mark their multiples, a snap off the step grid dashes them
         let sg = self.snap_of(w, c);
@@ -968,15 +968,15 @@ impl Roll {
                 }
                 let x = (ox + pp * g.cw).round() + 0.5;
                 if whole {
-                    p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, DIM));
+                    p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, pal().dim));
                 } else {
-                    p.extend(egui::Shape::dashed_line(&[xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, FAINT), 2.0, 3.0));
+                    p.extend(egui::Shape::dashed_line(&[xy(x, oy), xy(x, oy + g.h())], Stroke::new(1.0, pal().faint), 2.0, 3.0));
                 }
             }
         }
         for rr in 0..=rings {
             let y = oy + rr as f64 * rh + 0.5;
-            p.line_segment([xy(ox, y), xy(ox + gw, y)], Stroke::new(1.0, FAINT));
+            p.line_segment([xy(ox, y), xy(ox + gw, y)], Stroke::new(1.0, pal().faint));
         }
         // notes, longest first so a shorter one over a longer is on top
         let mut order: Vec<usize> = (0..t.dots.len()).collect();
@@ -995,7 +995,7 @@ impl Roll {
             let px = ox + Roll::roll_u(c, d.a) * gw + 1.5;
             let on = self.sel.contains(&i);
             let wd = (d.len * g.cw - 3.0).max(2.0);
-            let base_col = if on { SEL } else { lerp_col(super::pen::RAISE, FG, d.v as f32) };
+            let base_col = if on { pal().sel } else { lerp_col(pal().raise, pal().fg, d.v as f32) };
             let col = pen.hot(d.flash, base_col);
             let fill = if d.p < 1.0 { alpha(col, (0.25 + 0.5 * d.p) as f32) } else { col };
             let right = ox + gw;
@@ -1012,11 +1012,11 @@ impl Roll {
                 }
             }
             if d.p < 1.0 && wd >= 30.0 && hgt >= 16.0 {
-                p.text(xy(px + wd.min(right - px) / 2.0, top + hgt / 2.0), Align2::CENTER_CENTER, format!("{}%", (d.p * 100.0).round()), FontId::proportional(11.0), FG);
+                p.text(xy(px + wd.min(right - px) / 2.0, top + hgt / 2.0), Align2::CENTER_CENTER, format!("{}%", (d.p * 100.0).round()), FontId::proportional(11.0), pal().fg);
             }
             if on {
                 let y0 = oy + (rings as f64 - 1.0 - d.ring) * rh + 1.5;
-                p.rect_stroke(Rect::from_min_max(xy(px - 1.0, y0), xy(px + wd.min(right - px) + 1.0, y0 + rh - 3.0)), 3.0, Stroke::new(1.0, SEL), egui::StrokeKind::Inside);
+                p.rect_stroke(Rect::from_min_max(xy(px - 1.0, y0), xy(px + wd.min(right - px) + 1.0, y0 + rh - 3.0)), 3.0, Stroke::new(1.0, pal().sel), egui::StrokeKind::Inside);
                 // the length grip: a tab on its right end
                 let ex = ox + Roll::end(c, d) * g.cw;
                 let tw = (g.cw * 0.35).round().clamp(4.0, 12.0);
@@ -1024,10 +1024,10 @@ impl Roll {
                 let ty = oy + (rings as f64 - 1.0 - d.ring) * rh + (rh - th) / 2.0;
                 let x0 = (ex - 2.0).round();
                 let held = self.grabbed == Some(i);
-                p.rect_filled(Rect::from_min_size(xy(x0, ty), vec2(tw as f32, th as f32)), (tw / 2.0).min(3.0) as f32, if held { HOT } else { SEL });
+                p.rect_filled(Rect::from_min_size(xy(x0, ty), vec2(tw as f32, th as f32)), (tw / 2.0).min(3.0) as f32, if held { pal().hot } else { pal().sel });
                 if tw >= 8.0 && th >= 12.0 {
                     for k in [-1.0, 1.0] {
-                        p.rect_filled(Rect::from_min_size(xy(x0 + tw / 2.0 + k * 1.5 - 0.5, ty + th * 0.3), vec2(1.0, (th * 0.4) as f32)), 0.0, BG);
+                        p.rect_filled(Rect::from_min_size(xy(x0 + tw / 2.0 + k * 1.5 - 0.5, ty + th * 0.3), vec2(1.0, (th * 0.4) as f32)), 0.0, pal().bg);
                     }
                 }
             }
@@ -1038,30 +1038,30 @@ impl Roll {
             for j in 0..n {
                 if k > 0 && ((j + rot) * k).rem_euclid(n.max(1)) < k {
                     let x = ox + j as f64 * g.cw;
-                    p.rect_stroke(Rect::from_min_max(xy(x + 2.0, y + 2.0), xy(x + g.cw - 2.0, y + rh - 2.0)), 3.0, Stroke::new(1.5, alpha(HOT, 0.8)), egui::StrokeKind::Inside);
+                    p.rect_stroke(Rect::from_min_max(xy(x + 2.0, y + 2.0), xy(x + g.cw - 2.0, y + rh - 2.0)), 3.0, Stroke::new(1.5, alpha(pal().hot, 0.8)), egui::StrokeKind::Inside);
                 }
             }
         }
         for (ri, u) in Roll::playheads(w, ci) {
             let x = ox + u * gw;
-            p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(2.0, pen.hot(w.readers[ri].flash, READ)));
+            p.line_segment([xy(x, oy), xy(x, oy + g.h())], Stroke::new(2.0, pen.hot(w.readers[ri].flash, pal().read)));
         }
         if let Some((x0, y0, x1, y1)) = self.marquee {
             let rr = Rect::from_two_pos(xy(ox + x0 * g.cw + 0.5, oy + y0 * rh + 0.5), xy(ox + x1 * g.cw + 0.5, oy + y1 * rh + 0.5));
             let pts = [rr.left_top(), rr.right_top(), rr.right_bottom(), rr.left_bottom(), rr.left_top()];
-            p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, SEL), 5.0, 4.0));
+            p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, pal().sel), 5.0, 4.0));
         }
         // the keys, fixed at the left
         let keys = Rect::from_min_size(r.min, vec2(LABEL as f32, gh as f32));
         let kp = p.with_clip_rect(keys);
-        kp.rect_filled(keys, 0.0, BG);
+        kp.rect_filled(keys, 0.0, pal().bg);
         for row in 0..rings {
             let note = t.ring_note((rings - 1 - row) as i64) as i64;
             let y = oy + row as f64 * rh;
             let black = [1, 3, 6, 8, 10].contains(&note.rem_euclid(12));
-            kp.rect_filled(Rect::from_min_size(xy(r.min.x as f64, y), vec2(LABEL as f32, rh as f32)), 0.0, if black { BG } else { PAD });
-            kp.text(xy(r.min.x as f64 + 5.0, y + rh / 2.0), Align2::LEFT_CENTER, note_name(note), FontId::proportional(12.0), if black { super::pen::CAPTION } else { FG });
-            kp.rect_filled(Rect::from_min_size(xy(r.min.x as f64, y + rh - 1.0), vec2(LABEL as f32, 1.0)), 0.0, FAINT);
+            kp.rect_filled(Rect::from_min_size(xy(r.min.x as f64, y), vec2(LABEL as f32, rh as f32)), 0.0, if black { pal().bg } else { pal().pad });
+            kp.text(xy(r.min.x as f64 + 5.0, y + rh / 2.0), Align2::LEFT_CENTER, note_name(note), FontId::proportional(12.0), if black { pal().caption } else { pal().fg });
+            kp.rect_filled(Rect::from_min_size(xy(r.min.x as f64, y + rh - 1.0), vec2(LABEL as f32, 1.0)), 0.0, pal().faint);
         }
         let _ = now;
         // the whole disc at a glance when the strip is wider than the box: what is in view, and the readers
@@ -1069,12 +1069,12 @@ impl Roll {
             let x0 = r.min.x as f64 + LABEL;
             let bw = r.width() as f64 - LABEL;
             let band = Rect::from_min_size(xy(x0, r.min.y as f64), vec2(bw as f32, 5.0));
-            p.rect_filled(band, 0.0, alpha(BG, 0.9));
+            p.rect_filled(band, 0.0, alpha(pal().bg, 0.9));
             let (u0, u1) = (self.sx / gw, ((self.sx + bw) / gw).min(1.0));
-            p.rect_filled(Rect::from_min_max(xy(x0 + u0 * bw, r.min.y as f64 + 1.0), xy(x0 + u1 * bw, r.min.y as f64 + 4.0)), 1.0, DIM);
+            p.rect_filled(Rect::from_min_max(xy(x0 + u0 * bw, r.min.y as f64 + 1.0), xy(x0 + u1 * bw, r.min.y as f64 + 4.0)), 1.0, pal().dim);
             for (_, u) in Roll::playheads(w, ci) {
                 let x = x0 + u * bw;
-                p.line_segment([xy(x, r.min.y as f64), xy(x, r.min.y as f64 + 5.0)], Stroke::new(2.0, READ));
+                p.line_segment([xy(x, r.min.y as f64), xy(x, r.min.y as f64 + 5.0)], Stroke::new(2.0, pal().read));
             }
         }
         if g.lane {
@@ -1084,22 +1084,22 @@ impl Roll {
         let ly = r.max.y as f64 - LEGEND_H / 2.0;
         let lx = r.min.x as f64 + 8.0;
         let font = FontId::proportional(11.0);
-        let cap = super::pen::CAPTION;
+        let cap = pal().caption;
         let mut x = lx;
         for (sw, word) in [(0u8, "velocity: brightness"), (1, "chance: dashed"), (2, "sounding: gold")] {
             let s = Rect::from_center_size(xy(x + 6.0, ly), vec2(12.0, 9.0));
             match sw {
                 0 => {
-                    base.rect_filled(Rect::from_min_max(s.min, pos2(s.center().x, s.max.y)), 2.0, super::pen::DIM);
-                    base.rect_filled(Rect::from_min_max(pos2(s.center().x, s.min.y), s.max), 2.0, FG);
+                    base.rect_filled(Rect::from_min_max(s.min, pos2(s.center().x, s.max.y)), 2.0, pal().dim);
+                    base.rect_filled(Rect::from_min_max(pos2(s.center().x, s.min.y), s.max), 2.0, pal().fg);
                 }
                 1 => {
-                    base.rect_filled(s, 2.0, alpha(FG, 0.4));
+                    base.rect_filled(s, 2.0, alpha(pal().fg, 0.4));
                     let pts = [s.left_top(), s.right_top(), s.right_bottom(), s.left_bottom(), s.left_top()];
-                    base.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, FG), 2.0, 2.0));
+                    base.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, pal().fg), 2.0, 2.0));
                 }
                 _ => {
-                    base.rect_filled(s, 2.0, HOT);
+                    base.rect_filled(s, 2.0, pal().hot);
                 }
             }
             let gal = base.layout_no_wrap(word.to_string(), font.clone(), cap);
@@ -1114,13 +1114,13 @@ impl Roll {
         let top = r.min.y as f64 + g.grid_h();
         let lane = Rect::from_min_max(pos2(r.min.x, top as f32), pos2(r.max.x, (top + LANE_H) as f32));
         let p = p.with_clip_rect(lane);
-        p.rect_filled(lane, 0.0, BG);
-        p.line_segment([lane.left_top(), lane.right_top()], Stroke::new(1.0, LINE));
+        p.rect_filled(lane, 0.0, pal().bg);
+        p.line_segment([lane.left_top(), lane.right_top()], Stroke::new(1.0, pal().line));
         let ox = r.min.x as f64 + LABEL - self.sx;
         let xy = |x: f64, y: f64| pos2(x as f32, y as f32);
         for k in 0..=(g.div as usize) {
             let x = (ox + k as f64 * g.cw).floor() + 0.5;
-            p.line_segment([xy(x, top), xy(x, top + LANE_H)], Stroke::new(1.0, if k % 4 != 0 { FAINT } else { DIM }));
+            p.line_segment([xy(x, top), xy(x, top + LANE_H)], Stroke::new(1.0, if k % 4 != 0 { pal().faint } else { pal().dim }));
         }
         let bw = (g.cw * 0.3).round().clamp(3.0, 10.0);
         let some = !self.sel.is_empty();
@@ -1131,13 +1131,13 @@ impl Roll {
             let on = self.sel.contains(&i);
             let h = (d.v * (LANE_H - 8.0)).max(2.0);
             let bx = ox + Roll::pos(c, d) * g.cw + (g.cw.min(d.len * g.cw) - bw) / 2.0;
-            let col = alpha(if on { SEL } else { FG }, if some && !on { 0.4 } else { 1.0 });
+            let col = alpha(if on { pal().sel } else { pal().fg }, if some && !on { 0.4 } else { 1.0 });
             p.rect_filled(Rect::from_min_size(xy(bx, top + LANE_H - 4.0 - h), vec2(bw as f32, h as f32)), 0.0, col);
             p.rect_filled(Rect::from_min_size(xy(bx - 2.0, top + LANE_H - 4.0 - h), vec2((bw + 4.0) as f32, 2.0)), 0.0, col);
         }
         let tag = Rect::from_min_size(lane.min, vec2(LABEL as f32, LANE_H as f32));
-        p.rect_filled(tag, 0.0, BG);
-        p.text(tag.center(), Align2::CENTER_CENTER, "vel", FontId::proportional(11.0), DIM);
+        p.rect_filled(tag, 0.0, pal().bg);
+        p.text(tag.center(), Align2::CENTER_CENTER, "vel", FontId::proportional(11.0), pal().dim);
     }
 }
 

@@ -142,6 +142,9 @@ struct Smooth { level: f32, bands: [f32; BANDS], target: Tap, seen: f64 }
 /// The stage's glow: fed spectra, it keeps each part's smoothed analyser and paints the layer.
 pub struct GlowLayer {
     pub params: GlowParams,
+    /// Take the palette from the app's theme whenever it changes (off: the palette is set by hand, as glow_film's
+    /// --theme and --glow do).
+    pub follow_theme: bool,
     /// Seconds the analyses are held before they show: how far the audio runs ahead of the speaker, so the light
     /// lands with the sound.
     pub delay: f64,
@@ -157,7 +160,7 @@ pub struct GlowLayer {
 impl Default for GlowLayer { fn default() -> Self { GlowLayer::new() } }
 
 impl GlowLayer {
-    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), delay: 0., held: Default::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
+    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), follow_theme: true, delay: 0., held: Default::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
     pub fn shaders(&self) -> &Shaders { &self.shaders }
     /// New shaders: compiled on the next paint.
     pub fn set_shaders(&mut self, s: Shaders) { self.shaders = Arc::new(s) }

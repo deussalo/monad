@@ -82,6 +82,7 @@ fn main() {
     if let Some(d) = arg(&args, "--glow") {
         if let Ok(j) = std::fs::read_to_string(format!("{d}/params.json")) {
             stage.glow.params.merge_json(&serde_json::from_str(&j).expect("params.json is not JSON"));
+            stage.glow.follow_theme = false;
         }
         let mut s = stage.glow.shaders().clone();
         for (f, dst) in [("emit.frag", &mut s.emit), ("blur.frag", &mut s.blur), ("comp.frag", &mut s.comp)] {
@@ -91,7 +92,7 @@ fn main() {
         eprintln!("glow from {d}: {}", stage.glow.params.to_json());
     }
     if args.iter().any(|a| a == "--no-glow") { stage.glow.params.on = false }
-    if let Some(th) = arg(&args, "--theme") { stage.glow.params.theme(th) }
+    if let Some(th) = arg(&args, "--theme") { stage.glow.params.theme(th); stage.glow.follow_theme = false }
     let ctx = egui::Context::default();
     let n_frames = (secs * fps) as usize;
     let mut buf = vec![0u8; (pw * ph * 4) as usize];

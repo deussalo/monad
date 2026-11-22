@@ -5,6 +5,7 @@
 //!
 //! The editor works on its own copy of the patch and only takes the world's lock to read a changed voice and to
 //! write an edit back (the voice's `ver` bumps, so the sync thread recompiles the patch for the audio thread).
+use crate::stage::pen::pal;
 use crate::play::wave_patch;
 use cogs_dsp::params::*;
 use cogs_dsp::table::wave_spectra;
@@ -20,27 +21,17 @@ use std::path::PathBuf;
 const TABS: [&str; 9] = ["MAIN", "A", "B", "C", "VOICE", "MOD", "FX", "MATRIX", "PATCH"];
 const QUICK: [&str; 6] = ["osc1.cut", "osc1.res", "osc1.a", "osc1.r", "osc1.detune", "vol"];
 const DIAL_MAX: usize = 8;
-const HOT: Color32 = crate::stage::pen::ORANGE;
-const SEL: Color32 = crate::stage::pen::BLUE;
-const LINE: Color32 = crate::stage::pen::RAISE;
-const FG: Color32 = Color32::from_rgb(0xe5, 0xe9, 0xf0); // nord5
-const DIM: Color32 = crate::stage::pen::CAPTION;
-const BG: Color32 = crate::stage::pen::BG;
-const CARD: Color32 = crate::stage::pen::PAD;
-const WELL: Color32 = crate::stage::pen::LINE;
-const ENVC: Color32 = crate::stage::pen::GREEN;
-const ODD: Color32 = crate::stage::pen::PURPLE;
 const TAB_NAMES: [&str; 9] = ["Main", "A", "B", "C", "Global", "Mod", "FX", "Matrix", "Patch"];
 /// A source's colour by kind: envelopes green, LFOs blue, macros orange, the rest violet.
 fn src_col(s: u8) -> Color32 {
     let s = s as usize;
-    if s < SRC_LFO0 { ENVC } else if s < SRC_MAC0 { SEL } else if s < SRC_VEL { HOT } else { ODD }
+    if s < SRC_LFO0 { pal().green } else if s < SRC_MAC0 { pal().blue } else if s < SRC_VEL { pal().orange } else { pal().purple }
 }
 /// A rounded panel holding one group of controls, its title small and dim.
 pub(crate) fn card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(CARD).corner_radius(10.).inner_margin(10.).show(ui, |ui| {
+    egui::Frame::new().fill(pal().pad).corner_radius(10.).inner_margin(10.).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if !title.is_empty() { ui.label(egui::RichText::new(title.to_uppercase()).size(10.5).color(DIM)); }
+        if !title.is_empty() { ui.label(egui::RichText::new(title.to_uppercase()).size(10.5).color(pal().caption)); }
         add(ui);
     });
 }
@@ -81,29 +72,26 @@ pub(crate) fn knob_face(p: &egui::Painter, rect: Rect, k: KnobFace, inner: impl 
     let c = pos2(rect.center().x, rect.top() + 27.);
     let (a0, sw) = (PI * 0.75, PI * 1.5);
     let n = k.n.clamp(0., 1.);
-    p.circle_filled(c, 17., WELL);
+    p.circle_filled(c, 17., pal().line);
     if let Some(ring) = k.ring { p.circle_stroke(c, 26., Stroke::new(1., ring.gamma_multiply(0.35))); }
-    if k.pressed { p.circle_filled(c, 17., crate::stage::pen::RAISE); }
-    p.add(Shape::line(arc(c, 22., a0, a0 + sw), Stroke::new(4., LINE)));
+    if k.pressed { p.circle_filled(c, 17., pal().raise); }
+    p.add(Shape::line(arc(c, 22., a0, a0 + sw), Stroke::new(4., pal().raise)));
     for &t in k.ticks {
         let a = a0 + sw * t;
-        p.line_segment([c + vec2(a.cos(), a.sin()) * 25.5, c + vec2(a.cos(), a.sin()) * 28.5], Stroke::new(1.5, DIM));
+        p.line_segment([c + vec2(a.cos(), a.sin()) * 25.5, c + vec2(a.cos(), a.sin()) * 28.5], Stroke::new(1.5, pal().caption));
     }
     let z = k.zero.clamp(0., 1.);
-    p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., HOT)));
+    p.add(Shape::line(arc(c, 22., a0 + sw * z.min(n), a0 + sw * z.max(n) + 0.001), Stroke::new(4., pal().orange)));
     inner(p, c);
     if let Some(x) = k.live {
         let a = a0 + sw * x.clamp(0., 1.);
-        p.circle_filled(c + vec2(a.cos(), a.sin()) * 22., 3.5, SEL);
+        p.circle_filled(c + vec2(a.cos(), a.sin()) * 22., 3.5, pal().blue);
     }
     let a = a0 + sw * n;
-    p.line_segment([c + vec2(a.cos(), a.sin()) * 6., c + vec2(a.cos(), a.sin()) * 15.], Stroke::new(2.5, FG));
+    p.line_segment([c + vec2(a.cos(), a.sin()) * 6., c + vec2(a.cos(), a.sin()) * 15.], Stroke::new(2.5, pal().bright));
     p.text(pos2(rect.center().x, rect.top() + 58.), Align2::CENTER_CENTER, k.label, FontId::proportional(10.5), k.label_col);
     p.text(pos2(rect.center().x, rect.top() + k.value_y), Align2::CENTER_CENTER, k.value, FontId::proportional(11.), k.value_col);
 }
-/// The editor's caption colour and value colour, for a knob drawn outside it.
-pub(crate) const KNOB_LABEL: Color32 = DIM;
-pub(crate) const KNOB_VALUE: Color32 = FG;
 
 pub enum EditorOut {
     /// Sound the part once (the play button, a preset step).
@@ -186,7 +174,7 @@ enum Ico { Prev, Next, Close, Up, Down, More, Del }
 /// A button with a drawn glyph: the bundled fonts have no arrows.
 fn ibtn(ui: &mut Ui, ico: Ico, size: egui::Vec2, enabled: bool, selected: bool) -> egui::Response {
     let r = ui.add_enabled(enabled, egui::Button::new("").selected(selected).min_size(size));
-    let col = if enabled { FG } else { LINE };
+    let col = if enabled { pal().bright } else { pal().raise };
     let c = r.rect.center();
     let s = Stroke::new(2., col);
     let p = ui.painter();
@@ -285,15 +273,15 @@ impl WaveEditor {
         let now = ctx.input(|i| i.time);
         let scr = ctx.content_rect();
         let (wd, ht) = ((scr.width() - 8.).min(560.), (scr.height() * 0.62).max(280.).min(scr.height() - self.safe_bottom - 12.));
-        let frame = egui::Frame::new().fill(BG).corner_radius(16.).inner_margin(10.).stroke(Stroke::new(1., crate::stage::pen::RAISE));
+        let frame = egui::Frame::new().fill(pal().bg).corner_radius(16.).inner_margin(10.).stroke(Stroke::new(1., pal().raise));
         egui::Window::new("wave synth").id(egui::Id::new("wave-editor")).title_bar(false).resizable(false).collapsible(false).frame(frame)
             .anchor(Align2::CENTER_BOTTOM, [0., -4. - self.safe_bottom]).fixed_size([wd, ht]).show(ctx, |ui| {
                 let v = ui.visuals_mut();
-                v.selection.bg_fill = HOT; v.selection.stroke = Stroke::new(1., crate::stage::pen::INK);
-                v.widgets.inactive.weak_bg_fill = WELL; v.widgets.inactive.bg_fill = WELL;
-                v.widgets.hovered.weak_bg_fill = crate::stage::pen::RAISE; v.widgets.active.weak_bg_fill = crate::stage::pen::RAISE2;
+                v.selection.bg_fill = pal().orange; v.selection.stroke = Stroke::new(1., pal().ink);
+                v.widgets.inactive.weak_bg_fill = pal().line; v.widgets.inactive.bg_fill = pal().line;
+                v.widgets.hovered.weak_bg_fill = pal().raise; v.widgets.active.weak_bg_fill = pal().raise2;
                 for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { w.corner_radius = 8.into(); w.bg_stroke = Stroke::NONE; }
-                v.extreme_bg_color = crate::stage::pen::DEEP;
+                v.extreme_bg_color = pal().deep;
                 ui.spacing_mut().item_spacing = vec2(6., 8.);
                 ui.spacing_mut().button_padding = vec2(10., 6.);
                 self.top(ui, now, &mut out);
@@ -329,9 +317,9 @@ impl WaveEditor {
             let said = self.say.as_ref().filter(|(_, t)| now - t < 1.6).map(|(s, _)| s.clone());
             let name = said.clone().unwrap_or_else(|| if self.p.name.is_empty() { "patch".into() } else { self.p.name.clone() });
             let w = (ui.available_width() - 36. - 6. - 60. - 6. - 36. - 12.).max(60.);
-            ui.add_sized([w, 34.], egui::Label::new(egui::RichText::new(name).size(16.).color(if said.is_some() { SEL } else { FG }).strong()).truncate());
+            ui.add_sized([w, 34.], egui::Label::new(egui::RichText::new(name).size(16.).color(if said.is_some() { pal().blue } else { pal().bright }).strong()).truncate());
             if ibtn(ui, Ico::Next, vec2(36., 34.), true, false).clicked() { self.browse(1) }
-            if ui.add(egui::Button::new(egui::RichText::new("play").color(crate::stage::pen::INK).strong()).fill(HOT).min_size(vec2(60., 34.))).clicked() { out.push(EditorOut::Audition(self.part.id())) }
+            if ui.add(egui::Button::new(egui::RichText::new("play").color(pal().ink).strong()).fill(pal().orange).min_size(vec2(60., 34.))).clicked() { out.push(EditorOut::Audition(self.part.id())) }
             if ibtn(ui, Ico::Close, vec2(36., 34.), true, false).clicked() { out.push(EditorOut::Close) }
         });
     }
@@ -345,7 +333,7 @@ impl WaveEditor {
             ui.spacing_mut().button_padding = vec2(2., 4.);
             for (i, t) in TAB_NAMES.iter().enumerate() {
                 let on = i == self.tab;
-                let txt = egui::RichText::new(*t).size(12.5).color(if on { crate::stage::pen::INK } else { FG });
+                let txt = egui::RichText::new(*t).size(12.5).color(if on { pal().ink } else { pal().bright });
                 if ui.add_sized([w, 32.], egui::Button::new(txt).selected(on)).clicked() { self.tab = i; self.drag = None }
             }
         });
@@ -355,7 +343,7 @@ impl WaveEditor {
         // slid by the finger: a bar here would only sit over the chips and take their taps
         let o = egui::ScrollArea::horizontal().id_salt("chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            if TABS[self.tab] == "MAIN" && self.chip(ui, "DIAL", FG, self.pin, false) { self.pin = !self.pin; self.arm = None }
+            if TABS[self.tab] == "MAIN" && self.chip(ui, "DIAL", pal().bright, self.pin, false) { self.pin = !self.pin; self.arm = None }
             for s in 0..NS as u8 {
                 let used = self.p.mods.iter().any(|m| m.src == s);
                 if self.chip(ui, &src_label(s), src_col(s), self.arm == Some(s), used) { self.arm = if self.arm == Some(s) { None } else { Some(s) }; self.pin = false }
@@ -366,7 +354,7 @@ impl WaveEditor {
         if o.inner.response.rect.right() > r.right() + 1. {
             for k in 0..8 {
                 let x = r.right() - 24. + 3. * k as f32;
-                ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.top()), pos2(x + 3., r.bottom())), 0., BG.gamma_multiply((k + 1) as f32 / 8.));
+                ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.top()), pos2(x + 3., r.bottom())), 0., pal().bg.gamma_multiply((k + 1) as f32 / 8.));
             }
         }
         let hint = match (self.arm, self.pin) {
@@ -375,7 +363,7 @@ impl WaveEditor {
             _ if TABS[self.tab] == "MAIN" => "tap a source to modulate with it".into(),
             _ => return,
         };
-        ui.label(egui::RichText::new(hint).size(11.).color(if self.arm.is_some() || self.pin { FG } else { DIM }));
+        ui.label(egui::RichText::new(hint).size(11.).color(if self.arm.is_some() || self.pin { pal().bright } else { pal().caption }));
     }
     fn chip(&self, ui: &mut Ui, text: &str, col: Color32, on: bool, used: bool) -> bool {
         let font = FontId::proportional(11.5);
@@ -383,7 +371,7 @@ impl WaveEditor {
         let (rect, r) = ui.allocate_exact_size(vec2(tw + 18., 30.), Sense::click());
         let p = ui.painter();
         if on { p.rect_filled(rect, 15., col); } else { p.rect_stroke(rect, 15., Stroke::new(1., col.gamma_multiply(0.7)), egui::StrokeKind::Inside); }
-        p.text(rect.center(), Align2::CENTER_CENTER, text, font, if on { crate::stage::pen::INK } else { col });
+        p.text(rect.center(), Align2::CENTER_CENTER, text, font, if on { pal().ink } else { col });
         if used && !on { p.circle_filled(pos2(rect.right() - 6., rect.top() + 6.), 2.5, col); }
         r.clicked()
     }
@@ -488,15 +476,15 @@ impl WaveEditor {
         let base = driven.unwrap_or_else(|| wave_norm(d, self.p.values[i]).clamp(0., 1.));
         let n = base as f32;
         let pinned = self.dial.contains(&d.path);
-        let ring = match self.arm { Some(s) => Some(src_col(s)), None if self.pin => Some(FG), None => None };
+        let ring = match self.arm { Some(s) => Some(src_col(s)), None if self.pin => Some(pal().bright), None => None };
         let z = if d.min < 0. && d.max > 0. { wave_norm(d, 0.) as f32 } else { 0. };
         let live = if driven.is_none() { self.moved_to(i, base) } else { None };
         let name = label.unwrap_or_else(|| d.label.to_string());
         let val = match armed { Some(j) => { let m = &self.p.mods[j]; format!("{} {}{}", src_label(m.src), if m.amt > 0. { "+" } else { "" }, (m.amt * 100.).round()) }
             None => value_text(d, driven.map_or(self.p.values[i], |x| wave_denorm(d, x))) };
         let mods = &self.p.mods;
-        knob_face(p, rect, KnobFace { n, zero: z, pressed: resp.is_pointer_button_down_on(), ring, ticks: &[], live, label: &name, label_col: if pinned { HOT } else { DIM },
-            value: &val, value_col: match armed { Some(j) => src_col(mods[j].src), None => FG }, value_y: if bare { 59. } else { 71. } }, |p, c| {
+        knob_face(p, rect, KnobFace { n, zero: z, pressed: resp.is_pointer_button_down_on(), ring, ticks: &[], live, label: &name, label_col: if pinned { pal().orange } else { pal().caption },
+            value: &val, value_col: match armed { Some(j) => src_col(mods[j].src), None => pal().bright }, value_y: if bare { 59. } else { 71. } }, |p, c| {
             let (a0, sw) = (PI * 0.75, PI * 1.5);
             let mut r = 16.;
             for m in mods.iter().filter(|m| m.dst as usize == i) {
@@ -532,7 +520,7 @@ impl WaveEditor {
     fn combo(ui: &mut Ui, id: &str, label: &str, opts: &[&str], cur: &mut u8) -> bool {
         let mut ch = false;
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(label).size(11.).color(DIM));
+            ui.label(egui::RichText::new(label).size(11.).color(pal().caption));
             egui::ComboBox::from_id_salt(id).selected_text(opts.get(*cur as usize).copied().unwrap_or("?")).height(320.).show_ui(ui, |ui| {
                 for (k, o) in opts.iter().enumerate() { if ui.selectable_value(cur, k as u8, *o).changed() { ch = true } }
             });
@@ -545,13 +533,13 @@ impl WaveEditor {
     /// An on/off switch with its label, for a module or an oscillator.
     fn switch(ui: &mut Ui, label: &str, v: &mut bool) -> bool {
         let font = FontId::proportional(14.);
-        let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), FG).size().x;
+        let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal().bright).size().x;
         let (rect, r) = ui.allocate_exact_size(vec2(44. + tw, 32.), Sense::click());
         let tr = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.), vec2(36., 20.));
         let p = ui.painter();
-        p.rect_filled(tr, 10., if *v { HOT } else { WELL });
-        p.circle_filled(pos2(if *v { tr.right() - 10. } else { tr.left() + 10. }, tr.center().y), 7., if *v { crate::stage::pen::INK } else { DIM });
-        p.text(pos2(tr.right() + 8., rect.center().y), Align2::LEFT_CENTER, label, font, if *v { FG } else { DIM });
+        p.rect_filled(tr, 10., if *v { pal().orange } else { pal().line });
+        p.circle_filled(pos2(if *v { tr.right() - 10. } else { tr.left() + 10. }, tr.center().y), 7., if *v { pal().ink } else { pal().caption });
+        p.text(pos2(tr.right() + 8., rect.center().y), Align2::LEFT_CENTER, label, font, if *v { pal().bright } else { pal().caption });
         if r.clicked() { *v = !*v; true } else { false }
     }
 
@@ -615,10 +603,10 @@ impl WaveEditor {
         let vals = self.p.values;
         let v = |k: usize| vals[i * OSC_N + k];
         let (a, d, s, r) = (v(O_A), v(O_D), v(O_S), v(O_R));
-        card(ui, "amp envelope", |ui| self.env_knobs(ui, &g(&["a", "d", "s", "r"]), (a, d, s, r), HOT));
+        card(ui, "amp envelope", |ui| self.env_knobs(ui, &g(&["a", "d", "s", "r"]), (a, d, s, r), pal().orange));
         card(ui, "filter", |ui| self.knobs(ui, &g(&["cut", "res", "drive", "key"])));
         let (a, d, s, r) = (v(O_FA), v(O_FD), v(O_FS), v(O_FR));
-        card(ui, "filter envelope", |ui| { env_graph(ui, a, d, s, r, SEL); self.knobs(ui, &g(&["famt", "fa", "fd", "fs", "fr"])) });
+        card(ui, "filter envelope", |ui| { env_graph(ui, a, d, s, r, pal().blue); self.knobs(ui, &g(&["famt", "fa", "fd", "fs", "fr"])) });
     }
     /// The table's current frame, drawn from its spectrum, so the position knob shows as a shape.
     fn preview(&mut self, ui: &mut Ui, i: usize) {
@@ -635,9 +623,9 @@ impl WaveEditor {
             peak = peak.max(y.abs()); ys.push(y);
         }
         let p = ui.painter();
-        p.line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1., LINE));
+        p.line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1., pal().raise));
         let pts: Vec<Pos2> = ys.iter().enumerate().map(|(s, y)| pos2(rect.left() + s as f32 / 96. * rect.width(), rect.center().y - (*y / peak) as f32 * (rect.height() / 2. - 4.))).collect();
-        p.add(Shape::line(pts, Stroke::new(1.5, if o.on { HOT } else { DIM })));
+        p.add(Shape::line(pts, Stroke::new(1.5, if o.on { pal().orange } else { pal().caption })));
     }
     /// The additive table's own harmonics: drag across the bars to draw levels.
     fn harmonics(&mut self, ui: &mut Ui, i: usize) {
@@ -656,9 +644,9 @@ impl WaveEditor {
         let p = ui.painter();
         for k in 0..WAVE_HARMS {
             let x = rect.left() + k as f32 * bw;
-            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.top()), pos2(x + bw - 1., rect.bottom())), 0., CARD);
+            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.top()), pos2(x + bw - 1., rect.bottom())), 0., pal().pad);
             let h = self.p.osc[i].harm[k] as f32 * (rect.height() - 4.);
-            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.bottom() - h), pos2(x + bw - 1., rect.bottom())), 0., HOT);
+            p.rect_filled(Rect::from_min_max(pos2(x + 1., rect.bottom() - h), pos2(x + bw - 1., rect.bottom())), 0., pal().orange);
         }
     }
     fn tab_voice(&mut self, ui: &mut Ui) {
@@ -666,12 +654,12 @@ impl WaveEditor {
             let mut on = self.p.amp_on;
             if Self::switch(ui, "Amp envelope", &mut on) { self.p.amp_on = on; self.dirty = true }
             if !on {
-                ui.label(egui::RichText::new("Off: each oscillator keeps its own envelope. On: this one shapes the whole voice.").size(11.).color(DIM));
+                ui.label(egui::RichText::new("Off: each oscillator keeps its own envelope. On: this one shapes the whole voice.").size(11.).color(pal().caption));
                 return;
             }
             let v = &self.p.values;
             let adsr = (v[P_AMP0], v[P_AMP0 + 1], v[P_AMP0 + 2], v[P_AMP0 + 3]);
-            self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("amp.{k}")), adsr, HOT);
+            self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("amp.{k}")), adsr, pal().orange);
         });
         card(ui, "", |ui| {
             let mut on = self.p.fx_on[FX_EQ];
@@ -681,7 +669,7 @@ impl WaveEditor {
         card(ui, "voice", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if Self::combo(ui, "voicing", "voicing", &VOICE_MODES, &mut self.p.voice_mode) { self.dirty = true }
-                ui.vertical(|ui| { ui.label(egui::RichText::new("glide").size(11.).color(DIM)); ui.horizontal(|ui| {
+                ui.vertical(|ui| { ui.label(egui::RichText::new("glide").size(11.).color(pal().caption)); ui.horizontal(|ui| {
                     if Self::toggle(ui, "always", &mut self.p.glide_always) { self.dirty = true }
                     if Self::toggle(ui, "scaled", &mut self.p.glide_scale) { self.dirty = true }
                 }); });
@@ -720,17 +708,17 @@ impl WaveEditor {
         }
         let v = self.p.values;
         let p = ui.painter();
-        p.rect_filled(rect, 8., crate::stage::pen::DEEP);
-        for f in [100., 1000., 10000.] { let x = xf(f); p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1., LINE.gamma_multiply(0.5))); }
-        p.line_segment([pos2(rect.left(), yd(0.)), pos2(rect.right(), yd(0.))], Stroke::new(1., LINE));
+        p.rect_filled(rect, 8., pal().deep);
+        for f in [100., 1000., 10000.] { let x = xf(f); p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1., pal().raise.gamma_multiply(0.5))); }
+        p.line_segment([pos2(rect.left(), yd(0.)), pos2(rect.right(), yd(0.))], Stroke::new(1., pal().raise));
         let pts: Vec<Pos2> = (0..=120).map(|k| { let x = rect.left() + rect.width() * k as f32 / 120.; pos2(x, yd(cogs_dsp::wave::eq_db(&v, fx(x), 48000.) as f32)) }).collect();
-        p.add(Shape::line(pts, Stroke::new(2., HOT)));
+        p.add(Shape::line(pts, Stroke::new(2., pal().orange)));
         for b in 0..4 {
             let c = node(&v, b);
             let held = self.eq_grab == Some(b);
-            p.circle_filled(c, if held { 12. } else { 9. }, if held { HOT } else { WELL });
-            p.circle_stroke(c, if held { 12. } else { 9. }, Stroke::new(1.5, HOT));
-            p.text(c, Align2::CENTER_CENTER, BANDS[b].2, FontId::proportional(10.), if held { crate::stage::pen::INK } else { FG });
+            p.circle_filled(c, if held { 12. } else { 9. }, if held { pal().orange } else { pal().line });
+            p.circle_stroke(c, if held { 12. } else { 9. }, Stroke::new(1.5, pal().orange));
+            p.text(c, Align2::CENTER_CENTER, BANDS[b].2, FontId::proportional(10.), if held { pal().ink } else { pal().bright });
         }
         self.knobs(ui, &["low", "lowf", "high", "highf", "m1", "m1f", "m1q", "m2", "m2f", "m2q"].map(|k| format!("eq.{k}")));
     }
@@ -739,7 +727,7 @@ impl WaveEditor {
             let t = if e == 1 { "ENV1 · also sub and noise".to_string() } else { format!("ENV{e}") };
             let base = P_ENV0 + 4 * (e - 1);
             let (a, d, s, r) = (self.p.values[base], self.p.values[base + 1], self.p.values[base + 2], self.p.values[base + 3]);
-            card(ui, &t, |ui| self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("env{e}.{k}")), (a, d, s, r), ENVC));
+            card(ui, &t, |ui| self.env_knobs(ui, &["a", "d", "s", "r"].map(|k| format!("env{e}.{k}")), (a, d, s, r), pal().green));
         }
         let syncs: Vec<&str> = LFO_SYNCS.iter().map(|x| x.0).collect();
         for l in 0..WAVE_LFOS {
@@ -758,7 +746,7 @@ impl WaveEditor {
             &["rate", "depth", "freq", "fb", "spread", "mix"], &["rate", "depth", "mix"], &["time", "fb", "tone", "mix"],
             &["mix", "predelay", "decay", "size", "attack", "early", "late", "mod", "rate", "lowcut", "highcut"], &["thresh", "ratio", "gain"], &["low", "high"]];
         const NAMES: [&str; 9] = ["Hyper / dimension", "Distortion", "Flanger", "Phaser", "Chorus", "Delay", "Reverb", "Compressor", "EQ"];
-        ui.label(egui::RichText::new("The rack runs top to bottom. Its knobs take macros from the matrix.").size(11.).color(DIM));
+        ui.label(egui::RichText::new("The rack runs top to bottom. Its knobs take macros from the matrix.").size(11.).color(pal().caption));
         let order = self.p.fx_order;
         let mut mv: Option<(usize, i32)> = None;
         for (pos, &k) in order.iter().enumerate() {
@@ -799,7 +787,7 @@ impl WaveEditor {
     fn tab_matrix(&mut self, ui: &mut Ui) {
         let mut del = None;
         let n = self.p.mods.len();
-        if n == 0 { ui.label(egui::RichText::new("No routes yet. Arm a source on another tab and drag a knob, or add one here.").size(12.).color(DIM)); }
+        if n == 0 { ui.label(egui::RichText::new("No routes yet. Arm a source on another tab and drag a knob, or add one here.").size(12.).color(pal().caption)); }
         for j in 0..n {
             ui.push_id(("route", j), |ui| card(ui, &format!("route {}", j + 1), |ui| {
                 ui.horizontal(|ui| {
@@ -810,7 +798,7 @@ impl WaveEditor {
                     let cur = self.p.mods[j].dst as usize;
                     let mut pick = None;
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("destination").size(11.).color(DIM));
+                        ui.label(egui::RichText::new("destination").size(11.).color(pal().caption));
                         egui::ComboBox::from_id_salt("dst").selected_text(long_label(&self.p, cur)).height(360.).show_ui(ui, |ui| {
                             for i in 0..NP { if ui.selectable_label(i == cur, long_label(&self.p, i)).clicked() { pick = Some(i) } }
                         });
@@ -820,7 +808,7 @@ impl WaveEditor {
                         if ibtn(ui, Ico::Del, vec2(32., 32.), true, false).clicked() { del = Some(j) }
                     });
                 });
-                ui.label(egui::RichText::new("amount").size(11.).color(DIM));
+                ui.label(egui::RichText::new("amount").size(11.).color(pal().caption));
                 let m = &mut self.p.mods[j];
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = (ui.available_width() - 66.).max(120.);
@@ -858,14 +846,14 @@ impl WaveEditor {
     fn curve(ui: &mut Ui, c: &mut f64) -> bool {
         let mut ch = false;
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new("curve").size(11.).color(DIM));
+            ui.label(egui::RichText::new("curve").size(11.).color(pal().caption));
             let (rect, resp) = ui.allocate_exact_size(vec2(56., 36.), Sense::click_and_drag());
             if resp.dragged() { *c = ((*c - resp.drag_delta().y as f64 / 80.).clamp(-1., 1.) * 100.).round() / 100.; ch = true }
             if resp.double_clicked() { *c = 0.; ch = true }
             let p = ui.painter();
-            p.rect_stroke(rect, 3., Stroke::new(1., LINE), egui::StrokeKind::Inside);
+            p.rect_stroke(rect, 3., Stroke::new(1., pal().raise), egui::StrokeKind::Inside);
             let pts: Vec<Pos2> = (0..=24).map(|k| { let u = k as f64 / 24.; let y = mod_curve(u, *c); pos2(rect.left() + u as f32 * rect.width(), rect.bottom() - 2. - y as f32 * (rect.height() - 4.)) }).collect();
-            p.add(Shape::line(pts, Stroke::new(1.5, SEL)));
+            p.add(Shape::line(pts, Stroke::new(1.5, pal().blue)));
         });
         ch
     }
@@ -878,7 +866,7 @@ impl WaveEditor {
                     self.msg = match self.save_lib() { Ok(n) => format!("saved {n}"), Err(e) => format!("not saved: {e}") };
                 }
             });
-            if !self.msg.is_empty() { ui.label(egui::RichText::new(&self.msg).size(12.).color(SEL)); }
+            if !self.msg.is_empty() { ui.label(egui::RichText::new(&self.msg).size(12.).color(pal().blue)); }
         });
         card(ui, "factory", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -904,7 +892,7 @@ impl WaveEditor {
                 if let Some(n) = del { if let Some(d) = &self.lib { let _ = std::fs::remove_file(d.join(format!("{n}.json"))); self.msg = format!("deleted {n}") } }
             });
         }
-        egui::CollapsingHeader::new(egui::RichText::new("patch as text").size(12.).color(DIM)).id_salt("patch-json").show(ui, |ui| {
+        egui::CollapsingHeader::new(egui::RichText::new("patch as text").size(12.).color(pal().caption)).id_salt("patch-json").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new("copy").min_size(vec2(0., 34.))).clicked() {
                     self.json = serde_json::to_string_pretty(&self.p.to_json()).unwrap_or_default();

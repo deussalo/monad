@@ -46,7 +46,7 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
         x += (k * 71.0).sin() * 1.3 * px;
         y += (k * 53.0).cos() * 1.3 * px;
     }
-    let ink = if c.jam { BAD } else { DIM };
+    let ink = if c.jam { pal().bad } else { pal().dim };
     if c.layer != 0.0 { pen.dashed_circle(x, y, r, 1.0, ink, 4.0, 3.0) } else { pen.circle(x, y, r, 1.0, ink) }
     let n = c.n.max(0.0) as usize;
     for k in 0..n {
@@ -59,11 +59,11 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
     } else if let Some(t) = &c.track {
         draw_disc_face(pen, c, t, th, x, y, marks);
     }
-    pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, FG);
+    pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, pal().fg);
     if c.motor.is_some() {
-        pen.circle(x, y, (5.0 * px).max(r * 0.3), 2.0, if c.jam { BAD } else if c.w != 0.0 { HOT } else { DIM });
+        pen.circle(x, y, (5.0 * px).max(r * 0.3), 2.0, if c.jam { pal().bad } else if c.w != 0.0 { pal().hot } else { pal().dim });
     }
-    let hub = if c.jam { BAD } else { FG };
+    let hub = if c.jam { pal().bad } else { pal().fg };
     if c.motor.is_some() { pen.fill(x, y, 3.0 * px, hub) } else { pen.circle(x, y, 3.0 * px, 1.0, hub) }
 }
 
@@ -77,17 +77,17 @@ fn draw_disc_face(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, marks:
         for i in 0..rings {
             if (t.ring_note(i as i64) as i64).rem_euclid(12) == (t.base() as i64).rem_euclid(12) {
                 let rr = c.ring_r(i as f64);
-                pen.annulus(x, y, rr - gap / 2.0, rr + gap / 2.0, PAD);
+                pen.annulus(x, y, rr - gap / 2.0, rr + gap / 2.0, pal().pad);
             }
         }
     }
     for i in 0..rings {
-        pen.circle(x, y, c.ring_r(i as f64), 1.0, FAINT);
+        pen.circle(x, y, c.ring_r(i as f64), 1.0, pal().faint);
     }
     let div = t.div.max(1.0) as usize;
     for k in 0..div {
         let a = th + k as f64 * TAU / t.div;
-        pen.line(x + a.cos() * r_in, y + a.sin() * r_in, x + a.cos() * r_out, y + a.sin() * r_out, 1.0, if note && k % 4 == 0 { DIM } else { FAINT });
+        pen.line(x + a.cos() * r_in, y + a.sin() * r_in, x + a.cos() * r_out, y + a.sin() * r_out, 1.0, if note && k % 4 == 0 { pal().dim } else { pal().faint });
     }
     let base = if note { (gap * 0.32).clamp(1.5, 4.5) } else { 1.5 * px };
     for d in &t.dots {
@@ -95,14 +95,14 @@ fn draw_disc_face(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, marks:
         let a = th + d.a;
         let (dx, dy) = (x + a.cos() * rr, y + a.sin() * rr);
         let pr = base * if note { 0.6 + 0.4 * d.v } else { 1.0 + d.v } + 2.0 * pen.glow(d.flash) * px;
-        let col = alpha(pen.hot(d.flash, FG), (0.3 + 0.7 * d.p) as f32);
+        let col = alpha(pen.hot(d.flash, pal().fg), (0.3 + 0.7 * d.p) as f32);
         pen.fill(dx, dy, pr, col);
         if d.len > 1.0 {
             let tail = a - roll_dir(c) * (d.len - 1.0) * TAU / t.div;
             pen.arc(x, y, rr, a.min(tail), a.max(tail), pen.len(pr), col);
         }
         if marks.dot.map_or(false, |(id, ring, da)| id == c.id && ring == d.ring && (wrap_pi(da - d.a)).abs() < 1e-6) {
-            pen.circle(dx, dy, pr + 3.0 * px, 1.0, SEL);
+            pen.circle(dx, dy, pr + 3.0 * px, 1.0, pal().sel);
         }
     }
 }
@@ -116,7 +116,7 @@ pub fn draw_arm(pen: &Pen, cx: f64, cy: f64, ang: f64, r0: f64, len: f64, bend: 
     let (bx, by) = (cx + ang.cos() * r0, cy + ang.sin() * r0);
     let (mx, my) = (bx + ang.cos() * len / 2.0, by + ang.sin() * len / 2.0);
     let (tx, ty) = (bx + (ang + bend).cos() * len, by + (ang + bend).sin() * len);
-    pen.quad((bx, by), (mx, my), (tx, ty), 3.0, pen.hot(flash, FG));
+    pen.quad((bx, by), (mx, my), (tx, ty), 3.0, pen.hot(flash, pal().fg));
 }
 
 pub fn emblem(pen: &Pen, kind: VoiceKind, x: f64, y: f64, r: f64, col: Color32, w: f32) {
@@ -150,13 +150,13 @@ pub fn draw_pad(pen: &Pen, x: f64, y: f64, r: f64, kind: VoiceKind, flash: f64, 
         if dt < 0.6 {
             let k = dt / 0.6;
             let amp = (last_v / v_ref).clamp(0.25, 1.0);
-            pen.circle(x, y, r + 3.0 * px + k * (14.0 + 26.0 * amp) * px, 1.0, alpha(HOT, ((1.0 - k) * 0.6 * amp) as f32));
+            pen.circle(x, y, r + 3.0 * px + k * (14.0 + 26.0 * amp) * px, 1.0, alpha(pal().hot, ((1.0 - k) * 0.6 * amp) as f32));
         }
     }
-    pen.fill(x, y, r, pen.hot(flash, PAD));
-    pen.circle(x, y, r, 1.0, FG);
+    pen.fill(x, y, r, pen.hot(flash, pal().pad));
+    pen.circle(x, y, r, 1.0, pal().fg);
     if r / px > 10.0 {
-        emblem(pen, kind, x, y, r, DIM, 1.0);
+        emblem(pen, kind, x, y, r, pal().dim, 1.0);
     }
 }
 
@@ -167,14 +167,14 @@ pub fn draw_reader(pen: &Pen, x1: f64, y1: f64, x2: f64, y2: f64, tines: f64, fl
         let l = ex.hypot(ey);
         if l == 0.0 { 1.0 } else { l }
     };
-    pen.line(x1, y1, x2, y2, 2.0, pen.hot(flash, READ));
+    pen.line(x1, y1, x2, y2, 2.0, pen.hot(flash, pal().read));
     let n = tines.max(0.0) as usize;
     for i in 1..n {
         let u = i as f64 / tines;
-        pen.line(x1 + ex * u - ey / l * 4.0 * px, y1 + ey * u + ex / l * 4.0 * px, x1 + ex * u + ey / l * 4.0 * px, y1 + ey * u - ex / l * 4.0 * px, 1.0, READ);
+        pen.line(x1 + ex * u - ey / l * 4.0 * px, y1 + ey * u + ex / l * 4.0 * px, x1 + ex * u + ey / l * 4.0 * px, y1 + ey * u - ex / l * 4.0 * px, 1.0, pal().read);
     }
-    pen.fill(x1, y1, 2.5 * px, READ);
-    pen.fill(x2, y2, 2.5 * px, READ);
+    pen.fill(x1, y1, 2.5 * px, pal().read);
+    pen.fill(x2, y2, 2.5 * px, pal().read);
 }
 
 pub fn draw_string(pen: &Pen, s: &Str) {
@@ -189,9 +189,9 @@ pub fn draw_string(pen: &Pen, s: &Str) {
     let u = if s.hits > 0 { s.last_u } else { 0.5 };
     let (mx, my) = (s.x1 + ex * u - ey / l * amp, s.y1 + ey * u + ex / l * amp);
     let w = if s.kind == "bar" { 4.0 } else { 1.5 };
-    pen.poly(vec![pen.at(s.x1, s.y1), pen.at(mx, my), pen.at(s.x2, s.y2)], w, pen.hot(s.flash, FG));
-    pen.fill(s.x1, s.y1, 2.5 * px, DIM);
-    pen.fill(s.x2, s.y2, 2.5 * px, DIM);
+    pen.poly(vec![pen.at(s.x1, s.y1), pen.at(mx, my), pen.at(s.x2, s.y2)], w, pen.hot(s.flash, pal().fg));
+    pen.fill(s.x1, s.y1, 2.5 * px, pal().dim);
+    pen.fill(s.x2, s.y2, 2.5 * px, pal().dim);
 }
 
 pub fn draw_belt(pen: &Pen, lines: &[[f64; 4]], offset: f64) {
@@ -199,7 +199,7 @@ pub fn draw_belt(pen: &Pen, lines: &[[f64; 4]], offset: f64) {
     let period = 11.0f32;
     let off = (-(offset * pen.s) as f32).rem_euclid(period);
     for l in lines {
-        pen.dashed(l[0], l[1], l[2], l[3], 2.0, DIM, 6.0, 5.0, off);
+        pen.dashed(l[0], l[1], l[2], l[3], 2.0, pal().dim, 6.0, 5.0, off);
     }
 }
 
@@ -208,10 +208,10 @@ pub fn zero_tick(pen: &Pen, c: &Cog, rth: f64) {
     let px = pen.px();
     let r = c.radius();
     let on = wrap_pi(rth).abs() < 1e-3;
-    pen.line(c.x + r + 5.0 * px, c.y, c.x + r + 15.0 * px, c.y, if on { 2.0 } else { 1.0 }, if on { HOT } else { SEL });
+    pen.line(c.x + r + 5.0 * px, c.y, c.x + r + 15.0 * px, c.y, if on { 2.0 } else { 1.0 }, if on { pal().hot } else { pal().sel });
 }
 pub fn halo(pen: &Pen, x: f64, y: f64, r: f64) {
-    pen.circle(x, y, r + 3.0 * pen.px(), 1.5, SEL);
+    pen.circle(x, y, r + 3.0 * pen.px(), 1.5, pal().sel);
 }
 
 // ---------- the cam ----------
@@ -229,7 +229,7 @@ pub fn draw_cam(pen: &Pen, m: &cogs_sim::Cam, c: &Cog, th: f64) {
         let r = roll(m.at(u % 1.0));
         pen.at(c.x + w.cos() * r, c.y + w.sin() * r)
     }).collect();
-    pen.closed(pts, 1.5, alpha(HOT, 0.85));
+    pen.closed(pts, 1.5, alpha(pal().hot, 0.85));
     let mut lo = 0;
     for i in 1..n {
         if m.prof[i] < m.prof[lo] {
@@ -238,16 +238,16 @@ pub fn draw_cam(pen: &Pen, m: &cogs_sim::Cam, c: &Cog, th: f64) {
     }
     let w = th + TAU * (lo as f64 / n as f64 + m.phase);
     let r = roll(m.prof[lo]);
-    pen.fill(c.x + w.cos() * r, c.y + w.sin() * r, 1.8 * px, HOT);
+    pen.fill(c.x + w.cos() * r, c.y + w.sin() * r, 1.8 * px, pal().hot);
     let y = m.at(m.u(th));
     let r = roll(y);
     let (ca, sa) = (m.ang.cos(), m.ang.sin());
-    pen.line(c.x + ca * r, c.y + sa * r, c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.0, FG);
-    pen.circle(c.x + ca * r, c.y + sa * r, 2.2 * px, 1.0, FG);
-    pen.fill(c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.6 * px, FG);
+    pen.line(c.x + ca * r, c.y + sa * r, c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.0, pal().fg);
+    pen.circle(c.x + ca * r, c.y + sa * r, 2.2 * px, 1.0, pal().fg);
+    pen.fill(c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.6 * px, pal().fg);
     let (g0, g1) = (roll(0.0) + 14.0, roll(1.0) + 14.0);
     for s in [-1.0, 1.0] {
-        pen.line(c.x + ca * g0 + s * sa * 4.0 * px, c.y + sa * g0 - s * ca * 4.0 * px, c.x + ca * g1 + s * sa * 4.0 * px, c.y + sa * g1 - s * ca * 4.0 * px, 1.0, DIM);
+        pen.line(c.x + ca * g0 + s * sa * 4.0 * px, c.y + sa * g0 - s * ca * 4.0 * px, c.x + ca * g1 + s * sa * 4.0 * px, c.y + sa * g1 - s * ca * 4.0 * px, 1.0, pal().dim);
     }
 }
 pub fn cam_tip(m: &cogs_sim::Cam, c: &Cog, th: f64) -> (f64, f64) {
@@ -259,39 +259,39 @@ pub fn cam_tip(m: &cogs_sim::Cam, c: &Cog, th: f64) -> (f64, f64) {
 // ---------- the ball pit ----------
 pub fn draw_pit(pen: &Pen, x: f64, y: f64, w: f64, flash: f64) {
     let r = w / 2.0;
-    pen.fill(x, y, r, alpha(PAD, 0.35));
-    pen.circle(x, y, r, 2.0, pen.hot(flash, DIM));
-    pen.arc(x, y, r * 0.86, PI * 1.08, PI * 1.42, 1.5, alpha(FG, 0.18));
-    pen.arc(x, y, r * 0.9, PI * 0.1, PI * 0.55, 1.5, alpha(FG, 0.08));
+    pen.fill(x, y, r, alpha(pal().pad, 0.35));
+    pen.circle(x, y, r, 2.0, pen.hot(flash, pal().dim));
+    pen.arc(x, y, r * 0.86, PI * 1.08, PI * 1.42, 1.5, alpha(pal().fg, 0.18));
+    pen.arc(x, y, r * 0.9, PI * 0.1, PI * 0.55, 1.5, alpha(pal().fg, 0.08));
 }
 pub fn draw_ball(pen: &Pen, x: f64, y: f64, r: f64, note: i32, flash: f64, big: bool) {
     let px = pen.px();
     let g = pen.glow(flash);
     if flash.is_finite() && pen.now >= flash && pen.now - flash < 0.4 {
         let k = (pen.now - flash) / 0.4;
-        pen.circle(x, y, r + 2.0 * px + k * 10.0 * px, 1.0, alpha(HOT, ((1.0 - k) * 0.5) as f32));
+        pen.circle(x, y, r + 2.0 * px + k * 10.0 * px, 1.0, alpha(pal().hot, ((1.0 - k) * 0.5) as f32));
     }
-    pen.fill(x, y, r, PAD);
-    pen.circle(x, y, r, 1.0, if g > 0.03 { HOT } else { FG });
+    pen.fill(x, y, r, pal().pad);
+    pen.circle(x, y, r, 1.0, if g > 0.03 { pal().hot } else { pal().fg });
     let a = (note.rem_euclid(12)) as f64 / 12.0 * TAU - PI / 2.0;
     let (ca, sa) = (a.cos(), a.sin());
-    pen.line(x + ca * r * 0.55, y + sa * r * 0.55, x + ca * r, y + sa * r, 1.5, if g > 0.03 { HOT } else { DIM });
+    pen.line(x + ca * r * 0.55, y + sa * r * 0.55, x + ca * r, y + sa * r, 1.5, if g > 0.03 { pal().hot } else { pal().dim });
     if big && r * pen.s >= 14.0 {
-        pen.text(x, y, NOTE_NAMES[note.rem_euclid(12) as usize], (11.0f64).min(r * pen.s * 0.5) as f32, DIM, Align2::CENTER_CENTER);
+        pen.text(x, y, NOTE_NAMES[note.rem_euclid(12) as usize], (11.0f64).min(r * pen.s * 0.5) as f32, pal().dim, Align2::CENTER_CENTER);
     }
 }
 pub fn draw_pit_sel(pen: &Pen, x: f64, y: f64, w: f64) {
     let px = pen.px();
     let r = w / 2.0;
-    pen.circle(x, y, r + 4.0 * px, 1.5, SEL);
+    pen.circle(x, y, r + 4.0 * px, 1.5, pal().sel);
 }
 
 // ---------- the FX field ----------
-pub fn field_color(mode: &str) -> u32 {
+pub fn field_color(mode: &str) -> Color32 {
     match mode {
-        "reverb" => 0xb48ead,
-        "dist" => 0xd08770,
-        _ => 0x81a1c1,
+        "reverb" => pal().purple,
+        "dist" => pal().orange,
+        _ => pal().blue,
     }
 }
 pub fn field_glyph(pen: &Pen, mode: &str, x: f64, y: f64, s: f64, w: f32, col: Color32) {
@@ -325,16 +325,16 @@ pub fn draw_field(pen: &Pen, f: &Field) {
     let core = 1.0 - f.diffuse.clamp(0.0, 1.0);
     let silent = f.slot < 0;
     let a = if silent { 0.05 } else { 0.16 };
-    let mut stops = vec![(0.0, hex_a(col, (a * 1.25) as f32))];
+    let mut stops = vec![(0.0, alpha(col, (a * 1.25) as f32))];
     if core > 0.02 {
-        stops.push((core * 0.98, hex_a(col, a as f32)));
+        stops.push((core * 0.98, alpha(col, a as f32)));
     }
     for i in 1..=4 {
         let u = i as f64 / 5.0;
         let r = core + (1.0 - core) * u;
-        stops.push((r.min(0.999), hex_a(col, (a * (1.0 - smooth(u))) as f32)));
+        stops.push((r.min(0.999), alpha(col, (a * (1.0 - smooth(u))) as f32)));
     }
-    stops.push((1.0, hex_a(col, 0.0)));
+    stops.push((1.0, alpha(col, 0.0)));
     stops.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
     pen.radial(f.x, f.y, f.r, &stops);
     for h in &f.flashes {
@@ -345,24 +345,24 @@ pub fn draw_field(pen: &Pen, f: &Field) {
         if k > 1.0 {
             continue;
         }
-        pen.circle(h.x, h.y, (4.0 + k * 26.0) * px, 1.5, hex_a(col, ((1.0 - k) * 0.6 * (h.a * 1.5).min(1.0)) as f32));
+        pen.circle(h.x, h.y, (4.0 + k * 26.0) * px, 1.5, alpha(col, ((1.0 - k) * 0.6 * (h.a * 1.5).min(1.0)) as f32));
     }
-    let ink = hex_a(col, if silent { 0.4 } else { 0.9 });
+    let ink = alpha(col, if silent { 0.4 } else { 0.9 });
     pen.circle(f.x, f.y, 9.0 * px, 1.2, ink);
     field_glyph(pen, &f.mode, f.x, f.y, 6.0 * px, 1.2, ink);
 }
 pub fn draw_field_sel(pen: &Pen, f: &Field) {
     let px = pen.px();
     let col = field_color(&f.mode);
-    pen.dashed_circle(f.x, f.y, f.r, 1.0, hex_a(col, 0.6), 4.0, 5.0);
+    pen.dashed_circle(f.x, f.y, f.r, 1.0, alpha(col, 0.6), 4.0, 5.0);
     let core = 1.0 - f.diffuse.clamp(0.0, 1.0);
     if core > 0.02 && core < 0.98 {
-        pen.dashed_circle(f.x, f.y, f.r * core, 1.0, hex_a(col, 0.3), 4.0, 5.0);
+        pen.dashed_circle(f.x, f.y, f.r * core, 1.0, alpha(col, 0.3), 4.0, 5.0);
     }
     halo(pen, f.x, f.y, 9.0 * px);
     let (hx, hy) = field_handle(f);
-    pen.fill(hx, hy, 4.0 * px, hex_a(col, 1.0));
-    pen.circle(hx, hy, 4.0 * px, 1.0, FG);
+    pen.fill(hx, hy, 4.0 * px, alpha(col, 1.0));
+    pen.circle(hx, hy, 4.0 * px, 1.0, pal().fg);
 }
 pub fn field_handle(f: &Field) -> (f64, f64) {
     (f.x + f.r * std::f64::consts::FRAC_1_SQRT_2, f.y + f.r * std::f64::consts::FRAC_1_SQRT_2)
@@ -385,7 +385,7 @@ pub fn draw_probe(pen: &Pen, w: &World, pr: &cogs_sim::Probe) {
             let c = &w.cogs[w.probe_cog(pr).unwrap()];
             (c.x, c.y)
         };
-        pen.dashed(c.0, c.1, q.0, q.1, 1.0, alpha(SEL, 0.5), 2.0, 3.0, 0.0);
+        pen.dashed(c.0, c.1, q.0, q.1, 1.0, alpha(pal().sel, 0.5), 2.0, 3.0, 0.0);
     } else {
         let (x0, x1, y0, y1) = if pr.host == Some(Host::Ball) {
             let p = &w.pits[pr.on_ix.unwrap()];
@@ -395,7 +395,7 @@ pub fn draw_probe(pen: &Pen, w: &World, pr: &cogs_sim::Probe) {
             let b = pr.tbox;
             (c.x + b[0], c.x + b[1], c.y + b[2], c.y + b[3])
         };
-        let ink = alpha(SEL, 0.55);
+        let ink = alpha(pal().sel, 0.55);
         if pr.axis == cogs_sim::Axis::Y {
             let (rx, ty) = (x1 + g, y1 + (y0 - y1) * y);
             pen.line(rx, y0, rx, y1, 1.0, ink);
@@ -408,16 +408,16 @@ pub fn draw_probe(pen: &Pen, w: &World, pr: &cogs_sim::Probe) {
             pen.dashed(q.0, q.1, tx, ry, 1.0, ink, 2.0, 3.0, 0.0);
         }
     }
-    pen.circle(q.0, q.1, 3.2 * px, 1.0, SEL);
-    pen.line(q.0 - 5.0 * px, q.1, q.0 + 5.0 * px, q.1, 1.0, SEL);
-    pen.line(q.0, q.1 - 5.0 * px, q.0, q.1 + 5.0 * px, 1.0, SEL);
+    pen.circle(q.0, q.1, 3.2 * px, 1.0, pal().sel);
+    pen.line(q.0 - 5.0 * px, q.1, q.0 + 5.0 * px, q.1, 1.0, pal().sel);
+    pen.line(q.0, q.1 - 5.0 * px, q.0, q.1 + 5.0 * px, 1.0, pal().sel);
     let mut drawn: Vec<Part> = Vec::new();
     for t in pr.to.into_iter().chain(pr.more.iter().map(|l| l.to)) {
         if drawn.contains(&t) { continue }
         drawn.push(t);
         if let Some(b) = part_point(w, t) {
-            pen.dashed(q.0, q.1, b.0, b.1, 1.0, alpha(SEL, 0.6), 2.0, 3.0, 0.0);
-            pen.fill(b.0, b.1, 2.0 * px, SEL);
+            pen.dashed(q.0, q.1, b.0, b.1, 1.0, alpha(pal().sel, 0.6), 2.0, 3.0, 0.0);
+            pen.fill(b.0, b.1, 2.0 * px, pal().sel);
         }
     }
 }
@@ -440,10 +440,10 @@ pub fn draw_windows(pen: &Pen, w: &World, show: impl Fn(u32, u32) -> bool) {
                 continue;
             }
             let Some((beta, half, s)) = cogs_sim::sim::hit_window(c, arm, pad) else { continue };
-            pen.arc(c.x, c.y, s, beta - half, beta + half, 1.0, FAINT);
+            pen.arc(c.x, c.y, s, beta - half, beta + half, 1.0, pal().faint);
             if c.w != 0.0 {
                 let e = if c.w > 0.0 { beta - half } else { beta + half };
-                pen.line(c.x, c.y, c.x + e.cos() * s, c.y + e.sin() * s, 1.0, FAINT);
+                pen.line(c.x, c.y, c.x + e.cos() * s, c.y + e.sin() * s, 1.0, pal().faint);
             }
         }
     }
@@ -494,8 +494,8 @@ pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32
             drawn.push(t);
             let Some(b) = part_point(w, t) else { continue };
             let live = w.voice(t).map(|v| v.kind) == Some(VoiceKind::Wave);
-            pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(SEL, if live { 0.7 } else { 0.3 }), 2.0, 3.0, 0.0);
-            pen.fill(b.0, b.1, 2.0 * pen.px(), SEL);
+            pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().sel, if live { 0.7 } else { 0.3 }), 2.0, 3.0, 0.0);
+            pen.fill(b.0, b.1, 2.0 * pen.px(), pal().sel);
         }
     }
     let big = w.s.zoom >= 1.2;
@@ -570,29 +570,29 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
             draw_cam(pen, &cam, &c, 0.0);
         }
         "probe" => {
-            pen.circle(-8.0, 6.0, 12.0, 1.0, DIM);
+            pen.circle(-8.0, 6.0, 12.0, 1.0, pal().dim);
             let q = (-8.0 + (-1.0f64).cos() * 10.0, 6.0 + (-1.0f64).sin() * 10.0);
-            pen.circle(q.0, q.1, 3.0, 1.0, SEL);
-            pen.line(q.0 - 5.0, q.1, q.0 + 5.0, q.1, 1.0, SEL);
-            pen.line(q.0, q.1 - 5.0, q.0, q.1 + 5.0, 1.0, SEL);
-            pen.line(16.0, -12.0, 16.0, 18.0, 1.0, SEL);
-            pen.line(13.0, q.1, 19.0, q.1, 1.0, SEL);
-            pen.dashed(q.0, q.1, 16.0, q.1, 1.0, SEL, 2.0, 3.0, 0.0);
+            pen.circle(q.0, q.1, 3.0, 1.0, pal().sel);
+            pen.line(q.0 - 5.0, q.1, q.0 + 5.0, q.1, 1.0, pal().sel);
+            pen.line(q.0, q.1 - 5.0, q.0, q.1 + 5.0, 1.0, pal().sel);
+            pen.line(16.0, -12.0, 16.0, 18.0, 1.0, pal().sel);
+            pen.line(13.0, q.1, 19.0, q.1, 1.0, pal().sel);
+            pen.dashed(q.0, q.1, 16.0, q.1, 1.0, pal().sel, 2.0, 3.0, 0.0);
         }
         "field" => {
-            pen.radial(0.0, 0.0, 22.0, &[(0.0, hex_a(0x81a1c1, 0.45)), (0.5, hex_a(0x81a1c1, 0.25)), (1.0, hex_a(0x81a1c1, 0.0))]);
+            pen.radial(0.0, 0.0, 22.0, &[(0.0, alpha(pal().blue, 0.45)), (0.5, alpha(pal().blue, 0.25)), (1.0, alpha(pal().blue, 0.0))]);
             let w = (1.2 * pen.s) as f32;
-            pen.circle(0.0, 0.0, 7.0, w, hex_a(0x81a1c1, 1.0));
-            field_glyph(pen, "delay", 0.0, 0.0, 5.0, w, hex_a(0x81a1c1, 1.0));
+            pen.circle(0.0, 0.0, 7.0, w, alpha(pal().blue, 1.0));
+            field_glyph(pen, "delay", 0.0, 0.0, 5.0, w, alpha(pal().blue, 1.0));
         }
         "pad" => draw_pad(pen, 0.0, 0.0, 11.0, VoiceKind::Kick, f64::NEG_INFINITY, 0.0, 500.0),
         "belt" => {
-            pen.circle(-12.0, 0.0, 9.0, 1.0, DIM);
-            pen.circle(14.0, 0.0, 6.0, 1.0, DIM);
+            pen.circle(-12.0, 0.0, 9.0, 1.0, pal().dim);
+            pen.circle(14.0, 0.0, 6.0, 1.0, pal().dim);
             let w = (1.5 * pen.s) as f32;
             let d = (3.0 * pen.s) as f32;
-            pen.dashed(-12.0, -9.0, 14.0, -6.0, w, DIM, d, d, 0.0);
-            pen.dashed(-12.0, 9.0, 14.0, 6.0, w, DIM, d, d, 0.0);
+            pen.dashed(-12.0, -9.0, 14.0, -6.0, w, pal().dim, d, d, 0.0);
+            pen.dashed(-12.0, 9.0, 14.0, 6.0, w, pal().dim, d, d, 0.0);
         }
         "string" => {
             let s = Str {
@@ -603,10 +603,10 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
         }
         "sphere" => {
             draw_pit(pen, 0.0, 0.0, 40.0, f64::NEG_INFINITY);
-            pen.dashed(-8.0, 8.0, 6.0, -17.0, 1.0, DIM, 2.0, 2.0, 0.0);
-            pen.dashed(6.0, -17.0, 13.0, -3.0, 1.0, DIM, 2.0, 2.0, 0.0);
+            pen.dashed(-8.0, 8.0, 6.0, -17.0, 1.0, pal().dim, 2.0, 2.0, 0.0);
+            pen.dashed(6.0, -17.0, 13.0, -3.0, 1.0, pal().dim, 2.0, 2.0, 0.0);
             let a = -PI / 2.0 + 0.33;
-            pen.arc(0.0, 0.0, 20.0, a - 0.3, a + 0.3, 1.5, HOT);
+            pen.arc(0.0, 0.0, 20.0, a - 0.3, a + 0.3, 1.5, pal().hot);
             for (x, y, m) in [(-7.0, 8.0, 48), (11.0, -2.0, 60), (4.0, 11.0, 72)] {
                 draw_ball(pen, x, y, ball_r(m) * 0.42, m, f64::NEG_INFINITY, false);
             }

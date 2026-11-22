@@ -1,32 +1,58 @@
-//! The palette, hardcoded to Nord (nordtheme.com), and a pen an egui painter with the stage's world→screen transform, drawing as the JS
+//! The palette (the current theme's, `pal()`: see theme.rs), and a pen an egui painter with the stage's world→screen transform, drawing as the JS
 //! canvas does (widths in screen px, lengths in world units).
 
 use egui::{epaint::Mesh, pos2, Color32, Painter, Pos2, Shape, Stroke, Vec2};
 use std::f64::consts::TAU;
 
+pub use super::theme::{pal, Theme};
+
+/// The old names, Nord's colours whatever the theme: kept so code written against them still builds until it is
+/// converted.
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const BG: Color32 = Color32::from_rgb(0x2e, 0x34, 0x40); // nord0
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const FG: Color32 = Color32::from_rgb(0xd8, 0xde, 0xe9); // nord4
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
+pub const BRIGHT: Color32 = Color32::from_rgb(0xe5, 0xe9, 0xf0); // nord5
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const DIM: Color32 = Color32::from_rgb(0x61, 0x6e, 0x88); // nord3, brightened
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const FAINT: Color32 = Color32::from_rgb(0x36, 0x3c, 0x4a); // between nord0 and nord1
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const LINE: Color32 = Color32::from_rgb(0x43, 0x4c, 0x5e); // nord2
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const HOT: Color32 = Color32::from_rgb(0xeb, 0xcb, 0x8b); // nord13
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const SEL: Color32 = Color32::from_rgb(0x88, 0xc0, 0xd0); // nord8
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const BAD: Color32 = Color32::from_rgb(0xbf, 0x61, 0x6a); // nord11
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const READ: Color32 = Color32::from_rgb(0x8f, 0xbc, 0xbb); // nord7
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const PAD: Color32 = Color32::from_rgb(0x3b, 0x42, 0x52); // nord1
 /// The darkest well: text fields, graph backgrounds (nord0, darker).
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const DEEP: Color32 = Color32::from_rgb(0x24, 0x29, 0x33);
 /// Captions and quiet labels: between nord3 and nord4.
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const CAPTION: Color32 = Color32::from_rgb(0x8f, 0x9b, 0xb3);
 /// Raised and pressed fills: nord3 and a step above it.
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const RAISE: Color32 = Color32::from_rgb(0x4c, 0x56, 0x6a);
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const RAISE2: Color32 = Color32::from_rgb(0x5a, 0x65, 0x7c);
 /// Text on an accent fill: nord0.
-pub const INK: Color32 = BG;
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
+pub const INK: Color32 = Color32::from_rgb(0x2e, 0x34, 0x40);
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const ORANGE: Color32 = Color32::from_rgb(0xd0, 0x87, 0x70); // nord12
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const GREEN: Color32 = Color32::from_rgb(0xa3, 0xbe, 0x8c); // nord14
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const PURPLE: Color32 = Color32::from_rgb(0xb4, 0x8e, 0xad); // nord15
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const BLUE: Color32 = Color32::from_rgb(0x81, 0xa1, 0xc1); // nord9
+#[deprecated(note = "the palette is themed: use pal().<role> (cogs-rs/tools/theme_convert.py converts)")]
 pub const DEEPBLUE: Color32 = Color32::from_rgb(0x5e, 0x81, 0xac); // nord10
 
 /// A colour at alpha a (premultiplied, as egui keeps them).
@@ -74,7 +100,7 @@ impl<'a> Pen<'a> {
     /// hot(t, base): lit while the flash lasts.
     pub fn hot(&self, t: f64, base: Color32) -> Color32 {
         let e = self.glow(t);
-        if e <= 0.03 { base } else { alpha(HOT, (0.35 + 0.65 * e) as f32) }
+        if e <= 0.03 { base } else { alpha(pal().hot, (0.35 + 0.65 * e) as f32) }
     }
 
     pub fn line(&self, x1: f64, y1: f64, x2: f64, y2: f64, w: f32, c: Color32) {

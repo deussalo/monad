@@ -976,15 +976,15 @@ impl Stage {
             let dd = (dx * dx + dy * dy).sqrt().max(1.0);
             let from = (b.cx + dx / dd * (r + b.bw), b.cy + dy / dd * (r + b.bw));
             if dd > r + b.bw {
-                p.extend(egui::Shape::dashed_line(&[self.scr(from), self.scr(l)], Stroke::new(1.0, alpha(SEL, 0.7 * ea)), 3.0, 3.0));
-                p.circle_filled(self.scr(l), 2.5, alpha(SEL, ea));
+                p.extend(egui::Shape::dashed_line(&[self.scr(from), self.scr(l)], Stroke::new(1.0, alpha(pal().sel, 0.7 * ea)), 3.0, 3.0));
+                p.circle_filled(self.scr(l), 2.5, alpha(pal().sel, ea));
             }
             // a disc behind the ring, so it reads over the machine
-            p.circle_filled(self.scr((b.cx, b.cy)), (r + b.bw + 1.0) as f32, alpha(BG, 0.92 * ea));
+            p.circle_filled(self.scr((b.cx, b.cy)), (r + b.bw + 1.0) as f32, alpha(pal().bg, 0.92 * ea));
             if let Some((who, what)) = &b.hub {
-                p.text(self.scr((b.cx, b.cy - 7.0)), Align2::CENTER_CENTER, who, FontId::proportional(11.0), alpha(DIM, ea));
+                p.text(self.scr((b.cx, b.cy - 7.0)), Align2::CENTER_CENTER, who, FontId::proportional(11.0), alpha(pal().dim, ea));
                 let what: String = if what.chars().count() > 14 { what.chars().take(13).collect::<String>() + "…" } else { what.clone() };
-                p.text(self.scr((b.cx, b.cy + 8.0)), Align2::CENTER_CENTER, what, FontId::proportional(12.0), alpha(FG, ea));
+                p.text(self.scr((b.cx, b.cy + 8.0)), Align2::CENTER_CENTER, what, FontId::proportional(12.0), alpha(pal().fg, ea));
             }
         }
         let active_i = match &self.gesture {
@@ -1000,7 +1000,7 @@ impl Stage {
             let m = ((a1 - a0) * (r + b.bw) / 4.0).ceil().max(4.0) as usize;
             let mut mesh = egui::epaint::Mesh::default();
             let patch = matches!(sec.action, Some(Act::Patch));
-            let fill = alpha(if active || patch { PAD } else { BG }, ea);
+            let fill = alpha(if active || patch { pal().pad } else { pal().bg }, ea);
             let mut outline = Vec::new();
             for j in 0..=m {
                 let a = a0 + (a1 - a0) * j as f64 / m as f64;
@@ -1017,12 +1017,12 @@ impl Stage {
             for j in (0..=m).rev() {
                 outline.push(at(a0 + (a1 - a0) * j as f64 / m as f64, r - b.bw));
             }
-            p.add(egui::Shape::closed_line(outline, Stroke::new(if patch { 1.5 } else { 1.0 }, alpha(if patch { HOT } else { FAINT }, ea))));
+            p.add(egui::Shape::closed_line(outline, Stroke::new(if patch { 1.5 } else { 1.0 }, alpha(if patch { pal().hot } else { pal().faint }, ea))));
             let rv = r + b.bw - 5.0;
             let val = sec.key.as_ref().map(|k| get(w, k));
-            let mut ink = if sec.toggle { if val.as_ref().map_or(0.0, |v| v.n()) != 0.0 { HOT } else { DIM } } else if active { HOT } else { FG };
+            let mut ink = if sec.toggle { if val.as_ref().map_or(0.0, |v| v.n()) != 0.0 { pal().hot } else { pal().dim } } else if active { pal().hot } else { pal().fg };
             if sec.action.is_some() && matches!(sec.action, Some(Act::Share)) && self.now - self.seal_at < 0.9 {
-                ink = HOT;
+                ink = pal().hot;
             }
             if let (Some(opts), Some(v)) = (&sec.options, &val) {
                 let mm = opts.len();
@@ -1030,7 +1030,7 @@ impl Stage {
                 for j in 0..mm {
                     let a = a0 + 0.12 + (a1 - a0 - 0.24) * if mm == 1 { 0.5 } else { j as f64 / (mm - 1) as f64 };
                     let on = cur == Some(j);
-                    p.circle_filled(at(a, rv), if on { 2.6 } else { 1.5 }, alpha(if on { HOT } else { DIM }, ea));
+                    p.circle_filled(at(a, rv), if on { 2.6 } else { 1.5 }, alpha(if on { pal().hot } else { pal().dim }, ea));
                 }
             } else if let (None, Some(v)) = (&sec.action, &val) {
                 let nv = sec.norm(v.n()).clamp(0.0, 1.0);
@@ -1040,16 +1040,16 @@ impl Stage {
                     let pts: Vec<Pos2> = (0..=mm).map(|j| at(from + (to - from) * j as f64 / mm as f64, rv)).collect();
                     p.add(egui::Shape::line(pts, Stroke::new(wd, c)));
                 };
-                arc(a0 + 0.08, a1 - 0.08, 1.0, alpha(DIM, ea));
-                arc(a0 + 0.08, ae.max(a0 + 0.081), 2.0, alpha(FG, ea));
-                p.circle_filled(at(ae, rv), 2.6, alpha(HOT, ea));
+                arc(a0 + 0.08, a1 - 0.08, 1.0, alpha(pal().dim, ea));
+                arc(a0 + 0.08, ae.max(a0 + 0.081), 2.0, alpha(pal().fg, ea));
+                p.circle_filled(at(ae, rv), 2.6, alpha(pal().hot, ea));
             }
             if b.labels {
                 // words: the label, and the value under it (an action: its glyph and its name)
                 let c = at(am, r - 2.0);
                 if patch {
-                    self.icons.paint(p, "MixerVertical", false, Rect::from_center_size(c - vec2(0.0, 7.0), vec2(16.0, 16.0)), alpha(HOT, ea));
-                    p.text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "patch", FontId::proportional(11.0), alpha(HOT, ea));
+                    self.icons.paint(p, "MixerVertical", false, Rect::from_center_size(c - vec2(0.0, 7.0), vec2(16.0, 16.0)), alpha(pal().hot, ea));
+                    p.text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "patch", FontId::proportional(11.0), alpha(pal().hot, ea));
                     continue;
                 }
                 let (label, value) = match (&sec.action, &val) {
@@ -1058,10 +1058,10 @@ impl Stage {
                     _ => (sec.label.clone(), String::new()),
                 };
                 let size = if label.chars().count() > 9 { 10.0 } else { 11.0 };
-                p.text(c - vec2(0.0, 7.0), Align2::CENTER_CENTER, label, FontId::proportional(size), alpha(super::pen::CAPTION, ea));
+                p.text(c - vec2(0.0, 7.0), Align2::CENTER_CENTER, label, FontId::proportional(size), alpha(pal().caption, ea));
                 let n = value.chars().count();
                 let value: String = if n > 10 { value.chars().take(9).collect::<String>() + "…" } else { value };
-                p.text(c + vec2(0.0, 7.0), Align2::CENTER_CENTER, value, FontId::proportional(if n > 7 { 11.5 } else { 13.0 }), alpha(if active { HOT } else { FG }, ea));
+                p.text(c + vec2(0.0, 7.0), Align2::CENTER_CENTER, value, FontId::proportional(if n > 7 { 11.5 } else { 13.0 }), alpha(if active { pal().hot } else { pal().fg }, ea));
                 continue;
             }
             // the icon

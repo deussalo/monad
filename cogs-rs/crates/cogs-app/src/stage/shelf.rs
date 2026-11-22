@@ -220,7 +220,7 @@ impl Stage {
     fn draw_shelf(&mut self, p: &egui::Painter) {
         let top = self.shelf_top();
         let r = Rect::from_min_max(self.scr((0.0, top)), self.scr((self.cw, self.ch)));
-        p.rect_filled(r, 0.0, BG);
+        p.rect_filled(r, 0.0, pal().bg);
         let sw = self.slot_w();
         let clip = p.with_clip_rect(Rect::from_min_max(self.scr((0.0, top + 1.0)), self.scr((self.cw, top + SHELF_H as f64))));
         for (i, kind) in PARTS.iter().enumerate() {
@@ -234,16 +234,16 @@ impl Stage {
             draw_part_icon(&pen, kind);
             if self.armed == Some(*kind) {
                 let rr = Rect::from_min_max(self.scr((sw * i as f64 - self.shelf_x + 2.0, top + 2.0)), self.scr((sw * (i + 1) as f64 - self.shelf_x - 2.0, top + SHELF_H as f64 - 2.0)));
-                p.rect_stroke(rr, 0.0, Stroke::new(1.0, HOT), egui::StrokeKind::Inside);
+                p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal().hot), egui::StrokeKind::Inside);
             }
         }
         if self.scrap {
             // the tray dims, and pulses red: letting go here deletes
-            p.rect_filled(r, 0.0, alpha(BG, 0.65));
+            p.rect_filled(r, 0.0, alpha(pal().bg, 0.65));
             let a = 0.2 + 0.08 * (self.now * 1000.0 / 90.0).sin();
-            p.rect_filled(r, 0.0, alpha(BAD, a as f32));
+            p.rect_filled(r, 0.0, alpha(pal().bad, a as f32));
         }
-        p.line_segment([self.scr((0.0, top)), self.scr((self.cw, top))], Stroke::new(1.0, FAINT));
+        p.line_segment([self.scr((0.0, top)), self.scr((self.cw, top))], Stroke::new(1.0, pal().faint));
         // more parts past either edge: the tray fades out there
         for (on, x0, x1) in [(self.shelf_x > 1.0, 0.0, 28.0), (self.shelf_x < self.shelf_max() - 1.0, self.cw, self.cw - 28.0)] {
             if !on {
@@ -251,10 +251,10 @@ impl Stage {
             }
             let mut m = egui::epaint::Mesh::default();
             let (a, b) = (self.scr((x0, top + 1.0)), self.scr((x1, top + SHELF_H as f64)));
-            m.colored_vertex(pos2(a.x, a.y), BG);
+            m.colored_vertex(pos2(a.x, a.y), pal().bg);
             m.colored_vertex(pos2(b.x, a.y), Color32::TRANSPARENT);
             m.colored_vertex(pos2(b.x, b.y), Color32::TRANSPARENT);
-            m.colored_vertex(pos2(a.x, b.y), BG);
+            m.colored_vertex(pos2(a.x, b.y), pal().bg);
             m.add_triangle(0, 1, 2);
             m.add_triangle(0, 2, 3);
             p.add(egui::Shape::mesh(m));
@@ -266,11 +266,11 @@ impl Stage {
         let bpm = if w.s.bpm != 0.0 { w.s.bpm } else { w.cogs.iter().map(|c| w.motor_rpm(c)).find(|r| *r != 0.0).unwrap_or(0.0).abs() };
         let a = (w.clock.view * std::f64::consts::PI * bpm / 60.0) as f32;
         let k = if w.clock.paused { 0.45 } else { 1.0 };
-        p.circle_stroke(c, 13.0, Stroke::new(1.0, alpha(DIM, k)));
+        p.circle_stroke(c, 13.0, Stroke::new(1.0, alpha(pal().dim, k)));
         let d = vec2(a.cos(), a.sin()) * 13.0;
-        p.line_segment([c - d, c + d], Stroke::new(1.0, alpha(FG, k)));
-        p.circle_filled(c - d, 2.0, alpha(FG, k));
-        p.circle_filled(c + d, 2.0, alpha(FG, k));
+        p.line_segment([c - d, c + d], Stroke::new(1.0, alpha(pal().fg, k)));
+        p.circle_filled(c - d, 2.0, alpha(pal().fg, k));
+        p.circle_filled(c + d, 2.0, alpha(pal().fg, k));
     }
     fn draw_buttons(&mut self, p: &egui::Painter, w: &World) {
         for (b, r) in self.buttons(w) {
@@ -280,29 +280,29 @@ impl Stage {
                 me.icons.paint(p, name, flip, ir, tint);
             };
             match b {
-                Btn::Edit => icon(self, if self.editor_mode(w) == Some("notes") { "Piano" } else { "MixerVertical" }, false, FG),
-                Btn::Balls => icon(self, "Piano", false, FG),
+                Btn::Edit => icon(self, if self.editor_mode(w) == Some("notes") { "Piano" } else { "MixerVertical" }, false, pal().fg),
+                Btn::Balls => icon(self, "Piano", false, pal().fg),
                 Btn::Rec => {
                     if self.io.recording {
-                        p.rect_filled(r, 8.0, PAD);
+                        p.rect_filled(r, 8.0, pal().pad);
                     }
-                    icon(self, "Record", false, HOT)
+                    icon(self, "Record", false, pal().hot)
                 }
-                Btn::Zero => icon(self, "Zero", false, FG),
-                Btn::Copy => icon(self, "Copy", false, FG),
-                Btn::Paste => icon(self, "Clipboard", false, FG),
-                Btn::Delete => icon(self, "Trash", false, FG),
-                Btn::Undo => icon(self, "Reset", false, alpha(FG, if self.edits.can_undo() { 1.0 } else { 0.3 })),
-                Btn::Redo => icon(self, "Reset", true, alpha(FG, if self.edits.can_redo() { 1.0 } else { 0.3 })),
-                Btn::Start => icon(self, "TrackPrevious", false, if w.clock.at_start { HOT } else { FG }),
+                Btn::Zero => icon(self, "Zero", false, pal().fg),
+                Btn::Copy => icon(self, "Copy", false, pal().fg),
+                Btn::Paste => icon(self, "Clipboard", false, pal().fg),
+                Btn::Delete => icon(self, "Trash", false, pal().fg),
+                Btn::Undo => icon(self, "Reset", false, alpha(pal().fg, if self.edits.can_undo() { 1.0 } else { 0.3 })),
+                Btn::Redo => icon(self, "Reset", true, alpha(pal().fg, if self.edits.can_redo() { 1.0 } else { 0.3 })),
+                Btn::Start => icon(self, "TrackPrevious", false, if w.clock.at_start { pal().hot } else { pal().fg }),
                 Btn::Fit => {
                     let lost = self.machine_lost(w);
-                    icon(self, "EnterFullScreen", false, if lost { HOT } else { FG })
+                    icon(self, "EnterFullScreen", false, if lost { pal().hot } else { pal().fg })
                 }
-                Btn::Room => icon(self, "MixerHorizontal", false, if self.room { HOT } else { FG }),
+                Btn::Room => icon(self, "MixerHorizontal", false, if self.room { pal().hot } else { pal().fg }),
                 Btn::Midi => {
                     let on = self.io.midi_connected;
-                    let (bg, ink) = if on { (SEL, BG) } else { (PAD, SEL) };
+                    let (bg, ink) = if on { (pal().sel, pal().bg) } else { (pal().pad, pal().sel) };
                     p.rect_filled(r, 8.0, bg);
                     // the Bluetooth rune, stroked
                     let o = r.left_center() + vec2(10.0, -8.0);
@@ -323,9 +323,9 @@ impl Stage {
         }
         let top = self.ch - INTERACTION_H as f64 - self.safe_bot;
         let r = Rect::from_min_max(self.scr((0.0, top)), self.scr((self.cw, self.ch)));
-        p.rect_filled(r, 0.0, BG);
-        p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, LINE));
-        p.text(self.scr((self.cw / 2.0, top + INTERACTION_H as f64 / 2.0)), Align2::CENTER_CENTER, text, FontId::monospace(14.0), HOT);
+        p.rect_filled(r, 0.0, pal().bg);
+        p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, pal().line));
+        p.text(self.scr((self.cw / 2.0, top + INTERACTION_H as f64 / 2.0)), Align2::CENTER_CENTER, text, FontId::monospace(14.0), pal().hot);
     }
 
     // ---------- the readout ----------
@@ -388,7 +388,7 @@ impl Stage {
         let Some((id, anchor)) = from_gesture.or(from_grip) else { return };
         let Some(l) = self.ratio_line(w, id, anchor) else { return };
         let (Some(c), Some(a)) = (w.cog(id), w.cog(l.other)) else { return };
-        let ink = if l.snapped { HOT } else { FG };
+        let ink = if l.snapped { pal().hot } else { pal().fg };
         let (sc, sa) = (self.to_screen(w, c.x, c.y), self.to_screen(w, a.x, a.y));
         p.extend(egui::Shape::dashed_line(&[self.scr(sc), self.scr(sa)], Stroke::new(1.5, alpha(ink, 0.8)), 5.0, 4.0));
         p.circle_stroke(self.scr(sa), (a.radius() * w.s.zoom + 5.0) as f32, Stroke::new(1.5, alpha(ink, 0.8)));
@@ -397,10 +397,10 @@ impl Stage {
         let (hw, hh) = (80.0, 27.0);
         let (x, y) = (self.cw / 2.0, t + hh + 10.0);
         let r = Rect::from_center_size(self.scr((x, y)), vec2(2.0 * hw as f32, 2.0 * hh as f32));
-        p.rect_filled(r, 10.0, alpha(BG, 0.95));
+        p.rect_filled(r, 10.0, alpha(pal().bg, 0.95));
         p.rect_stroke(r, 10.0, Stroke::new(if l.snapped { 2.0 } else { 1.0 }, ink), egui::StrokeKind::Inside);
         p.text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, &l.big, FontId::proportional(21.0), ink);
-        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, &l.small, FontId::proportional(11.0), FG);
+        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, &l.small, FontId::proportional(11.0), pal().fg);
     }
     pub(super) fn readout_of(&self, w: &World, g: &Gesture) -> Option<String> {
         let kind_label = |k: cogs_sim::VoiceKind| match k {

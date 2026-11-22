@@ -74,9 +74,6 @@ const BALLS_HEAD: f64 = 30.0;
 const BALLS_ROW: f64 = 80.0;
 const BALLS_LOW: i32 = 48;
 const BALLS_HIGH: i32 = 83;
-/// The toolbars' small words, and what a tool that can't act now looks like: dimmed, still legible.
-const CAPTION: Color32 = super::pen::CAPTION;
-const DISABLED: Color32 = super::pen::RAISE;
 
 /// The notes sheet's popovers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -424,8 +421,8 @@ impl Stage {
         }
         let sheet = Rect::from_min_max(self.scr((0.0, top)), self.scr((self.cw, self.ch)));
         let round = if kind == SheetKind::Panel { 0 } else { 12 };
-        p.rect_filled(sheet, egui::CornerRadius { nw: round, ne: round, sw: 0, se: 0 }, BG);
-        p.line_segment([sheet.left_top(), sheet.right_top()], Stroke::new(1.0, LINE));
+        p.rect_filled(sheet, egui::CornerRadius { nw: round, ne: round, sw: 0, se: 0 }, pal().bg);
+        p.line_segment([sheet.left_top(), sheet.right_top()], Stroke::new(1.0, pal().line));
         style(ui);
         match kind {
             SheetKind::Notes => self.show_notes(ui, w, top, min),
@@ -436,7 +433,7 @@ impl Stage {
         // the grab
         if let Some((a, _)) = self.grab_band() {
             let c = self.scr((self.cw / 2.0, a + GRAB_H / 2.0));
-            p.rect_filled(Rect::from_center_size(c, vec2(40.0, 4.0)), 2.0, if min { HOT } else { DIM });
+            p.rect_filled(Rect::from_center_size(c, vec2(40.0, 4.0)), 2.0, if min { pal().hot } else { pal().dim });
         }
     }
 
@@ -458,11 +455,11 @@ impl Stage {
                 let mut g2 = g;
                 g2.rect = g.rect.translate(self.rect.min.to_vec2());
                 r.draw(ui.painter(), w, &g2, self.now);
-                ui.painter().rect_stroke(g2.rect, 6.0, Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
+                ui.painter().rect_stroke(g2.rect, 6.0, Stroke::new(1.0, pal().line), egui::StrokeKind::Outside);
             }
             let (_, chips_y, _) = self.notes_layout();
             changed |= self.notes_chips(ui, w, chips_y);
-            ui.painter().line_segment([self.scr((0.0, strip)), self.scr((self.cw, strip))], Stroke::new(1.0, LINE));
+            ui.painter().line_segment([self.scr((0.0, strip)), self.scr((self.cw, strip))], Stroke::new(1.0, pal().line));
         }
         changed |= self.notes_toolbar(ui, w, bar_y);
         changed |= self.notes_popover(ui, w);
@@ -495,16 +492,16 @@ impl Stage {
         let font = FontId::proportional(14.0);
         let mut x = 8.0f32;
         for (pop, text) in chips {
-            let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), FG).size().x;
+            let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), pal().fg).size().x;
             let r = Rect::from_min_size(self.scr((x as f64, y)), vec2(tw + 22.0, CHIPS_H as f32));
             x += tw + 22.0 + 6.0;
             let open = self.pop.map(|p| p.0) == Some(pop);
             let resp = ui.interact(r, ui.scope_id().with(("chip", pop as u8)), egui::Sense::click());
-            ui.painter().rect_filled(r, 20.0, if open { LINE } else { PAD });
+            ui.painter().rect_filled(r, 20.0, if open { pal().line } else { pal().pad });
             if open {
-                ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, HOT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(r, 20.0, Stroke::new(1.0, pal().hot), egui::StrokeKind::Inside);
             }
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, text, font.clone(), FG);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, text, font.clone(), pal().fg);
             if resp.clicked() {
                 self.toggle_pop(pop, r);
             }
@@ -531,10 +528,10 @@ impl Stage {
         let resp = ui.interact(sr, ui.scope_id().with("snap"), egui::Sense::click());
         let open = self.pop.map(|p| p.0) == Some(Pop::Snap);
         if open {
-            ui.painter().rect_filled(sr.shrink(2.0), 8.0, LINE);
+            ui.painter().rect_filled(sr.shrink(2.0), 8.0, pal().line);
         }
-        ui.painter().text(sr.center() - vec2(0.0, 6.0), Align2::CENTER_CENTER, SNAPS[snap].3, FontId::proportional(15.0), HOT);
-        ui.painter().text(sr.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, "snap", FontId::proportional(11.0), CAPTION);
+        ui.painter().text(sr.center() - vec2(0.0, 6.0), Align2::CENTER_CENTER, SNAPS[snap].3, FontId::proportional(15.0), pal().hot);
+        ui.painter().text(sr.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, "snap", FontId::proportional(11.0), pal().caption);
         if resp.clicked() {
             self.toggle_pop(Pop::Snap, sr);
         }
@@ -544,7 +541,7 @@ impl Stage {
             let r = at(i as f64, 0.0);
             let resp = ui.interact(r, ui.scope_id().with(("tool", i)), egui::Sense::click());
             if *on {
-                ui.painter().rect_filled(r.shrink(3.0), 8.0, LINE);
+                ui.painter().rect_filled(r.shrink(3.0), 8.0, pal().line);
             }
             self.paint_tool(ui.painter(), *tool, r.translate(vec2(0.0, -6.0)), *on, true);
             let cap = match tool {
@@ -556,7 +553,7 @@ impl Stage {
                 Tool::Rec => "record",
                 _ => "more",
             };
-            ui.painter().text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, cap, FontId::proportional(11.0), if *on { HOT } else { CAPTION });
+            ui.painter().text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, cap, FontId::proportional(11.0), if *on { pal().hot } else { pal().caption });
             if resp.clicked() {
                 self.buzz(6);
                 match tool {
@@ -633,11 +630,11 @@ impl Stage {
             Tool::Redo => "redo",
             _ => "close",
         };
-        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, cap, FontId::proportional(11.0), if enabled { CAPTION } else { DISABLED });
+        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, cap, FontId::proportional(11.0), if enabled { pal().caption } else { pal().raise });
     }
 
     fn paint_tool(&mut self, p: &egui::Painter, tool: Tool, r: Rect, on: bool, enabled: bool) {
-        let ink = if !enabled { DISABLED } else if on { HOT } else { FG };
+        let ink = if !enabled { pal().raise } else if on { pal().hot } else { pal().fg };
         let c = r.center();
         let ir = Rect::from_center_size(c, vec2(20.0, 20.0));
         let stroke = Stroke::new(1.6, ink);
@@ -670,9 +667,9 @@ impl Stage {
                 p.line_segment([c + vec2(-7.0 * s, -6.5), c + vec2(-7.0 * s, 6.5)], stroke);
             }
             Tool::Rec => {
-                p.circle_filled(c, 7.0, if enabled { BAD } else { ink });
+                p.circle_filled(c, 7.0, if enabled { pal().bad } else { ink });
                 if on {
-                    p.circle_stroke(c, 10.5, Stroke::new(1.5, BAD));
+                    p.circle_stroke(c, 10.5, Stroke::new(1.5, pal().bad));
                 }
             }
             Tool::More => {
@@ -719,7 +716,7 @@ impl Stage {
         let k = |key| Key::Track(id, key);
         let resp = area.show(ui.ctx(), |ui| {
             style(ui);
-            egui::Frame::popup(ui.style()).fill(PAD).corner_radius(12.0).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::popup(ui.style()).fill(pal().pad).corner_radius(12.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(width - 20.0);
                 match pop {
                     Pop::Key => {
@@ -884,10 +881,10 @@ impl Stage {
                         for j in 0..n {
                             let on = kk > 0 && ((j + rot) * kk).rem_euclid(n.max(1)) < kk;
                             let cr = Rect::from_min_size(pos2(rr.min.x + j as f32 * cell, rr.min.y), vec2((cell - 1.0).max(1.0), 22.0));
-                            ui.painter().rect_filled(cr, 2.0, if on { HOT } else { LINE });
+                            ui.painter().rect_filled(cr, 2.0, if on { pal().hot } else { pal().line });
                         }
                         ui.add_space(6.0);
-                        if ui.add_sized([width - 20.0, 40.0], egui::Button::new(RichText::new("fill the ring").color(BG)).fill(HOT)).clicked() {
+                        if ui.add_sized([width - 20.0, 40.0], egui::Button::new(RichText::new("fill the ring").color(pal().bg)).fill(pal().hot)).clicked() {
                             let b = (self.brush.eu_ring, self.brush.eu_k as i64, self.brush.eu_rot as i64, self.brush.p, self.brush.v);
                             if let Some(r) = &mut self.roll {
                                 r.euclid(w, b.0, b.1, b.2, b.3, b.4);
@@ -938,7 +935,7 @@ impl Stage {
                             changed = true;
                             close = true;
                         }
-                        if ui.add_sized([width - 20.0, 40.0], egui::Button::new(RichText::new("drop the track").color(BAD))).clicked() {
+                        if ui.add_sized([width - 20.0, 40.0], egui::Button::new(RichText::new("drop the track").color(pal().bad))).clicked() {
                             w.cogs[ci].track = None;
                             self.sheet = None;
                             changed = true;
@@ -977,8 +974,8 @@ impl Stage {
         let (notes, balls) = (w.pits[pi].notes.clone(), w.pits[pi].balls.iter().map(|b| b.note).collect::<Vec<_>>());
         let head = format!("{} note{} · {} ball{}", notes.len(), if notes.len() == 1 { "" } else { "s" }, balls.len(), if balls.len() == 1 { "" } else { "s" });
         let hr = Rect::from_min_size(area.min, vec2(area.width(), BALLS_HEAD as f32 - 6.0));
-        cui.painter().text(hr.left_center(), Align2::LEFT_CENTER, "sphere notes", FontId::proportional(14.0), FG);
-        cui.painter().text(hr.right_center(), Align2::RIGHT_CENTER, head, FontId::proportional(12.0), DIM);
+        cui.painter().text(hr.left_center(), Align2::LEFT_CENTER, "sphere notes", FontId::proportional(14.0), pal().fg);
+        cui.painter().text(hr.right_center(), Align2::RIGHT_CENTER, head, FontId::proportional(12.0), pal().dim);
         cui.advance_cursor_after_rect(hr);
         let mut tapped = None;
         egui::ScrollArea::vertical().id_salt("ball-notes").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut cui, |ui| {
@@ -994,11 +991,11 @@ impl Stage {
                     let m = oct * 12 + pc;
                     let resp = ui.interact(r, ui.id().with(("ball-note", m)), egui::Sense::click());
                     let on = notes.contains(&m);
-                    let fill = if on { HOT } else if resp.is_pointer_button_down_on() { LINE } else { PAD };
+                    let fill = if on { pal().hot } else if resp.is_pointer_button_down_on() { pal().line } else { pal().pad };
                     ui.painter().rect_filled(r, 6.0, fill);
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, note_name(m as i64), FontId::proportional(11.0), if on { super::pen::INK } else { DIM });
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, note_name(m as i64), FontId::proportional(11.0), if on { pal().ink } else { pal().dim });
                     if balls.contains(&m) {
-                        ui.painter().circle_filled(r.right_top() + vec2(-6.0, 6.0), 2.5, if on { super::pen::INK } else { FG });
+                        ui.painter().circle_filled(r.right_top() + vec2(-6.0, 6.0), 2.5, if on { pal().ink } else { pal().fg });
                     }
                     if resp.clicked() {
                         tapped = Some(m);
@@ -1063,7 +1060,7 @@ impl Stage {
         let (c, s) = self.inspector(ui, w);
         changed |= c;
         structural |= s;
-        if self.sel.is_some() && ui.add(egui::Button::new(RichText::new("delete this part").color(BAD))).clicked() {
+        if self.sel.is_some() && ui.add(egui::Button::new(RichText::new("delete this part").color(pal().bad))).clicked() {
             self.remove_sel(w);
         }
         legend(ui, "room");
@@ -1105,7 +1102,7 @@ impl Stage {
             }
         });
         if let Some(m) = &self.file_msg {
-            ui.label(RichText::new(m).color(DIM));
+            ui.label(RichText::new(m).color(pal().dim));
         }
         // what throws the machine away asks twice
         legend(ui, "start over");
@@ -1129,7 +1126,7 @@ impl Stage {
                 }
             }
         });
-        egui::CollapsingHeader::new(RichText::new("advanced").color(DIM)).id_salt("advanced").show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new("advanced").color(pal().dim)).id_salt("advanced").show(ui, |ui| {
             legend(ui, "world");
             egui::Grid::new("world-s").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 let s = &mut w.s;
@@ -1192,7 +1189,7 @@ impl Stage {
     /// A button that acts on its second tap within 3 s; the first turns it red and says so.
     fn confirm_button(&mut self, ui: &mut egui::Ui, id: &'static str, label: &str, again: &str) -> bool {
         let armed = self.confirm.map_or(false, |(k, t)| k == id && self.now - t < 3.0);
-        let text = if armed { RichText::new(again).color(BAD) } else { RichText::new(label) };
+        let text = if armed { RichText::new(again).color(pal().bad) } else { RichText::new(label) };
         if !ui.button(text).clicked() {
             return false;
         }
@@ -1220,7 +1217,7 @@ impl Stage {
     fn inspector(&mut self, ui: &mut egui::Ui, w: &mut World) -> (bool, bool) {
         let (mut ch, mut st) = (false, false);
         let Some(sel) = self.sel else {
-            ui.label(RichText::new("nothing selected").color(DIM));
+            ui.label(RichText::new("nothing selected").color(pal().dim));
             return (false, false);
         };
         egui::Grid::new("inspector").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| match sel {
@@ -1240,7 +1237,7 @@ impl Stage {
                     }
                 } else {
                     ui.label("rpm");
-                    ui.label(RichText::new("no motor in this train").color(HOT));
+                    ui.label(RichText::new("no motor in this train").color(pal().hot));
                     ui.end_row();
                 }
                 if let Some(v) = num_row(ui, "layer", w.cogs[ci].layer, 0.0, 7.0, 1.0) {
@@ -1579,27 +1576,7 @@ fn ball_octaves(p: &cogs_sim::Pit) -> std::ops::RangeInclusive<i32> {
 }
 pub(super) fn style(ui: &mut egui::Ui) {
     let s = ui.style_mut();
-    s.visuals = egui::Visuals::dark();
-    s.visuals.panel_fill = BG;
-    s.visuals.window_fill = PAD;
-    s.visuals.extreme_bg_color = super::pen::DEEP;
-    s.visuals.faint_bg_color = super::pen::FAINT;
-    s.visuals.code_bg_color = super::pen::DEEP;
-    s.visuals.hyperlink_color = super::pen::SEL;
-    s.visuals.warn_fg_color = super::pen::ORANGE;
-    s.visuals.error_fg_color = super::pen::BAD;
-    s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, super::pen::LINE);
-    s.visuals.override_text_color = Some(FG);
-    for wv in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.noninteractive] {
-        wv.corner_radius = egui::CornerRadius::same(8);
-    }
-    s.visuals.widgets.inactive.weak_bg_fill = PAD;
-    s.visuals.widgets.inactive.bg_fill = PAD;
-    s.visuals.widgets.hovered.weak_bg_fill = PAD;
-    s.visuals.widgets.active.weak_bg_fill = LINE;
-    s.visuals.selection.bg_fill = alpha(HOT, 0.35);
-    s.visuals.selection.stroke = Stroke::new(1.0, HOT);
-    s.visuals.handle_shape = egui::style::HandleShape::Circle;
+    s.visuals = super::theme::visuals(pal());
     s.spacing.interact_size = vec2(44.0, 22.0);
     s.spacing.slider_width = 150.0;
     s.spacing.button_padding = vec2(10.0, 6.0);
@@ -1612,12 +1589,12 @@ pub(super) fn style(ui: &mut egui::Ui) {
 }
 /// A popover's title.
 fn title(ui: &mut egui::Ui, t: &str) {
-    ui.label(RichText::new(t).size(12.0).color(DIM));
+    ui.label(RichText::new(t).size(12.0).color(pal().dim));
     ui.add_space(2.0);
 }
 /// A choice button, lit when chosen; min width w (0: fit).
 fn pick(ui: &mut egui::Ui, text: &str, on: bool, w: f32) -> bool {
-    let b = egui::Button::new(RichText::new(text).color(if on { BG } else { FG })).fill(if on { HOT } else { LINE }).min_size(vec2(w.max(40.0), 40.0));
+    let b = egui::Button::new(RichText::new(text).color(if on { pal().bg } else { pal().fg })).fill(if on { pal().hot } else { pal().line }).min_size(vec2(w.max(40.0), 40.0));
     ui.add(b).clicked()
 }
 /// A stepper showing a label instead of the number.
@@ -1636,11 +1613,11 @@ fn stepper_label(ui: &mut egui::Ui, v: f64, lo: f64, hi: f64, label: &str) -> Op
 }
 fn legend(ui: &mut egui::Ui, t: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(t).color(DIM));
+    ui.label(RichText::new(t).color(pal().dim));
 }
 fn chip(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label.to_uppercase()).size(11.0).color(DIM));
+        ui.label(RichText::new(label.to_uppercase()).size(11.0).color(pal().dim));
         add(ui);
     });
 }
@@ -1689,7 +1666,7 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
         if i == 0 && skip_first { continue }
         ui.label(if k == 0 && !skip_first { "turns".to_string() } else { String::new() });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(part_name(to)).color(HOT));
+            ui.label(RichText::new(part_name(to)).color(pal().hot));
             let b = |ui: &mut egui::Ui, s: &str, on: bool| ui.add_enabled(on, egui::Button::new(s).min_size(vec2(36.0, 32.0))).clicked();
             if b(ui, "−", mac > 1) { set = Some((i, mac - 1)) }
             ui.label(format!("macro {mac}"));
@@ -1703,7 +1680,7 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
     let n = links.len();
     ui.label(if n == 0 { "turns" } else { "" });
     if n >= cogs_sim::MACRO_LINKS {
-        ui.label(RichText::new(format!("{} macros: the most", cogs_sim::MACRO_LINKS)).color(CAPTION));
+        ui.label(RichText::new(format!("{} macros: the most", cogs_sim::MACRO_LINKS)).color(pal().caption));
     } else {
         let cams = matches!(from, MotionFrom::Cam(_));
         let synths: Vec<Part> = w.readers.iter().filter(|o| o.voice.kind == VoiceKind::Wave).map(|o| Part::Reader(o.id))
@@ -1743,7 +1720,7 @@ fn key_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, lo: f64, hi: 
 fn toggle_row(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World) -> bool {
     ui.label(label);
     let on = get(w, k).n() != 0.0;
-    let r = ui.add(egui::Button::new(RichText::new(if on { "on" } else { "off" }).color(if on { HOT } else { FG })).selected(on));
+    let r = ui.add(egui::Button::new(RichText::new(if on { "on" } else { "off" }).color(if on { pal().hot } else { pal().fg })).selected(on));
     ui.end_row();
     if r.clicked() {
         if set(w, k, Val::N(if on { 0.0 } else { 1.0 })) {
@@ -1794,6 +1771,6 @@ fn choice_row_s(ui: &mut egui::Ui, label: &str, k: &Key, w: &mut World, opts: &[
 }
 fn ro_row(ui: &mut egui::Ui, label: &str, v: String) {
     ui.label(label);
-    ui.label(RichText::new(v).color(HOT));
+    ui.label(RichText::new(v).color(pal().hot));
     ui.end_row();
 }

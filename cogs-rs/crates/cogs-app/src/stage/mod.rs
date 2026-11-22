@@ -17,6 +17,7 @@ mod gesture;
 mod icon_data;
 pub mod icons;
 pub mod pen;
+pub mod theme;
 pub mod roll;
 mod shelf;
 pub mod sheet;
@@ -211,6 +212,8 @@ struct LastTap {
 pub struct Stage {
     /// The background glow (feed it each frame: `glow.feed`).
     pub glow: glow::GlowLayer,
+    /// The theme the ctx's visuals and the glow's palette were last set for.
+    theme_seen: Option<usize>,
     pub sel: Option<Sel>,
     pub group: Vec<Sel>,
     /// The room's bezel is up (a tap on empty ground with nothing selected).
@@ -355,6 +358,7 @@ impl Stage {
     pub fn new() -> Stage {
         Stage {
             glow: glow::GlowLayer::new(),
+            theme_seen: None,
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
             pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
@@ -383,6 +387,16 @@ impl Stage {
             self.io.busy = true;
         }
         self.now = ui.input(|i| i.time);
+        // the theme: egui's own widgets and the glow follow it
+        let ti = theme::theme_index();
+        if self.theme_seen != Some(ti) {
+            self.theme_seen = Some(ti);
+            ui.ctx().set_visuals(theme::visuals(pal()));
+            if self.glow.follow_theme {
+                let g = pal().glow;
+                (self.glow.params.low, self.glow.params.mid, self.glow.params.high) = (g[0], g[1], g[2]);
+            }
+        }
         if !self.started {
             self.started = true;
             self.edits.reset(w);
@@ -983,7 +997,7 @@ impl Stage {
 
     // ---------- drawing ----------
     fn draw(&mut self, painter: &egui::Painter, w: &World) {
-        painter.rect_filled(self.rect, 0.0, BG);
+        painter.rect_filled(self.rect, 0.0, pal().bg);
         let pen = self.pen(painter, w);
         let now = painter.ctx().input(|i| i.time);
         self.glow.paint(painter, self.rect, w, pen.s, pen.ox, pen.oy, now);
@@ -995,7 +1009,7 @@ impl Stage {
         draw_world(&pen, w, &marks, windows);
         let px = pen.px();
         for band in [self.pit_band, self.band].into_iter().flatten() {
-            pen.dashed(band.0 .0, band.0 .1, band.1 .0, band.1 .1, 2.0, DIM, 6.0, 5.0, 0.0);
+            pen.dashed(band.0 .0, band.0 .1, band.1 .0, band.1 .1, 2.0, pal().dim, 6.0, 5.0, 0.0);
         }
         // the selection's halo
         if let Some(s) = self.sel {
@@ -1011,9 +1025,9 @@ impl Stage {
                         for (p, k, on) in self.cue_spots(w, ci) {
                             use deck::CUE_R;
                             let q = self.scr(p);
-                            painter.circle_filled(q, CUE_R as f32, if on { HOT } else { RAISE });
-                            painter.circle_stroke(q, CUE_R as f32, egui::Stroke::new(1.0, if on { HOT } else { DIM }));
-                            painter.text(q, egui::Align2::CENTER_CENTER, format!("{}", k + 1), egui::FontId::proportional(12.0), if on { BG } else { FG });
+                            painter.circle_filled(q, CUE_R as f32, if on { pal().hot } else { pal().raise });
+                            painter.circle_stroke(q, CUE_R as f32, egui::Stroke::new(1.0, if on { pal().hot } else { pal().dim }));
+                            painter.text(q, egui::Align2::CENTER_CENTER, format!("{}", k + 1), egui::FontId::proportional(12.0), if on { pal().bg } else { pal().fg });
                         }
                     }
                 }
@@ -1068,7 +1082,7 @@ impl Stage {
             }
         }
         if w.s.ids != 0.0 {
-            let t = |x: f64, y: f64, s: String| pen.text(x, y, &s, 10.0, DIM, egui::Align2::LEFT_BOTTOM);
+            let t = |x: f64, y: f64, s: String| pen.text(x, y, &s, 10.0, pal().dim, egui::Align2::LEFT_BOTTOM);
             for c in &w.cogs {
                 t(c.x + 4.0 * px, c.y - 4.0 * px, format!("c{}", c.id));
             }
@@ -1096,11 +1110,11 @@ impl Stage {
     }
 
     fn draw_group(&self, p: &egui::Painter, w: &World) {
-        let st = egui::Stroke::new(1.0, SEL);
+        let st = egui::Stroke::new(1.0, pal().sel);
         if let Some((a, b)) = self.marquee {
             let (a, b) = (self.to_screen(w, a.0, a.1), self.to_screen(w, b.0, b.1));
             let r = Rect::from_two_pos(self.scr(a), self.scr(b));
-            p.rect_filled(r, 0.0, alpha(SEL, 0.08));
+            p.rect_filled(r, 0.0, alpha(pal().sel, 0.08));
             let c = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
             p.extend(egui::Shape::dashed_line(&c, st, 5.0, 4.0));
         }
@@ -1171,9 +1185,9 @@ impl Stage {
         let a = self.knob.map(|k| k.1).unwrap_or(-std::f64::consts::FRAC_PI_2);
         let (k, s) = self.knob_at(w, c, a);
         let live = self.knob.is_some();
-        let ink = if live { HOT } else { SEL };
+        let ink = if live { pal().hot } else { pal().sel };
         p.line_segment([self.scr(s), self.scr(k)], egui::Stroke::new(1.0, alpha(ink, 0.6)));
-        p.circle_filled(self.scr(k), KNOB_R as f32, BG);
+        p.circle_filled(self.scr(k), KNOB_R as f32, pal().bg);
         p.circle_stroke(self.scr(k), KNOB_R as f32, egui::Stroke::new(2.0, ink));
         p.circle_filled(self.scr(k), 3.5, ink);
     }
@@ -1187,15 +1201,15 @@ impl Stage {
         for d in detents(w) {
             for sg in [-1.0, 1.0] {
                 let a = a0 + gauge_angle(sg * d);
-                p.line_segment([at(a, r - 4.0), at(a, r + 4.0)], egui::Stroke::new(1.0, DIM));
+                p.line_segment([at(a, r - 4.0), at(a, r + 4.0)], egui::Stroke::new(1.0, pal().dim));
             }
         }
         let a1 = a0 + gauge_angle(w.motor_rpm(cg));
         let (lo, hi) = (a0.min(a1), a0.max(a1));
         let n = (((hi - lo) * r / 3.0).ceil() as usize).max(2);
         let pts: Vec<Pos2> = (0..=n).map(|i| at(lo + (hi - lo) * i as f64 / n as f64, r)).collect();
-        p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, HOT)));
-        p.circle_filled(at(a1, r), 3.5, HOT);
+        p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, pal().hot)));
+        p.circle_filled(at(a1, r), 3.5, pal().hot);
     }
 }
 

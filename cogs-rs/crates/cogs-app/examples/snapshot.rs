@@ -2,7 +2,7 @@
 //! to a PNG. For looking at the stage without a phone.
 //!
 //! cargo run -p cogs-app --example snapshot -- [--world PATH] [--out PNG] [--size 1080x2340] [--ppp 3] [--t SECS]
-//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
+//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--theme NAME] [--open panel|notes] [--editor TAB] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
 
 use cogs::stage::{Sel, Stage, StageIo};
@@ -104,6 +104,10 @@ fn main() {
     let (safe_top, safe_bottom) = arg(&args, "--safe").map(pair).unwrap_or((0.0, 0.0));
     let mut io = StageIo { heard: t_end - lead, safe_top, safe_bottom, ..Default::default() };
     let old_rows = args.iter().any(|a| a == "--old-rows");
+    // --theme NAME: draw in that theme (nord, black, tokyo-night, catppuccin, gruvbox, everforest, kanagawa, rose-pine)
+    if let Some(t) = arg(&args, "--theme") {
+        if !cogs::stage::theme::set_theme(t) { panic!("no theme {t}: {:?}", cogs::stage::theme::THEMES.iter().map(|t| t.key).collect::<Vec<_>>()) }
+    }
     let mut stage = Stage::new();
     match arg(&args, "--zoom") {
         Some(z) => {
