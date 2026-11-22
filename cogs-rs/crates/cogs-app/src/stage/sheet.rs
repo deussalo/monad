@@ -64,6 +64,8 @@ impl Default for Brush {
 }
 
 const GRAB_H: f64 = 28.0;
+/// The deck sheet raised stops this far under the safe inset: a strip of the stage stays above it.
+const DECK_TOP_MIN: f64 = 12.0;
 /// The notes sheet's two rows of tools.
 const HEAD_H: f64 = 96.0;
 const CHIPS_H: f64 = 40.0;
@@ -184,10 +186,11 @@ impl Stage {
             }
             SheetKind::Panel => (0.28 * self.ch).max(self.safe_top + 120.0),
             SheetKind::Balls => (self.ch - self.strip_h(SheetKind::Balls) - BALLS_HEAD - self.ball_rows as f64 * BALLS_ROW).max(self.safe_top + 60.0),
-            SheetKind::Deck => (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(s.tall)).max(self.safe_top + 60.0),
+            // (raised, it may take nearly all the height: its page fits rather than scrolls)
+            SheetKind::Deck => (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(s.tall)).max(self.safe_top + DECK_TOP_MIN),
         };
         // the deck sheet can be pulled up from low to raised
-        let highest = if s.kind == SheetKind::Deck { (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(true)).max(self.safe_top + 60.0) } else { full };
+        let highest = if s.kind == SheetKind::Deck { (self.ch - self.strip_h(SheetKind::Deck) - self.deck_sheet_h(true)).max(self.safe_top + DECK_TOP_MIN) } else { full };
         let strip = self.ch - self.strip_h(s.kind);
         let base = if s.min { strip } else { full };
         let dy = s.drag.map(|d| d.1).unwrap_or(0.0);

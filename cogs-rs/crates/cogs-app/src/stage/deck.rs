@@ -640,7 +640,7 @@ impl Stage {
                 let heard = if d.keylock || rate.abs() < 1e-3 { semis } else { semis + 12.0 * rate.abs().log2() };
                 let st = |x: f64| { let n = x.round() as i32; if n == 0 { "0".to_string() } else if n < 0 { format!("−{}", -n) } else { format!("+{n}") } };
                 // the pitch heard, when the disc's speed moves it off the setting
-                let ptxt = if (heard - semis).abs() > 0.5 { format!("{} st › {}", st(semis), st(heard)) } else { format!("{} st", st(semis)) };
+                let ptxt = format!("{} st", st(semis));
                 let k = knob(ui, "deck-pitch", kw, "pitch", &ptxt, (semis + 36.0) / 72.0, 0.5,
                     &[12.0 / 72.0, 24.0 / 72.0, 48.0 / 72.0, 60.0 / 72.0], ((heard - semis).abs() > 0.05).then(|| ((heard + 36.0) / 72.0).clamp(0.0, 1.0)));
                 if let Some(n) = k.to {
@@ -648,6 +648,10 @@ impl Stage {
                     if s != semis { d.oct = (s / 12.0).trunc(); d.semi = s - d.oct * 12.0 }
                 }
                 if k.reset { d.oct = 0.0; d.semi = 0.0 }
+                // the pitch heard, when the disc's speed moves it off the setting: under the value, in the dot's blue
+                if (heard - semis).abs() > 0.5 {
+                    ui.painter().text(pos2(k.rect.center().x, k.rect.bottom() + 5.0), Align2::CENTER_CENTER, format!("hears {}", st(heard)), FontId::proportional(10.0), SEL);
+                }
                 // the DJ filter: left low-pass, right high-pass, the middle off
                 let k = knob(ui, "deck-filter", kw, "filter", &filter_text(d.filter), (d.filter + 1.0) / 2.0, 0.5, &[], None);
                 if let Some(n) = k.to {
@@ -663,6 +667,8 @@ impl Stage {
                     self.buzz(4);
                 }
             });
+            // room under the knobs for the pitch's 'hears' line
+            ui.add_space(8.0);
             // the switches, each under the knob it goes with: how it stops under the level, keylock under the
             // pitch, snap, the way it turns under the speed
             ui.horizontal(|ui| {
@@ -782,9 +788,16 @@ impl Stage {
                         // columns as the play card has
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let kw = ((ui.available_width() - 12.0) / 4.0).floor();
-                        let k = knob(ui, "deck-res", kw, "resonance", &format!("{}%", (d.res * 100.0).round()), d.res, 0.0, &[], None);
-                        if let Some(n) = k.to { d.res = (n.clamp(0.0, 1.0) * 100.0).round() / 100.0 }
-                        if k.reset { d.res = 0.0 }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let k = knob(ui, "deck-res", kw, "resonance", &format!("{}%", (d.res * 100.0).round()), d.res, 0.0, &[], None);
+                            if let Some(n) = k.to { d.res = (n.clamp(0.0, 1.0) * 100.0).round() / 100.0 }
+                            if k.reset { d.res = 0.0 }
+                            // the way back: resonance and the isolator flat, nothing killed (quiet when it is)
+                            let flat = d.res == 0.0 && d.eq == [0.0; 3] && d.kill == [false; 3];
+                            let r = ui.add_enabled_ui(!flat, |ui| ui.add_sized([kw, 44.0], egui::Button::new(RichText::new("flat").size(13.0).color(if flat { DIM } else { FG })).fill(RAISE))).inner;
+                            if r.clicked() { d.res = 0.0; d.eq = [0.0; 3]; d.kill = [false; 3]; self.buzz(4) }
+                        });
                         // the isolator: each band's level, its kill under it
                         let (lo, hi) = (cogs_sim::deck::EQ_MIN, cogs_sim::deck::EQ_MAX);
                         for (i, name) in ["low", "mid", "high"].into_iter().enumerate() {
@@ -803,7 +816,6 @@ impl Stage {
                             });
                         }
                     });
-                    ui.label(RichText::new("drag a knob up or down · double-tap resets").size(10.5).color(DIM));
                 }),
                 _ => card(ui, "", |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -1175,7 +1187,7 @@ fn arc_pts(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
     (0..=n).map(|k| { let a = a0 + (a1 - a0) * k as f32 / n as f32; c + vec2(a.cos(), a.sin()) * r }).collect()
 }
 /// What a finger did to a knob: where it turned it to (0 .. 1), a double tap (back to its default), a tap.
-struct KnobOut { to: Option<f64>, reset: bool }
+struct KnobOut { to: Option<f64>, reset: bool, rect: Rect }
 /// A knob: the synth editor's own (its face, its drag: up to turn it up, a full sweep over KNOB_TRAVEL points, finer
 /// as the finger strays sideways; a double tap resets), with ticks at marked places and a blue dot where the sound
 /// has it now (`live`).
@@ -1200,7 +1212,7 @@ fn knob(ui: &mut egui::Ui, id: &str, wd: f32, label: &str, text: &str, n: f64, z
     if zero > 0.0 { tk.push(zero as f32) }
     knob_face(ui.painter(), rect, KnobFace { n: n as f32, zero: zero as f32, pressed: resp.is_pointer_button_down_on(), ring: None, ticks: &tk, live: live.map(|x| x as f32),
         label, label_col: KNOB_LABEL, value: text, value_col: KNOB_VALUE, value_y: 71.0 }, |_, _| {});
-    KnobOut { to, reset: resp.double_clicked() }
+    KnobOut { to, reset: resp.double_clicked(), rect }
 }
 /// The speed: a needle from the top (stopped) out to n, as a speedometer reads, ×1 ticked each way; under it its
 /// name and value, and a pill that sets the loop to one turn when there is a turn to set it to.
@@ -1309,7 +1321,7 @@ fn hp_hz(f: f64) -> f64 { 20.0 * (10000f64 / 20.0).powf(f) }
 /// What the filter and the isolator make of the spectrum, drawn: a picture (a two-pole response for the filter, the
 /// three bands' levels crossing at 250 Hz and 2.5 kHz), not the DSP's exact curve.
 fn tone_graph(ui: &mut egui::Ui, d: &Deck) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 8.0, DEEP);
     let span = 1000f64.ln();
