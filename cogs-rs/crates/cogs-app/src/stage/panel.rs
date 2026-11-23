@@ -311,6 +311,44 @@ impl Stage {
                 let s1 = key_row(ui, "bpm lock", &Key::S("bpm"), w, 0.0, 300.0, 1.0);
                 let s2 = key_row(ui, "beats/bar", &Key::S("beats"), w, 1.0, 16.0, 1.0);
                 structural |= s1 || s2;
+                // the tooth grid: every rotating part's teeth on straight and triplet sizes of the base
+                ui.label("tooth grid");
+                let on = w.grid_on();
+                if switch(ui, on).clicked() {
+                    self.set_grid(w, !on, w.grid_base());
+                }
+                ui.end_row();
+                ui.label("grid base");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for b in cogs_sim::GRID_BASES {
+                        if choice(ui, &format!("1/{b}"), w.grid_base() == b).clicked() && w.grid_base() != b {
+                            if w.grid_on() {
+                                self.set_grid(w, true, b);
+                            } else {
+                                w.s.grid_base = b;
+                                changed = true;
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            // the sizes the grid allows, under the grid: the choices want the card's width
+            ui.label(RichText::new("grid sizes").color(t.fg));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (i, name) in cogs_sim::grid::GRID_SETS.iter().enumerate() {
+                    let on = w.grid_set() == i;
+                    if choice(ui, name, on).clicked() && !on {
+                        if w.grid_on() {
+                            self.set_grid_with(w, true, w.grid_base(), i as f64);
+                        } else {
+                            w.s.grid_set = i as f64;
+                            changed = true;
+                        }
+                    }
+                }
             });
         });
         card(ui, "line amp · climax", |ui| {

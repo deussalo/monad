@@ -948,7 +948,10 @@ impl Stage {
                 }
                 let g = grow.as_ref().unwrap();
                 let n = (g.radius_through(w, q.0, q.1) * TAU / TOOTH).round();
-                w.set_teeth(g, n);
+                // with the tooth grid's lock on the size steps through its list: a tick at each step
+                if w.set_teeth(g, n) && w.grid_on() {
+                    self.buzz(6);
+                }
             }
             Gesture::Knob { id, mode, at, acc, th0, dial } => {
                 let Some(ci) = w.cog_ix(*id) else { return };
@@ -1899,7 +1902,9 @@ impl Stage {
                     let (px, py) = (w.cogs[ci].x, w.cogs[ci].y);
                     let grow = w.resizer(ci);
                     *anchor = grow.anchor.map(|a| w.cogs[a].id);
-                    w.set_teeth(&grow, rn);
+                    if w.set_teeth(&grow, rn) && w.grid_on() {
+                        self.buzz(6);
+                    }
                     let (ex, ey) = (w.cogs[ci].x - px, w.cogs[ci].y - py);
                     b.0 += ex;
                     b.1 += ey;
@@ -2019,6 +2024,9 @@ impl Stage {
                         let g = w.resizer(ci);
                         let anchor = g.anchor.map(|a| w.cogs[a].id);
                         if w.set_teeth(&g, r) {
+                            if w.grid_on() {
+                                self.buzz(6);
+                            }
                             let text = self.resize_text(w, id, anchor);
                             self.say(text, false);
                         }

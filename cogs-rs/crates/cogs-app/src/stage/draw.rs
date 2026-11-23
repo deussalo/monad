@@ -35,6 +35,10 @@ pub struct Marks {
     pub score_zoom: f64,
     /// The samples, for a deck disc's waveform (none: a picture, as on the shelf).
     pub lib: Option<std::sync::Arc<super::deck::SampleLib>>,
+    /// The tooth grid's lock is on: a cog free of it wears a dashed ring outside its teeth.
+    pub grid: bool,
+    /// Cogs held to the grid but off it (no size fitted): a dashed ring in the danger colour.
+    pub off_grid: Vec<u32>,
 }
 
 pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
@@ -60,6 +64,12 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
         draw_disc_face(pen, c, t, th, x, y, marks);
     }
     pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, pal().fg);
+    // free of the tooth grid while it is on: off the grid, and seen to be
+    if marks.grid && c.free {
+        pen.dashed_circle(x, y, r + 6.0 * px, 1.5, pal().orange, 3.0, 3.0);
+    } else if marks.grid && marks.off_grid.contains(&c.id) {
+        pen.dashed_circle(x, y, r + 6.0 * px, 1.5, pal().bad, 3.0, 3.0);
+    }
     if c.motor.is_some() {
         pen.circle(x, y, (5.0 * px).max(r * 0.3), 2.0, if c.jam { pal().bad } else if c.w != 0.0 { pal().hot } else { pal().dim });
     }
@@ -525,7 +535,7 @@ pub fn icon_scale(kind: &str) -> f64 {
 }
 pub fn model_cog(kind: &str) -> Cog {
     let mut c = Cog {
-        id: 0, x: 0.0, y: 0.0, n: 12.0, motor: None, layer: 0.0, th: 0.13, th0: 0.0, tooth: 0.0, track: None, w: 0.0, k: None, jam: false,
+        id: 0, x: 0.0, y: 0.0, n: 12.0, motor: None, layer: 0.0, th: 0.13, th0: 0.0, tooth: 0.0, track: None, free: false, w: 0.0, k: None, jam: false,
         turns: 0.0, driver: None, scrub: None,
     };
     match kind {

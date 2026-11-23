@@ -368,8 +368,26 @@ impl Stage {
         let f = frac_text(teeth);
         Some(RatioLine { text: format!("{mark}{} teeth: {f}× those of {name} (its axle sets the speed)", c.n), big: format!("{f}×"), small: format!("teeth of {name}"), snapped, other: a.id })
     }
+    /// With the tooth grid's lock on: the cog's size as a musical value ("1/4", "1/8T", "1 bar": its share of the
+    /// bar-sized cog, what a turn lasts at the reference), its teeth, and what a turn lasts now, from its speed on the
+    /// tempo lock. `other` is the cog it hangs from, or itself when none.
+    pub(super) fn grid_line(&self, w: &World, id: u32, anchor: Option<u32>) -> Option<RatioLine> {
+        let ci = w.cog_ix(id)?;
+        if !w.grid_holds(ci) {
+            return None;
+        }
+        let c = &w.cogs[ci];
+        let v = cogs_sim::note_text(w.size_bars(ci));
+        let on = w.on_grid(c.n);
+        let mark = if on { "● " } else { "" };
+        let now = if w.turn_timed(ci) { format!(" · turns in {}", cogs_sim::note_text(w.turn_bars(ci))) } else { String::new() };
+        let text = format!("{mark}{v} · {} teeth{now}", c.n);
+        let small = if w.turn_timed(ci) { format!("{} teeth · turn {}", c.n, cogs_sim::note_text(w.turn_bars(ci))) } else { format!("{} teeth", c.n) };
+        let other = anchor.filter(|a| *a != id && w.cog(*a).is_some()).unwrap_or(id);
+        Some(RatioLine { text, big: v, small, snapped: on, other })
+    }
     pub(super) fn resize_text(&self, w: &World, id: u32, anchor: Option<u32>) -> String {
-        match self.ratio_line(w, id, anchor) {
+        match self.grid_line(w, id, anchor).or_else(|| self.ratio_line(w, id, anchor)) {
             Some(l) => l.text,
             None => {
                 let jam = w.s.ratios != 0.0 && anchor.is_some() && w.cog(id).map_or(false, |c| c.jam);
@@ -390,12 +408,14 @@ impl Stage {
             _ => None,
         });
         let Some((id, anchor)) = from_gesture.or(from_grip) else { return };
-        let Some(l) = self.ratio_line(w, id, anchor) else { return };
+        let Some(l) = self.grid_line(w, id, anchor).or_else(|| self.ratio_line(w, id, anchor)) else { return };
         let (Some(c), Some(a)) = (w.cog(id), w.cog(l.other)) else { return };
         let ink = if l.snapped { pal().hot } else { pal().fg };
-        let (sc, sa) = (self.to_screen(w, c.x, c.y), self.to_screen(w, a.x, a.y));
-        p.extend(egui::Shape::dashed_line(&[self.scr(sc), self.scr(sa)], Stroke::new(1.5, alpha(ink, 0.8)), 5.0, 4.0));
-        p.circle_stroke(self.scr(sa), (a.radius() * w.s.zoom + 5.0) as f32, Stroke::new(1.5, alpha(ink, 0.8)));
+        if l.other != id {
+            let (sc, sa) = (self.to_screen(w, c.x, c.y), self.to_screen(w, a.x, a.y));
+            p.extend(egui::Shape::dashed_line(&[self.scr(sc), self.scr(sa)], Stroke::new(1.5, alpha(ink, 0.8)), 5.0, 4.0));
+            p.circle_stroke(self.scr(sa), (a.radius() * w.s.zoom + 5.0) as f32, Stroke::new(1.5, alpha(ink, 0.8)));
+        }
         // at the top of the stage, where fingers on a cog don't cover it and it stands still as the cogs move
         let (t, _) = self.free_area();
         let (hw, hh) = (80.0, 27.0);

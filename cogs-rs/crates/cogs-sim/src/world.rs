@@ -247,7 +247,7 @@ impl World {
             };
             cogs.push(Cog {
                 id: cid, x: f(c, "x", 0.0), y: f(c, "y", 0.0), n: f(c, "n", 12.0), motor, layer: f(c, "layer", 0.0), th, th0, tooth, track,
-                w: 0.0, k: None, jam: false, turns: 0.0, driver: None, scrub: None,
+                free: truthy(c.get("free")), w: 0.0, k: None, jam: false, turns: 0.0, driver: None, scrub: None,
             });
         }
         if cogs.iter().any(|c| c.th != c.th0) {
@@ -444,6 +444,9 @@ impl World {
                 "windows" => &mut s.windows,
                 "ids" => &mut s.ids,
                 "ratios" => &mut s.ratios,
+                "grid" => &mut s.grid,
+                "gridBase" => &mut s.grid_base,
+                "gridSet" => &mut s.grid_set,
                 _ => {
                     s.extra.insert(k.clone(), v.clone());
                     continue;
@@ -478,7 +481,8 @@ impl World {
         let mut sj = Map::new();
         for (k, x) in [("bpm", s.bpm), ("beats", s.beats), ("seed", s.seed), ("meshTol", s.mesh_tol), ("coaxTol", s.coax_tol),
             ("snapTol", s.snap_tol), ("vRef", s.v_ref), ("velCurve", s.vel_curve), ("master", s.master), ("lookahead", s.lookahead),
-            ("maxStep", s.max_step), ("zoom", s.zoom), ("windows", s.windows), ("ids", s.ids), ("ratios", s.ratios)]
+            ("maxStep", s.max_step), ("zoom", s.zoom), ("windows", s.windows), ("ids", s.ids), ("ratios", s.ratios),
+            ("grid", s.grid), ("gridBase", s.grid_base), ("gridSet", s.grid_set)]
         {
             sj.insert(k.into(), num(x));
         }
@@ -505,9 +509,14 @@ impl World {
                     Value::Object(o)
                 }
             };
-            json!({"id":c.id,"x":num(c.x),"y":num(c.y),"n":num(c.n),
+            let mut o = json!({"id":c.id,"x":num(c.x),"y":num(c.y),"n":num(c.n),
                 "motor":c.motor.map(|m| json!({"rpm":num(m.rpm),"revs":num(m.revs)})).unwrap_or(Value::Null),
-                "layer":num(c.layer),"th":num(wrap(c.th)),"th0":num(wrap(c.th0)),"tooth":num(wrap(c.tooth)),"track":track})
+                "layer":num(c.layer),"th":num(wrap(c.th)),"th0":num(wrap(c.th0)),"tooth":num(wrap(c.tooth)),"track":track});
+            // free of the tooth grid: written only when it is, so other saves stay as they were
+            if c.free {
+                o["free"] = json!(true);
+            }
+            o
         }).collect();
         let arms: Vec<Value> = self.arms.iter().map(|a| json!({"id":a.id,"cog":a.cog,"a":num(a.a),"r0":num(a.r0),"len":num(a.len),"flex":num(a.flex)})).collect();
         let pads: Vec<Value> = self.pads.iter().map(|p| json!({"id":p.id,"x":num(p.x),"y":num(p.y),"r":num(p.r),"voice":p.voice.to_json()})).collect();

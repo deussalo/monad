@@ -484,12 +484,13 @@ impl World {
         }
     }
 
-    /// stage.js setTeeth: size a cog within its limits and the ratio snap; a size that would overlap anything is
-    /// refused. Returns whether the count changed.
+    /// stage.js setTeeth: size a cog within its limits and the ratio snap (with the tooth grid's lock on, the grid
+    /// instead); a size that would overlap anything is refused. Returns whether the count changed.
     pub fn set_teeth(&mut self, grow: &Resizer, raw: f64) -> bool {
         let c = grow.c;
-        let min = if self.cogs[c].track.is_some() { 12.0 } else { 6.0 };
-        let n = self.ratio_snap(grow.anchor, clamp(raw, min, 240.0), min);
+        let min = self.min_teeth(c);
+        let max = if self.grid_holds(c) { self.max_teeth() } else { 240.0 };
+        let n = if self.grid_holds(c) { self.grid_snap_for(c, clamp(raw, min, max)) } else { self.ratio_snap(grow.anchor, clamp(raw, min, 240.0), min) };
         if n == self.cogs[c].n {
             return false;
         }
@@ -565,7 +566,9 @@ impl Resizer {
     /// The radius whose rim passes through world point q while the contact with the anchor stays put.
     pub fn radius_through(&self, w: &World, qx: f64, qy: f64) -> f64 {
         let p = self.cogs_at[self.c];
-        let Some(an) = self.anchor else { return hypot(qx - w.cogs[self.c].x, qy - w.cogs[self.c].y) };
+        let Some(an) = self.anchor.filter(|a| self.links[self.c].iter().any(|l| l.0 == *a && l.1 == Contact::Mesh)) else {
+            return hypot(qx - w.cogs[self.c].x, qy - w.cogs[self.c].y);
+        };
         let a = self.cogs_at[an];
         let d = hypot(p.0 - a.0, p.1 - a.1);
         let (ux, uy) = ((p.0 - a.0) / d, (p.1 - a.1) / d);
@@ -627,11 +630,17 @@ impl Resizer {
             };
             let a = self.cogs_at[anchor];
             let p = self.cogs_at[c];
-            let d = hypot(p.0 - a.0, p.1 - a.1);
-            let r = w.cogs[anchor].radius() + w.cogs[c].radius();
-            mv(w, &mut done, &mut q, c, a.0 + (p.0 - a.0) / d * r - p.0, a.1 + (p.1 - a.1) / d * r - p.1);
-            let an = w.cogs[anchor].clone();
-            interlock(&mut w.cogs[c], &an);
+            // the anchor meshes c itself: c's axle moves along the line between them to keep that mesh. It meshes
+            // another cog on c's axle: that mesh does not change, so the axle stays where it is
+            if self.links[c].iter().any(|l| l.0 == anchor && l.1 == Contact::Mesh) {
+                let d = hypot(p.0 - a.0, p.1 - a.1);
+                let r = w.cogs[anchor].radius() + w.cogs[c].radius();
+                mv(w, &mut done, &mut q, c, a.0 + (p.0 - a.0) / d * r - p.0, a.1 + (p.1 - a.1) / d * r - p.1);
+                let an = w.cogs[anchor].clone();
+                interlock(&mut w.cogs[c], &an);
+            } else {
+                mv(w, &mut done, &mut q, c, 0.0, 0.0);
+            }
             let mut i = 0;
             while i < q.len() {
                 let m = q[i];
