@@ -12,8 +12,8 @@ android {
         applicationId = "help.techmate.cogs"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "0.4.49"
+        versionCode = 54
+        versionName = "0.4.50"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
