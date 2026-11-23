@@ -380,8 +380,8 @@ impl Stage {
         let v = cogs_sim::note_text(w.size_bars(ci));
         let on = w.on_grid(c.n);
         let mark = if on { "● " } else { "" };
-        let now = if w.turn_timed(ci) { format!(" · a turn takes {}", cogs_sim::note_text(w.turn_bars(ci))) } else { String::new() };
-        let text = format!("{mark}size {v} · {} teeth{now} · 1/{} base", c.n, w.grid_base());
+        let now = if w.turn_timed(ci) { format!(" · turns in {}", cogs_sim::note_text(w.turn_bars(ci))) } else { String::new() };
+        let text = format!("{mark}{v} · {} teeth{now}", c.n);
         let small = if w.turn_timed(ci) { format!("{} teeth · turn {}", c.n, cogs_sim::note_text(w.turn_bars(ci))) } else { format!("{} teeth", c.n) };
         let other = anchor.filter(|a| *a != id && w.cog(*a).is_some()).unwrap_or(id);
         Some(RatioLine { text, big: v, small, snapped: on, other })

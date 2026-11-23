@@ -332,6 +332,8 @@ impl Stage {
                         }
                     }
                 });
+                ui.end_row();
+            });
             // the sizes the grid allows, under the grid: the choices want the card's width
             ui.label(RichText::new("grid sizes").color(t.fg));
             ui.horizontal_wrapped(|ui| {
@@ -347,8 +349,6 @@ impl Stage {
                         }
                     }
                 }
-            });
-                ui.end_row();
             });
         });
         card(ui, "line amp · climax", |ui| {
