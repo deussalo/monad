@@ -13,6 +13,7 @@ pub mod draw;
 pub mod edits;
 /// The background glow: each sounding part's spectrum as light.
 pub mod glow;
+mod grid;
 mod gesture;
 mod icon_data;
 pub mod icons;
@@ -1039,7 +1040,9 @@ impl Stage {
         let pen = self.pen(painter, w);
         let now = painter.ctx().input(|i| i.time);
         self.glow.paint(painter, self.rect, w, pen.s, pen.ox, pen.oy, now);
-        let mut marks = Marks { score_zoom: self.score_zoom(w), lib: Some(self.lib.clone()), ..Marks::default() };
+        let mut marks = Marks { score_zoom: self.score_zoom(w), lib: Some(self.lib.clone()), grid: w.grid_on(),
+            off_grid: if w.grid_on() { (0..w.cogs.len()).filter(|&i| w.grid_holds(i) && !w.on_grid(w.cogs[i].n)).map(|i| w.cogs[i].id).collect() } else { Vec::new() },
+            ..Marks::default() };
         if let Some(Sel::Dot { cog, ring, a }) = self.sel {
             marks.dot = Some((cog, ring, a));
         }

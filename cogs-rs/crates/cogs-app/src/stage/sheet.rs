@@ -1039,15 +1039,32 @@ impl Stage {
             ui.label(RichText::new("nothing selected").color(pal().dim));
             return (false, false);
         };
-        egui::Grid::new("inspector").num_columns(2).min_col_width(super::panel::LABEL_W).spacing([8.0, 6.0]).show(ui, |ui| match sel {
+        let mut free_to: Option<(u32, bool)> = None;
+        let r = egui::Grid::new("inspector").num_columns(2).min_col_width(super::panel::LABEL_W).spacing([8.0, 6.0]).show(ui, |ui| match sel {
             Sel::Cog(id) => {
                 let Some(ci) = w.cog_ix(id) else { return };
                 let n = w.cogs[ci].n;
-                if let Some(v) = num_row(ui, "teeth", n, 6.0, 240.0, 1.0) {
+                let hold = w.grid_holds(ci);
+                if let Some(v) = num_row(ui, "teeth", n, w.min_teeth(ci), if hold { w.max_teeth() } else { 240.0 }, 1.0) {
+                    // held by the tooth grid's lock, onto the grid
+                    let v = if hold { w.grid_snap_for(ci, v) } else { v };
                     let g = w.resizer(ci);
                     g.set(w, v);
                     st = true;
                 }
+                // its own say in the tooth grid: held to it (with the lock on), or free at any size
+                ui.label("tooth grid");
+                ui.horizontal(|ui| {
+                    let held = !w.cogs[ci].free;
+                    if switch(ui, held).clicked() {
+                        free_to = Some((id, held));
+                    }
+                    let say = if !held { "free: any size".to_string() } else if w.grid_on() {
+                        format!("held · size {}", cogs_sim::note_text(w.size_bars(ci)))
+                    } else { "held when the lock is on".to_string() };
+                    ui.label(RichText::new(say).size(12.5).color(if held { pal().caption } else { pal().orange }));
+                });
+                ui.end_row();
                 let motor = w.cogs[ci].motor.is_some() || w.cogs[ci].driver.is_some();
                 if motor {
                     if let Some(v) = num_row(ui, "rpm", w.rpm(ci), -600.0, 600.0, 0.1) {
@@ -1297,6 +1314,10 @@ impl Stage {
                 ch |= key_row(ui, "length steps", &k("len"), w, 1.0, div, 1.0);
             }
         });
+        let _ = r;
+        if let Some((id, free)) = free_to {
+            self.set_cog_free(w, id, free);
+        }
         (ch, st)
     }
     /// voiceRows: the voice's kind, its knobs, level and velocity sense; the wave synth's patch is its own editor.

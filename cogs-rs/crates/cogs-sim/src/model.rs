@@ -124,13 +124,21 @@ pub struct Settings {
     pub windows: f64,
     pub ids: f64,
     pub ratios: f64,
+    /// The tooth grid's lock (crate::grid): on (1) every rotating part's tooth count stays on the grid.
+    pub grid: f64,
+    /// The grid's base unit, the smallest standard size, as a denominator of the bar: 32 (1/32) or 64.
+    pub grid_base: f64,
+    /// The sizes the grid allows (crate::grid::GRID_SETS): 0 straight and triplets, 1 straight only, 2 straight and
+    /// dotted.
+    pub grid_set: f64,
     pub extra: Map<String, Value>,
 }
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             bpm: 0.0, beats: 4.0, seed: 1.0, mesh_tol: 4.0, coax_tol: 6.0, snap_tol: 16.0, v_ref: 500.0, vel_curve: 0.72,
-            master: 0.7, lookahead: 0.2, max_step: 0.05, zoom: 1.0, windows: 0.0, ids: 0.0, ratios: 0.0, extra: Map::new(),
+            master: 0.7, lookahead: 0.2, max_step: 0.05, zoom: 1.0, windows: 0.0, ids: 0.0, ratios: 0.0, grid: 0.0,
+            grid_base: 32.0, grid_set: 0.0, extra: Map::new(),
         }
     }
 }
@@ -210,6 +218,8 @@ pub struct Cog {
     /// Its teeth's offset from `th`.
     pub tooth: f64,
     pub track: Option<Track>,
+    /// Free of the tooth grid (crate::grid): sized at will, as without the lock, whether the lock is on or not.
+    pub free: bool,
     // runtime
     pub w: f64,
     pub k: Option<f64>,
