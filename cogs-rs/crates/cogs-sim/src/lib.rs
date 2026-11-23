@@ -25,7 +25,7 @@ pub mod solve;
 pub mod voice;
 pub mod world;
 
-pub use deck::{deck_track, stylus_id, stylus_of, Deck, DeckMotion, DeckTouch, TOUCH_AHEAD};
+pub use deck::{deck_track, CueMods, stylus_id, stylus_of, Deck, DeckMotion, DeckTouch, TOUCH_AHEAD};
 pub use edit::{CogKind, PartRef};
 pub use grid::{note_text, GridReport, BAR_TEETH, BASE_TEETH, GRID_BASES};
 pub use model::*;

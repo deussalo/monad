@@ -70,6 +70,29 @@ pub struct Deck {
     pub roll: f64,
     /// the styluses: each one's angle round the disc (radians on the stage, as `atan2` from the centre), one at least
     pub styluses: Vec<f64>,
+    /// each cue pad's own settings, by pad (as `cues`; a pad past the end has none): while that cue's loop is the
+    /// loop, they stand in for the deck's
+    pub cue_mods: Vec<CueMods>,
+}
+/// A cue's own settings, each one None where the cue follows the deck: a pitch offset in semitones on top of the deck's
+/// (so the deck's pitch still moves every cue), and a level, a filter and a resonance in place of the deck's.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct CueMods { pub semi: Option<f64>, pub level: Option<f64>, pub filter: Option<f64>, pub res: Option<f64> }
+impl CueMods {
+    pub fn any(&self) -> bool { *self != CueMods::default() }
+    fn from_json(v: &Value) -> CueMods {
+        let f = |k: &str| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite());
+        CueMods { semi: f("semi").map(|x| x.round().clamp(-36.0, 36.0)), level: f("level").map(|x| x.clamp(0.0, 1.5)),
+            filter: f("filter").map(|x| x.clamp(-1.0, 1.0)), res: f("res").map(|x| x.clamp(0.0, 1.0)) }
+    }
+    fn to_json(&self) -> Value {
+        if !self.any() { return Value::Null }
+        let mut o = Map::new();
+        for (k, x) in [("semi", self.semi), ("level", self.level), ("filter", self.filter), ("res", self.res)] {
+            if let Some(x) = x { o.insert(k.into(), json!(x)); }
+        }
+        Value::Object(o)
+    }
 }
 /// At most this many cues on a deck.
 pub const CUES: usize = 8;
@@ -77,16 +100,37 @@ pub const EQ_MIN: f64 = -24.0;
 pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
     fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
-        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0, styluses: vec![STYLUS_A] } }
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0, styluses: vec![STYLUS_A], cue_mods: Vec::new() } }
 }
 impl Deck {
     /// Keep the loop now on pad k (the list grown to reach it).
     pub fn set_cue(&mut self, k: usize, c: Option<(f64, f64)>) {
         if k >= CUES { return }
         if self.cues.len() <= k { self.cues.resize(k + 1, None) }
+        // a new loop on the pad, or none: its own settings go with the old one
+        if self.cues[k] != c { self.set_cue_mods(k, CueMods::default()) }
         self.cues[k] = c;
         while self.cues.last() == Some(&None) { self.cues.pop(); }
     }
+    /// Pad k's own settings.
+    pub fn cue_mods(&self, k: usize) -> CueMods { self.cue_mods.get(k).copied().unwrap_or_default() }
+    pub fn set_cue_mods(&mut self, k: usize, m: CueMods) {
+        if k >= CUES { return }
+        if self.cue_mods.len() <= k { self.cue_mods.resize(k + 1, CueMods::default()) }
+        self.cue_mods[k] = m;
+        while self.cue_mods.last().map_or(false, |m| !m.any()) { self.cue_mods.pop(); }
+    }
+    /// The pad whose loop is the loop now (the first, if two keep the same).
+    pub fn active_cue(&self) -> Option<usize> {
+        self.cues.iter().position(|q| q.map_or(false, |q| (q.0 - self.start).abs() < 1e-6 && (q.1 - self.len).abs() < 1e-6))
+    }
+    /// The settings the loop now plays with: the deck's, with its cue's own over them.
+    pub fn live_mods(&self) -> CueMods { self.active_cue().map(|k| self.cue_mods(k)).unwrap_or_default() }
+    /// The re-pitch heard (semitones): the deck's and its cue's offset.
+    pub fn heard_pitch(&self) -> f64 { (self.pitch() + self.live_mods().semi.unwrap_or(0.0)).clamp(-48.0, 48.0) }
+    pub fn heard_level(&self) -> f64 { self.live_mods().level.unwrap_or(self.level) }
+    pub fn heard_filter(&self) -> f64 { self.live_mods().filter.unwrap_or(self.filter) }
+    pub fn heard_res(&self) -> f64 { self.live_mods().res.unwrap_or(self.res) }
     pub fn from_json(v: &Value) -> Deck {
         let d = Deck::default();
         let f = |k: &str, d: f64| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite()).unwrap_or(d);
@@ -121,6 +165,11 @@ impl Deck {
             snap: v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false),
             keylock: v.get("keylock").and_then(|x| x.as_bool()).unwrap_or(false),
             roll: f("roll", 1.0).round().clamp(1.0, 64.0),
+            cue_mods: {
+                let mut m: Vec<CueMods> = v.get("cueMods").and_then(|c| c.as_array()).map(|a| a.iter().take(CUES).map(CueMods::from_json).collect()).unwrap_or_default();
+                while m.last().map_or(false, |m| !m.any()) { m.pop(); }
+                m
+            },
             styluses: {
                 let s: Vec<f64> = v.get("styluses").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).filter(|x| x.is_finite())
                     .map(crate::wrap).take(STYLI).collect()).unwrap_or_default();
@@ -136,6 +185,7 @@ impl Deck {
             let n = self.cues.iter().rposition(|c| c.is_some()).map_or(0, |i| i + 1);
             if n > 0 { o.insert("cues".into(), json!(self.cues[..n].iter().map(|c| c.map_or(Value::Null, |c| json!([c.0, c.1]))).collect::<Vec<_>>())); }
             if self.filter != 0.0 { o.insert("filter".into(), json!(self.filter)); }
+            if self.cue_mods.iter().any(|m| m.any()) { o.insert("cueMods".into(), json!(self.cue_mods.iter().map(|m| m.to_json()).collect::<Vec<_>>())); }
             if self.res != 0.0 { o.insert("res".into(), json!(self.res)); }
             if self.eq != [0.0; 3] { o.insert("eq".into(), json!(self.eq)); }
             if self.kill != [false; 3] { o.insert("kill".into(), json!(self.kill)); }
@@ -324,5 +374,27 @@ impl World {
             self.touches.push(DeckTouch { stylus: stylus_id(id, k), t, ph: n * dir * (a - phi) / TAU, release });
         }
         if release { self.deck_held.retain(|&x| x != id) } else if !self.deck_held.contains(&id) { self.deck_held.push(id) }
+    }
+}
+
+#[cfg(test)]
+mod cue_mods_tests {
+    use super::*;
+    #[test]
+    fn a_cue_plays_with_its_own_settings_and_keeps_them() {
+        let mut d = Deck { semi: 3.0, ..Deck::default() };
+        d.set_cue(1, Some((1.0, 0.5)));
+        d.set_cue_mods(1, CueMods { semi: Some(2.0), filter: Some(-0.5), ..Default::default() });
+        // not its loop: the deck's
+        assert_eq!((d.heard_pitch(), d.heard_filter()), (3.0, 0.0));
+        d.start = 1.0; d.len = 0.5;
+        assert_eq!(d.active_cue(), Some(1));
+        assert_eq!((d.heard_pitch(), d.heard_filter(), d.heard_level()), (5.0, -0.5, d.level));
+        let back = Deck::from_json(&d.to_json());
+        assert_eq!(back.cue_mods(1), d.cue_mods(1));
+        assert!(Deck::default().to_json().get("cueMods").is_none());
+        // a new loop on the pad drops its settings
+        d.set_cue(1, Some((2.0, 0.5)));
+        assert!(!d.cue_mods(1).any());
     }
 }

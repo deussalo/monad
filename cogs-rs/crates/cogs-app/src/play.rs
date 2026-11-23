@@ -360,7 +360,7 @@ impl Sync {
                     // the stylus's point on the groove, where its sound is sent from
                     let rr = c.radius() * cogs_sim::deck::GROOVE;
                     sends_at.push((sid, c.x + a.cos() * rr, c.y + a.sin() * rr));
-                    let level = dv.level;
+                    let level = dv.heard_level();
                     // (the styluses' place is not the record's: only DeckPos says it)
                     let mut same = dv.clone();
                     if let Some((d, _, _)) = decks.get(&sid) { same.styluses = d.styluses.clone() }
@@ -386,8 +386,8 @@ impl Sync {
                         }) };
                         // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
                         let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
-                        DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m,
-                            filter: dv.filter as f32, res: dv.res as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons }
+                        DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.heard_pitch() as f32, sample, mips: m,
+                            filter: dv.heard_filter() as f32, res: dv.heard_res() as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons }
                     });
                     cmds.push(Ctl::Cmd(Cmd::Deck { part: sid, set }));
                     decks.insert(sid, (dv.clone(), level, sv));

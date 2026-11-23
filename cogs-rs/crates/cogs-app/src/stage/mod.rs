@@ -365,6 +365,10 @@ pub struct Stage {
     deck_roll_pending: Option<(u32, f64)>, deck_roll_slice: (u32, f64, i64),
     /// The cue pads' delete is armed: the next set pad tapped is cleared.
     deck_del: bool,
+    /// The cue pad whose own settings the deck sheet's knobs set now (latched by holding the pad), on which deck.
+    deck_cue_edit: Option<(u32, usize)>,
+    /// A set cue pad pressed: which, and when (held long enough, it latches the cue's own settings).
+    deck_cue_press: Option<(usize, f64)>,
     /// What the deck sheet's status line says for a moment (till the time), in place of how the deck plays.
     deck_say: Option<(String, f64)>,
 }
@@ -394,7 +398,7 @@ impl Stage {
             scrap: false, bin_hot: false, bin_live: false, bin_a: 0.0, bin_k: 0.0, bin_t: 0.0, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), hub_edits: std::cell::Cell::new(false), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_say: None, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), hub_edits: std::cell::Cell::new(false), bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_cue_edit: None, deck_cue_press: None, deck_say: None, roll_content: 400.0,
         }
     }
 

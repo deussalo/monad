@@ -6,7 +6,7 @@ use super::pen::*;
 use crate::wave_ui::{card, knob_face, KnobFace, KNOB_FINE, KNOB_H, KNOB_TRAVEL, KNOB_W};
 use super::sheet::SheetKind;
 use super::*;
-use cogs_sim::{Cog, Deck};
+use cogs_sim::{Cog, CueMods, Deck};
 use egui::{vec2, Align2, Color32, FontId, Pos2, RichText, Stroke};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -320,6 +320,7 @@ impl Stage {
         self.pop_rect = None;
         self.sheet = Some(super::sheet::Sheet::new(SheetKind::Deck));
         self.deck_del = false;
+        self.deck_cue_edit = None;
         // no sample yet: straight to the files, raised
         if w.cog(c).and_then(|c| c.deck()).map_or(false, |d| d.sample.is_empty()) {
             self.deck_tab = 2;
@@ -341,6 +342,13 @@ impl Stage {
         let ui = &mut cui;
         deck_style(ui);
         let before = d.clone();
+        // the cue whose own settings the knobs set now, while it is still a cue on this deck
+        if self.deck_cue_edit.map_or(false, |(i, k)| i != id || d.cues.get(k).copied().flatten().is_none()) { self.deck_cue_edit = None }
+        let ek = self.deck_cue_edit.map(|e| e.1);
+        let mods_before = ek.map(|k| d.cue_mods(k)).unwrap_or_default();
+        let mut m = mods_before;
+        // the playing cue's own settings, which the knobs mark when they are not setting a cue
+        let live = if ek.is_none() { d.live_mods() } else { Default::default() };
         // what to flash in the header's status line (else it is worked out from what changed)
         let mut say: Option<String> = None;
         let state = lib.state(&d.sample);
@@ -705,11 +713,15 @@ impl Stage {
             let mut go = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let semis = d.oct * 12.0 + d.semi;
+                // setting a cue: its own offset
+                let semis = if ek.is_some() { m.semi.unwrap_or(0.0) } else { d.oct * 12.0 + d.semi };
                 let mut step = 0.0;
                 if repeat_btn(ui, "−1 st", vec2(64.0, 36.0), semis > -36.0).is_some() { step = -1.0 }
                 if repeat_btn(ui, "+1 st", vec2(64.0, 36.0), semis < 36.0).is_some() { step = 1.0 }
-                if step != 0.0 {
+                if step != 0.0 && ek.is_some() {
+                    m.semi = Some((semis + step).clamp(-36.0, 36.0));
+                    self.buzz(3);
+                } else if step != 0.0 {
                     let s = (semis + step).clamp(-36.0, 36.0);
                     d.oct = (s / 12.0).trunc();
                     d.semi = s - d.oct * 12.0;
@@ -742,35 +754,50 @@ impl Stage {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 // level: up to 150 %, unity marked
-                let k = knob(ui, "deck-level", kw, "level", &format!("{}%", (d.level * 100.0).round()), d.level / 1.5, 0.0, &[1.0 / 1.5], None);
-                if let Some(n) = k.to { d.level = ((n * 1.5).clamp(0.0, 1.5) * 100.0).round() / 100.0 }
-                if k.reset { d.level = 0.8 }
+                // setting a cue, each knob shows and sets the cue's own (a double tap gives it back to the deck)
+                let lv = if ek.is_some() { m.level.unwrap_or(d.level) } else { d.level };
+                let k = knob(ui, "deck-level", kw, "level", &format!("{}%", (lv * 100.0).round()), lv / 1.5, 0.0, &[1.0 / 1.5], live.level.map(|x| x / 1.5));
+                if let Some(n) = k.to { let x = ((n * 1.5).clamp(0.0, 1.5) * 100.0).round() / 100.0; if ek.is_some() { m.level = Some(x) } else { d.level = x } }
+                if k.reset { if ek.is_some() { m.level = None } else { d.level = 0.8 } }
+                cue_mark(ui, k.rect, ek.map(|_| m.level.is_some()), live.level.is_some());
                 // pitch: octaves and semitones as one knob, octaves ticked; the dot is the pitch heard, the disc's
                 // speed in it unless keylocked
-                let semis = d.oct * 12.0 + d.semi;
-                let heard = if d.keylock || rate.abs() < 1e-3 { semis } else { semis + 12.0 * rate.abs().log2() };
+                let deck_semis = d.oct * 12.0 + d.semi;
+                // setting a cue: its offset on the deck's pitch
+                let semis = if ek.is_some() { m.semi.unwrap_or(0.0) } else { deck_semis };
+                let base = if ek.is_some() { deck_semis + semis } else { deck_semis + live.semi.unwrap_or(0.0) };
+                let heard = if d.keylock || rate.abs() < 1e-3 { base } else { base + 12.0 * rate.abs().log2() };
+                let heard = if ek.is_some() { heard - deck_semis } else { heard };
                 let st = |x: f64| { let n = x.round() as i32; if n == 0 { "0".to_string() } else if n < 0 { format!("−{}", -n) } else { format!("+{n}") } };
                 // the pitch heard, when the disc's speed moves it off the setting
                 let ptxt = format!("{} st", st(semis));
                 let k = knob(ui, "deck-pitch", kw, "pitch", &ptxt, (semis + 36.0) / 72.0, 0.5,
-                    &[12.0 / 72.0, 24.0 / 72.0, 48.0 / 72.0, 60.0 / 72.0], ((heard - semis).abs() > 0.05).then(|| ((heard + 36.0) / 72.0).clamp(0.0, 1.0)));
+                    &[12.0 / 72.0, 24.0 / 72.0, 48.0 / 72.0, 60.0 / 72.0], (ek.is_none() && (heard - semis).abs() > 0.05).then(|| ((heard + 36.0) / 72.0).clamp(0.0, 1.0)));
                 if let Some(n) = k.to {
                     let s = (n * 72.0 - 36.0).round().clamp(-36.0, 36.0);
-                    if s != semis { d.oct = (s / 12.0).trunc(); d.semi = s - d.oct * 12.0 }
+                    if ek.is_some() { if s != semis { m.semi = Some(s) } }
+                    else if s != semis { d.oct = (s / 12.0).trunc(); d.semi = s - d.oct * 12.0 }
                 }
-                if k.reset { d.oct = 0.0; d.semi = 0.0 }
+                if k.reset { if ek.is_some() { m.semi = None } else { d.oct = 0.0; d.semi = 0.0 } }
+                cue_mark(ui, k.rect, ek.map(|_| m.semi.is_some()), live.semi.is_some());
                 // the pitch heard, when the disc's speed moves it off the setting: under the value, in the dot's blue
-                if (heard - semis).abs() > 0.5 {
+                if ek.is_some() {
+                    // setting a cue: its offset is on top of the deck's pitch, said under it
+                    ui.painter().text(pos2(k.rect.center().x, k.rect.bottom() + 5.0), Align2::CENTER_CENTER, format!("on deck {}", st(deck_semis)), FontId::proportional(10.0), pal().accent);
+                } else if (heard - semis).abs() > 0.5 {
                     ui.painter().text(pos2(k.rect.center().x, k.rect.bottom() + 5.0), Align2::CENTER_CENTER, format!("hears {}", st(heard)), FontId::proportional(10.0), pal().sel);
                 }
                 // the DJ filter: left low-pass, right high-pass, the middle off
-                let k = knob(ui, "deck-filter", kw, "filter", &filter_text(d.filter), (d.filter + 1.0) / 2.0, 0.5, &[], None);
+                let fv = if ek.is_some() { m.filter.unwrap_or(d.filter) } else { d.filter };
+                let k = knob(ui, "deck-filter", kw, "filter", &filter_text(fv), (fv + 1.0) / 2.0, 0.5, &[], live.filter.map(|x| (x + 1.0) / 2.0));
                 if let Some(n) = k.to {
                     let f = n * 2.0 - 1.0;
                     // a detent at off
-                    d.filter = if f.abs() < 0.04 { 0.0 } else { (f.clamp(-1.0, 1.0) * 200.0).round() / 200.0 };
+                    let f = if f.abs() < 0.04 { 0.0 } else { (f.clamp(-1.0, 1.0) * 200.0).round() / 200.0 };
+                    if ek.is_some() { m.filter = Some(f) } else { d.filter = f }
                 }
-                if k.reset { d.filter = 0.0 }
+                if k.reset { if ek.is_some() { m.filter = None } else { d.filter = 0.0 } }
+                cue_mark(ui, k.rect, ek.map(|_| m.filter.is_some()), live.filter.is_some());
                 // the speed: the loop against the disc's turn, live (left backwards, right forwards, top stopped)
                 let at_turn = turn > 0.0 && ((d.len - turn) / turn).abs() < 2e-3;
                 if speed_tile(ui, kw, rate, turn > 0.0, at_turn) {
@@ -813,13 +840,27 @@ impl Stage {
                     if chip(ui, &format!("roll {}", roll_name(roll_now)), true, pal().accent, true).clicked() { roll_off = true }
                 } else {
                     let any = d.cues.iter().any(|c| c.is_some());
+                    let editing = ek.map(|k| format!("cue {} · its own settings", k + 1));
                     let hint = if self.deck_roll_mode { "tap latches · hold rolls · slide across" }
+                        else if let Some(e) = editing.as_deref() { e }
                         else if self.deck_del { "tap a cue to clear it" }
-                        else if !any { "tap a pad to keep this loop there" } else { "tap a cue to jump · + keeps the loop" };
+                        else if !any { "tap a pad to keep this loop there" } else { "tap a cue to jump · hold one for its own settings" };
+                    let del_w = if ek.is_some() { if m.any() { 120.0 } else { 60.0 } } else { del_w };
                     let wd = (ui.available_width() - del_w - 8.0).max(0.0);
-                    ui.add_sized([wd, 24.0], egui::Label::new(RichText::new(hint).size(10.5).color(if self.deck_del { pal().bad } else { pal().dim })).truncate());
+                    let ink = if ek.is_some() { pal().accent } else if self.deck_del { pal().bad } else { pal().dim };
+                    ui.add_sized([wd, 24.0], egui::Label::new(RichText::new(hint).size(10.5).color(ink)).truncate());
                 }
-                if !self.deck_roll_mode {
+                if let (false, Some(k)) = (self.deck_roll_mode, ek) {
+                    // setting a cue: done lets it go; reset gives all its knobs back to the deck
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if chip(ui, "done", true, pal().accent, false).clicked() { self.deck_cue_edit = None; self.buzz(4) }
+                        if m.any() && chip(ui, "reset", false, pal().accent, false).clicked() {
+                            m = Default::default();
+                            say = Some(format!("Cue {} · back to the deck's settings", k + 1));
+                            self.buzz(6);
+                        }
+                    });
+                } else if !self.deck_roll_mode {
                     // delete: armed, the next cue tapped is cleared (then it disarms)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let any = d.cues.iter().any(|c| c.is_some());
@@ -830,9 +871,11 @@ impl Stage {
             });
             if self.deck_roll_mode {
                 self.roll_pads(ui, id, &d);
-            } else if let Some(t) = self.cue_pads(ui, &mut d, pk.as_ref()) {
+            } else if let Some(t) = self.cue_pads(ui, id, &mut d, pk.as_ref()) {
                 match t {
                     CueAct::Play(k) => cue_tap = Some(k),
+                    CueAct::Edit(k) => say = Some(format!("Cue {} · its own settings: turn a knob", k + 1)),
+                    CueAct::Done(k) => say = Some(format!("Cue {} · set", k + 1)),
                     CueAct::Kept(k) => say = Some(format!("Cue {} · kept {}", k + 1, fmt_span(d.len))),
                     CueAct::Cleared(k) => say = Some(format!("Cue {} · cleared", k + 1)),
                 }
@@ -901,9 +944,11 @@ impl Stage {
                         let kw = ((ui.available_width() - 12.0) / 4.0).floor();
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            let k = knob(ui, "deck-res", kw, "resonance", &format!("{}%", (d.res * 100.0).round()), d.res, 0.0, &[], None);
-                            if let Some(n) = k.to { d.res = (n.clamp(0.0, 1.0) * 100.0).round() / 100.0 }
-                            if k.reset { d.res = 0.0 }
+                            let rv = if ek.is_some() { m.res.unwrap_or(d.res) } else { d.res };
+                            let k = knob(ui, "deck-res", kw, "resonance", &format!("{}%", (rv * 100.0).round()), rv, 0.0, &[], live.res);
+                            if let Some(n) = k.to { let x = (n.clamp(0.0, 1.0) * 100.0).round() / 100.0; if ek.is_some() { m.res = Some(x) } else { d.res = x } }
+                            if k.reset { if ek.is_some() { m.res = None } else { d.res = 0.0 } }
+                            cue_mark(ui, k.rect, ek.map(|_| m.res.is_some()), live.res.is_some());
                             // the way back: resonance and the isolator flat, nothing killed (quiet when it is)
                             let flat = d.res == 0.0 && d.eq == [0.0; 3] && d.kill == [false; 3];
                             let r = ui.add_enabled_ui(!flat, |ui| ui.add_sized([kw, 44.0], egui::Button::new(RichText::new("flat").size(13.0).color(if flat { pal().dim } else { pal().fg })).fill(pal().raise))).inner;
@@ -963,6 +1008,14 @@ impl Stage {
             self.out.push(StageOut::LoadSample(f));
         }
         self.roll_step(w, ci, id, &mut d);
+        // a cue's own settings changed: kept on its pad, and said as the deck's would be, under its name
+        if let (Some(k), true) = (ek, m != mods_before) {
+            if say.is_none() {
+                let as_deck = |x: &CueMods| { let mut y = d.clone(); y.level = x.level.unwrap_or(d.level); y.filter = x.filter.unwrap_or(d.filter); y.res = x.res.unwrap_or(d.res); y.semi = x.semi.unwrap_or(0.0); y.oct = 0.0; y };
+                say = describe(&as_deck(&mods_before), &as_deck(&m)).map(|t| format!("Cue {} · {t}", k + 1));
+            }
+            d.set_cue_mods(k, m);
+        }
         if let Some(t) = say.or_else(|| (d.sample == before.sample).then(|| describe(&before, &d)).flatten()) {
             self.deck_say = Some((t, ui.input(|i| i.time) + 1.8));
         }
@@ -1047,7 +1100,7 @@ fn pad_near(rects: &[Rect], q: Pos2) -> usize {
     (0..rects.len()).min_by(|&a, &b| rects[a].distance_sq_to_pos(q).total_cmp(&rects[b].distance_sq_to_pos(q))).unwrap_or(0)
 }
 /// What a cue pad did.
-enum CueAct { Play(usize), Kept(usize), Cleared(usize) }
+enum CueAct { Play(usize), Kept(usize), Cleared(usize), Edit(usize), Done(usize) }
 
 /// A small rounded chip: lit (filled with `col`) or quiet (outlined); a drawn cross after the text if `cross`.
 fn chip(ui: &mut egui::Ui, text: &str, lit: bool, col: Color32, cross: bool) -> egui::Response {
@@ -1150,7 +1203,7 @@ impl Stage {
     }
     /// The eight cue pads: they act as the finger comes down (a set one plays its loop, an empty one keeps the loop
     /// now; with delete armed, a set one is cleared and delete disarms). A finger held on one does nothing more.
-    fn cue_pads(&mut self, ui: &mut egui::Ui, d: &mut Deck, pk: Option<&Peaks>) -> Option<CueAct> {
+    fn cue_pads(&mut self, ui: &mut egui::Ui, id: u32, d: &mut Deck, pk: Option<&Peaks>) -> Option<CueAct> {
         let wd = ui.available_width();
         let (area, _) = ui.allocate_exact_size(vec2(wd, pads_h(wd)), egui::Sense::click());
         let rects = pad_rects(area);
@@ -1159,17 +1212,38 @@ impl Stage {
         let mine = ui.ctx().layer_id_at(origin.unwrap_or(area.center())) == Some(ui.layer_id());
         let at = origin.filter(|o| mine && area.contains(*o)).map(|o| pad_near(&rects, o));
         let mut act = None;
+        let now = ui.input(|i| i.time);
+        let editing = self.deck_cue_edit.filter(|e| e.0 == id).map(|e| e.1);
         if pressed {
+            self.deck_cue_press = None;
             if let Some(k) = at {
                 let q = d.cues.get(k).copied().flatten();
                 match (q, self.deck_del) {
                     (Some(_), true) => { d.set_cue(k, None); self.deck_del = false; self.buzz(8); act = Some(CueAct::Cleared(k)) }
-                    (Some(_), false) => act = Some(CueAct::Play(k)),
+                    // the cue being set, tapped: done with it
+                    (Some(_), false) if editing == Some(k) => { self.deck_cue_edit = None; self.buzz(4); act = Some(CueAct::Done(k)) }
+                    (Some(_), false) => {
+                        // another cue: it plays, and the one being set is let go; held, this one is set
+                        self.deck_cue_edit = None;
+                        self.deck_cue_press = Some((k, now));
+                        act = Some(CueAct::Play(k));
+                    }
                     (None, false) if !d.sample.is_empty() => { d.set_cue(k, Some((d.start, d.len))); self.buzz(4); act = Some(CueAct::Kept(k)) }
                     _ => {}
                 }
             }
         }
+        // held long enough on the pad it came down on: that cue's own settings, latched
+        if let Some((k, t0)) = self.deck_cue_press {
+            if !held || at != Some(k) { self.deck_cue_press = None }
+            else if now - t0 >= CUE_HOLD {
+                self.deck_cue_press = None;
+                self.deck_cue_edit = Some((id, k));
+                self.buzz(14);
+                act = Some(CueAct::Edit(k));
+            } else { ui.ctx().request_repaint() }
+        }
+        let editing = self.deck_cue_edit.filter(|e| e.0 == id).map(|e| e.1);
         let p = ui.painter();
         for (k, &r) in rects.iter().enumerate() {
             let q = d.cues.get(k).copied().flatten();
@@ -1189,6 +1263,23 @@ impl Stage {
                         }
                     }
                     p.text(r.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(11.0), if on { pal().ink } else { pal().fg });
+                    // its own settings: a mark in the corner, and its pitch offset
+                    let cm = d.cue_mods(k);
+                    if cm.any() {
+                        let c = r.right_top() + vec2(-7.0, 7.0);
+                        p.circle_filled(c, 3.5, if on { pal().ink } else { pal().accent });
+                        if let Some(s) = cm.semi.filter(|s| *s != 0.0) {
+                            p.text(r.right_bottom() + vec2(-4.0, -2.0), Align2::RIGHT_BOTTOM, format!("{:+}", s as i32), FontId::proportional(10.5), if on { pal().ink } else { pal().accent });
+                        }
+                    }
+                    if editing == Some(k) {
+                        p.rect_stroke(r.expand(1.5), 9.0, Stroke::new(2.5, pal().hot), egui::StrokeKind::Outside);
+                    }
+                    if self.deck_cue_press.map_or(false, |(j, _)| j == k) && held {
+                        // filling as it is held, toward its own settings
+                        let f = ((now - self.deck_cue_press.unwrap().1) / CUE_HOLD).clamp(0.0, 1.0) as f32;
+                        p.line_segment([r.left_bottom() + vec2(4.0, -3.0), r.left_bottom() + vec2(4.0 + (r.width() - 8.0) * f, -3.0)], Stroke::new(2.0, pal().hot));
+                    }
                     if self.deck_del {
                         // armed: each set pad tinted, a cross in its corner
                         p.rect_filled(r, 8.0, alpha(pal().bad, 0.35));
@@ -1253,6 +1344,19 @@ fn mode_switch(ui: &mut egui::Ui, roll: bool) -> Option<bool> {
     out
 }
 
+/// How long a cue pad is held to set its own settings (seconds).
+const CUE_HOLD: f64 = 0.45;
+/// A knob's mark for a cue's own setting, top right: filled when the cue being set has its own here (`setting`
+/// Some(true)); a ring when the cue playing has (not setting one).
+fn cue_mark(ui: &egui::Ui, r: Rect, setting: Option<bool>, playing: bool) {
+    let c = r.right_top() + vec2(-8.0, 8.0);
+    match setting {
+        Some(true) => { ui.painter().circle_filled(c, 4.0, pal().accent); }
+        Some(false) => {}
+        None if playing => { ui.painter().circle_stroke(c, 3.5, Stroke::new(1.5, pal().accent)); }
+        None => {}
+    }
+}
 fn is_cue(d: &Deck, q: &(f64, f64)) -> bool { (q.0 - d.start).abs() < 1e-6 && (q.1 - d.len).abs() < 1e-6 }
 /// The deck sheet's widgets as the synth editor has them: an accent fill when on, wells otherwise.
 fn deck_style(ui: &mut egui::Ui) {
