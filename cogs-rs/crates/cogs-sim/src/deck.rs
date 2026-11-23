@@ -1,11 +1,15 @@
-//! Turntables as the sim sees them: a deck disc carries a record, a loop cut from a sample, and any reader over it is
-//! a stylus: where the disc stands under the reader is the playhead. One turn of the disc is one pass of the loop
-//! (cogs-dsp deck.rs plays it). Two readers on one deck are two needles on the same record.
+//! Turntables as the sim sees them: a deck disc carries a record, a loop cut from a sample, and its own styluses (one
+//! at least): where the disc stands under a stylus is that stylus's playhead. One turn of the disc is one pass of the
+//! loop (cogs-dsp deck.rs plays it). Two styluses on one deck are two needles on the same record. Readers have nothing
+//! to do with decks: they never seat on one, nor read one.
 //!
 //! The deck's settings live in its track's extra keys, under `deck`: `sample` (the file's name in the samples folder;
 //! the sound itself is never in the save), `start` and `len` (the loop, in seconds of the sample), `hold` (stopped, loop
 //! a slice rather than fall silent), `flip` (play forward when the disc turns backwards), `level`, and `oct` and `semi`
-//! (re-pitched by that many octaves and semitones, keeping the disc's time).
+//! (re-pitched by that many octaves and semitones, keeping the disc's time), and `styluses` (each one's angle round the
+//! disc, radians on the stage: it stays there as the record turns, and goes with the disc's centre as the disc moves).
+//! A save from before styluses has none: a reader seated on the deck becomes its stylus where it crossed the groove,
+//! and is gone (`World::migrate_styluses`); with no reader there, the deck gets one stylus at STYLUS_A.
 
 use crate::model::*;
 use crate::world::World;
@@ -15,14 +19,30 @@ use std::f64::consts::TAU;
 /// The radius the stylus reads at, as a part of the disc's.
 pub const GROOVE: f64 = 0.62;
 
-/// A deck's motion now under one reader: the loop phase in turns at sim time `t0`, and turns per second.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeckMotion { pub reader: u32, pub t0: f64, pub ph0: f64, pub rate: f64, pub held: bool }
+/// Where a new deck's stylus sits: right of the centre (3 o'clock), clear of the speed knob above and the cues below.
+pub const STYLUS_A: f64 = 0.0;
+/// Where the deck sheet's + puts another stylus: round from the first by each of these turns in order, at the first
+/// place no stylus is near. Half a turn first (the left, opposite), then the quarters (below, by the cues; above, by
+/// the speed knob), then the eighths.
+const STYLUS_PLACES: [f64; 7] = [0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875];
+/// At most this many styluses on a deck.
+pub const STYLI: usize = 8;
+/// The audio side's id for stylus k of deck `cog`: stable while the deck keeps its id and the stylus its place in the
+/// list, apart from every part's id (those are small, from one counter).
+pub fn stylus_id(cog: u32, k: usize) -> u32 { STYLUS_IDS | (cog << 3) | (k as u32 & 7) }
+/// The deck and the stylus an audio id is, if it is a stylus's.
+pub fn stylus_of(id: u32) -> Option<(u32, usize)> { (id & STYLUS_IDS != 0).then(|| ((id & !STYLUS_IDS) >> 3, (id & 7) as usize)) }
+const STYLUS_IDS: u32 = 1 << 30;
 
-/// Where a finger has a deck's record under one reader: the loop phase (turns, unwrapped along the finger's travel) to
+/// A deck's motion now under one stylus (`stylus`, its `stylus_id`): the loop phase in turns at sim time `t0`, and
+/// turns per second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeckMotion { pub stylus: u32, pub t0: f64, pub ph0: f64, pub rate: f64, pub held: bool }
+
+/// Where a finger has a deck's record under one stylus: the loop phase (turns, unwrapped along the finger's travel) to
 /// be heard at sim time `t`; `release` as it lifts. Queued in `World::touches` for the audio side to take.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DeckTouch { pub reader: u32, pub t: f64, pub ph: f64, pub release: bool }
+pub struct DeckTouch { pub stylus: u32, pub t: f64, pub ph: f64, pub release: bool }
 /// How far ahead of the audio a finger's place is stamped (seconds): about one UI frame and one audio block, so the
 /// next point is nearly always there before the record reaches the last one.
 pub const TOUCH_AHEAD: f64 = 0.025;
@@ -48,6 +68,8 @@ pub struct Deck {
     /// loop roll: the loop's first 1/roll played roll times a turn (1 off). The disc keeps its turn, so a roll let go
     /// lands where the whole loop would have been (slip)
     pub roll: f64,
+    /// the styluses: each one's angle round the disc (radians on the stage, as `atan2` from the centre), one at least
+    pub styluses: Vec<f64>,
 }
 /// At most this many cues on a deck.
 pub const CUES: usize = 8;
@@ -55,7 +77,7 @@ pub const EQ_MIN: f64 = -24.0;
 pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
     fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
-        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0 } }
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0, styluses: vec![STYLUS_A] } }
 }
 impl Deck {
     /// Keep the loop now on pad k (the list grown to reach it).
@@ -99,6 +121,11 @@ impl Deck {
             snap: v.get("snap").and_then(|x| x.as_bool()).unwrap_or(false),
             keylock: v.get("keylock").and_then(|x| x.as_bool()).unwrap_or(false),
             roll: f("roll", 1.0).round().clamp(1.0, 64.0),
+            styluses: {
+                let s: Vec<f64> = v.get("styluses").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).filter(|x| x.is_finite())
+                    .map(crate::wrap).take(STYLI).collect()).unwrap_or_default();
+                if s.is_empty() { vec![STYLUS_A] } else { s }
+            },
         }
     }
     pub fn to_json(&self) -> Value {
@@ -115,6 +142,8 @@ impl Deck {
             if self.snap { o.insert("snap".into(), json!(true)); }
             if self.keylock { o.insert("keylock".into(), json!(true)); }
             if self.roll != 1.0 { o.insert("roll".into(), json!(self.roll)); }
+            // always: a deck saved without them is from before styluses (its reader becomes one)
+            o.insert("styluses".into(), json!(self.styluses));
         }
         j
     }
@@ -127,6 +156,21 @@ impl Deck {
     pub fn roll_n(&self) -> f64 { if self.roll.is_finite() { self.roll.max(1.0) } else { 1.0 } }
     /// The slice heard: the loop's length over the roll (never under 0.02 s).
     pub fn heard_len(&self) -> f64 { (self.len / self.roll_n()).max(0.02) }
+    /// Another stylus (none past STYLI), placed by STYLUS_PLACES: its index.
+    pub fn add_stylus(&mut self) -> Option<usize> {
+        if self.styluses.len() >= STYLI { return None }
+        let Some(&first) = self.styluses.first() else { self.styluses.push(STYLUS_A); return Some(0) };
+        let a = STYLUS_PLACES.iter().map(|u| crate::wrap(first + u * TAU))
+            .find(|a| self.styluses.iter().all(|s| apart(*s, *a) > 0.3)).unwrap_or(crate::wrap(self.styluses[self.styluses.len() - 1] + 0.35));
+        self.styluses.push(a);
+        Some(self.styluses.len() - 1)
+    }
+    /// Stylus k taken off, unless it is the last one.
+    pub fn remove_stylus(&mut self, k: usize) -> bool {
+        if self.styluses.len() <= 1 || k >= self.styluses.len() { return false }
+        self.styluses.remove(k);
+        true
+    }
 }
 
 impl Cog {
@@ -145,8 +189,11 @@ pub fn deck_track() -> Track {
     Track { range: 1.0, scale: 0, dots: Vec::new(), extra, ..Track::default() }
 }
 
+/// How far apart two angles are round the circle (0 .. PI).
+pub fn apart(a: f64, b: f64) -> f64 { let d = crate::wrap(a - b); d.min(TAU - d) }
+
 /// Where a reader meets the circle of radius r about (cx, cy): its world angle.
-fn crossing(cx: f64, cy: f64, r: f64, rd: &Reader) -> Option<f64> {
+pub(crate) fn crossing(cx: f64, cy: f64, r: f64, rd: &Reader) -> Option<f64> {
     let (dx, dy, fx, fy) = (rd.x2 - rd.x1, rd.y2 - rd.y1, rd.x1 - cx, rd.y1 - cy);
     let a = dx * dx + dy * dy;
     let b = 2.0 * (fx * dx + fy * dy);
@@ -162,67 +209,108 @@ fn crossing(cx: f64, cy: f64, r: f64, rd: &Reader) -> Option<f64> {
     None
 }
 
-impl World {
-    /// The deck disc a reader rests on, as an index into `cogs`.
-    pub fn reader_deck(&self, rd: &Reader) -> Option<usize> {
-        rd.on_ix.filter(|&i| i < self.cogs.len() && self.cogs[i].is_deck())
-    }
-    /// Each reader on a deck disc, with where its loop is now and how fast it runs.
-    pub fn decks(&self, out: &mut impl FnMut(DeckMotion)) {
-        for rd in &self.readers {
-            let Some(ci) = self.reader_deck(rd) else { continue };
-            let c = &self.cogs[ci];
-            let (dir, n) = c.deck().map_or((1.0, 1.0), |d| (d.dir(), d.roll_n()));
-            // the stylus: where the reader crosses the disc's middle radius, else the angle of the reader's middle
-            let phi = crossing(c.x, c.y, c.radius() * GROOVE, rd)
-                .unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x));
-            let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
-            // a roll plays the slice n times a turn: the audio's loop is the slice (play.rs), its phase n times the disc's
-            out(DeckMotion { reader: rd.id, t0, ph0: n * dir * (th - phi) / TAU, rate: n * rate, held: self.deck_held.contains(&c.id) });
+/// Where an old save's reader on a deck had its stylus: where it crossed the groove, else the angle of its middle.
+pub(crate) fn reader_stylus(c: &Cog, rd: &Reader) -> f64 {
+    crossing(c.x, c.y, c.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - c.y).atan2((rd.x1 + rd.x2) / 2.0 - c.x))
+}
+
+/// Migrate a save from before styluses (`cogs` and `readers` as loaded, readers seated): each deck saved without
+/// styluses takes the readers seated on it as its styluses, at their crossing angles (the first one's level folded into
+/// the deck's, so it sounds as loud; one at level 0 was a silent needle, and goes with no stylus), and those readers
+/// go. The ids of the readers gone.
+pub(crate) fn migrate_styluses(cogs: &mut [Cog], readers: &mut Vec<Reader>) -> Vec<u32> {
+    let mut gone = Vec::new();
+    for c in cogs.iter_mut() {
+        let Some(mut d) = c.deck() else { continue };
+        let saved = c.track.as_ref().and_then(|t| t.extra.get("deck")).map_or(false, |v| v.get("styluses").is_some());
+        // a deck from before: its readers' styluses (none there: the default one, as read)
+        if !saved {
+            let on: Vec<&Reader> = readers.iter().filter(|r| r.on == Some(c.id)).collect();
+            if !on.is_empty() {
+                let heard: Vec<&Reader> = on.iter().copied().filter(|r| r.voice.level > 0.0).collect();
+                // none heard: the deck was silent, and stays so under its first reader's place
+                let keep = if heard.is_empty() { vec![on[0]] } else { heard };
+                // (readers lying together, as one needle: one stylus)
+                d.styluses = Vec::new();
+                for r in &keep {
+                    let a = crate::wrap(reader_stylus(c, r));
+                    if d.styluses.len() < STYLI && d.styluses.iter().all(|s| apart(*s, a) > 0.02) { d.styluses.push(a) }
+                }
+                d.level = (d.level * keep[0].voice.level).clamp(0.0, 1.5);
+                gone.extend(on.iter().map(|r| r.id));
+            }
+            c.set_deck(&d);
         }
     }
-    /// Where each reader on deck c is in its sample now, as drawn (seconds into the sample, in the loop).
+    readers.retain(|r| !gone.contains(&r.id));
+    // a reader on a deck in a new save (none should be) only comes off it
+    for r in readers.iter_mut() {
+        if r.on.map_or(false, |id| cogs.iter().any(|c| c.id == id && c.is_deck())) {
+            r.on = None;
+            r.seat = None;
+        }
+    }
+    gone
+}
+
+impl World {
+    /// The audio's stylus ids and where each stylus of deck c is (its angle round the disc).
+    pub fn styluses(&self, c: usize) -> Vec<(u32, f64)> {
+        let Some(cg) = self.cogs.get(c) else { return Vec::new() };
+        let Some(d) = cg.deck() else { return Vec::new() };
+        d.styluses.iter().enumerate().map(|(k, a)| (stylus_id(cg.id, k), *a)).collect()
+    }
+    /// Each stylus on each deck, with where its loop is now and how fast it runs.
+    pub fn decks(&self, out: &mut impl FnMut(DeckMotion)) {
+        for (ci, c) in self.cogs.iter().enumerate() {
+            let Some(d) = c.deck() else { continue };
+            let (dir, n) = (d.dir(), d.roll_n());
+            let (t0, th, rate) = if self.clock.paused || c.w == 0.0 { (self.clock.sim_t, self.render_th(ci), 0.0) } else { (self.clock.sim_t, c.th, dir * c.w / TAU) };
+            let held = self.deck_held.contains(&c.id);
+            for (k, phi) in d.styluses.iter().enumerate() {
+                // a roll plays the slice n times a turn: the audio's loop is the slice (play.rs), its phase n times the disc's
+                out(DeckMotion { stylus: stylus_id(c.id, k), t0, ph0: n * dir * (th - phi) / TAU, rate: n * rate, held });
+            }
+        }
+    }
+    /// Where each stylus on deck c is in its sample now, as drawn (seconds into the sample, in the loop), in order.
     pub fn deck_playheads(&self, c: usize) -> Vec<f64> {
         let Some(cg) = self.cogs.get(c) else { return Vec::new() };
         let Some(d) = cg.deck() else { return Vec::new() };
         let th = self.render_th(c);
-        self.readers.iter().filter(|rd| self.reader_deck(rd) == Some(c)).map(|rd| {
-            let phi = crossing(cg.x, cg.y, cg.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cg.y).atan2((rd.x1 + rd.x2) / 2.0 - cg.x));
+        d.styluses.iter().map(|phi| {
             let ph = d.roll_n() * d.dir() * (th - phi) / TAU;
             d.start + (ph - ph.floor()) * d.len / d.roll_n()
         }).collect()
     }
-    /// The first reader's place on deck c in turns of the disc (as drawn, unwrapped as the angle is: 0 .. 1 is one
-    /// pass of the whole loop), if a reader is on it.
+    /// The first stylus's place on deck c in turns of the disc (as drawn, unwrapped as the angle is: 0 .. 1 is one
+    /// pass of the whole loop).
     pub fn deck_phase(&self, c: usize) -> Option<f64> {
         let cg = self.cogs.get(c)?;
         let d = cg.deck()?;
-        let th = self.render_th(c);
-        let rd = self.readers.iter().find(|rd| self.reader_deck(rd) == Some(c))?;
-        let phi = crossing(cg.x, cg.y, cg.radius() * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cg.y).atan2((rd.x1 + rd.x2) / 2.0 - cg.x));
-        Some(d.dir() * (th - phi) / TAU)
+        let phi = *d.styluses.first()?;
+        Some(d.dir() * (self.render_th(c) - phi) / TAU)
     }
-    /// Cue k of deck c: its loop now, played from its start at once (the record turned so the first reader is at the
+    /// Cue k of deck c: its loop now, played from its start at once (the record turned so the first stylus is at the
     /// loop's seam, as heard: the audio jumps there with a short crossfade).
     pub fn deck_cue(&mut self, c: usize, k: usize) -> bool {
         let Some(mut d) = self.cogs.get(c).and_then(|cg| cg.deck()) else { return false };
         let Some(&Some((start, len))) = d.cues.get(k) else { return false };
         d.start = start; d.len = len;
         self.cogs[c].set_deck(&d);
-        let cg = &self.cogs[c];
-        let (cx, cy, rad, w) = (cg.x, cg.y, cg.radius(), cg.w);
-        let Some(rd) = self.readers.iter().find(|rd| self.reader_deck(rd) == Some(c)) else { return true };
-        let phi = crossing(cx, cy, rad * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cy).atan2((rd.x1 + rd.x2) / 2.0 - cx));
+        let w = self.cogs[c].w;
+        let Some(&phi) = d.styluses.first() else { return true };
         let lead = self.clock.sim_t - self.clock.view;
         let lead = if lead.is_finite() { lead } else { 0.0 };
         self.set_phase(c, crate::wrap(phi - w * lead));
         true
     }
     /// A finger has deck c at angle `a` (radians, as drawn, unwrapped along its travel), or lets go of it there: each
-    /// reader on it hears that place a touch delay from now.
+    /// stylus on it hears that place a touch delay from now.
     pub fn deck_touch(&mut self, c: usize, a: f64, release: bool) {
         let Some(cg) = self.cogs.get(c) else { return };
-        let (id, dir, n, cx, cy, rad, w) = (cg.id, cg.deck().map_or(1.0, |d| d.dir()), cg.deck().map_or(1.0, |d| d.roll_n()), cg.x, cg.y, cg.radius(), cg.w);
+        let Some(d) = cg.deck() else { return };
+        let (id, dir, n, w) = (cg.id, d.dir(), d.roll_n(), cg.w);
         if release {
             // the audio reaches the finger's last place a touch delay from now, and runs on from there as thrown: the
             // disc now is that far short of it, so its program, sent from here on, picks up where the audio is
@@ -231,11 +319,9 @@ impl World {
             self.set_phase(c, crate::wrap(a - w * (TOUCH_AHEAD + lead)));
         }
         let t = self.clock.sim_t + TOUCH_AHEAD;
-        for rd in &self.readers {
-            if self.reader_deck(rd) != Some(c) { continue }
-            let phi = crossing(cx, cy, rad * GROOVE, rd).unwrap_or_else(|| ((rd.y1 + rd.y2) / 2.0 - cy).atan2((rd.x1 + rd.x2) / 2.0 - cx));
+        for (k, phi) in d.styluses.iter().enumerate() {
             if self.touches.len() >= TOUCH_QUEUE { self.touches.remove(0); }
-            self.touches.push(DeckTouch { reader: rd.id, t, ph: n * dir * (a - phi) / TAU, release });
+            self.touches.push(DeckTouch { stylus: stylus_id(id, k), t, ph: n * dir * (a - phi) / TAU, release });
         }
         if release { self.deck_held.retain(|&x| x != id) } else if !self.deck_held.contains(&id) { self.deck_held.push(id) }
     }

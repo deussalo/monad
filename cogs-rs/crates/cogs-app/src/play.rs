@@ -349,63 +349,73 @@ impl Sync {
             motions.retain(|k, _| { let keep = seen.contains(k); if !keep { cmds.push(Ctl::Motion(k.0, k.1, None)) } keep });
             // turntables: a sample, loop or mode changed (or a sample named was just loaded), and where the disc is
             let sv = sh.samples_ver.load(Relaxed);
+            // each deck's styluses: one audio deck each (stylus_id), the same record
             let mut on_deck = Vec::new();
-            for r in &w.readers {
-                let Some(ci) = w.reader_deck(r) else { continue };
-                let Some(dv) = w.cogs[ci].deck() else { continue };
-                on_deck.push(r.id);
-                let level = dv.level * r.voice.level;
-                if decks.get(&r.id).map_or(false, |(d, l, v)| *d == dv && *l == level && *v == sv) { continue }
-                let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
-                let set = smp.map(|sample| {
-                    let secs = sample.secs();
-                    let start = dv.start.min((secs - 0.02).max(0.));
-                    // a roll: the audio loops the slice (the disc's phase comes n times faster, deck.rs)
-                    let len = dv.heard_len().min(secs - start).max(0.02);
-                    // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
-                    let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
-                    // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)
-                    let m = if len > MIPS_MAX_LEN { None } else { Some(match mips.iter().find(|(k, _)| *k == key) {
-                        Some((_, m)) => m.clone(),
-                        None => {
-                            let m = Arc::new(cogs_dsp::Mips::build(&sample, start - 0.05 * len - 0.01, start + len + 0.05));
-                            mips.push((key, m.clone()));
-                            // the oldest go first, past the budget (seconds of loop kept); never the one just made
-                            while mips.len() > 1 && mips.iter().map(|(_, m)| m.to - m.from).sum::<f64>() > MIPS_BUDGET { mips.remove(0); }
-                            m
-                        }
-                    }) };
-                    // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
-                    let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
-                    DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m,
-                        filter: dv.filter as f32, res: dv.res as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons }
-                });
-                cmds.push(Ctl::Cmd(Cmd::Deck { part: r.id, set }));
-                decks.insert(r.id, (dv, level, sv));
+            let mut sends_at = Vec::new();
+            for c in &w.cogs {
+                let Some(dv) = c.deck() else { continue };
+                for (k, &a) in dv.styluses.iter().enumerate() {
+                    let sid = cogs_sim::stylus_id(c.id, k);
+                    on_deck.push(sid);
+                    // the stylus's point on the groove, where its sound is sent from
+                    let rr = c.radius() * cogs_sim::deck::GROOVE;
+                    sends_at.push((sid, c.x + a.cos() * rr, c.y + a.sin() * rr));
+                    let level = dv.level;
+                    // (the styluses' place is not the record's: only DeckPos says it)
+                    let mut same = dv.clone();
+                    if let Some((d, _, _)) = decks.get(&sid) { same.styluses = d.styluses.clone() }
+                    if decks.get(&sid).map_or(false, |(d, l, v)| *d == same && *l == level && *v == sv) { continue }
+                    let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
+                    let set = smp.map(|sample| {
+                        let secs = sample.secs();
+                        let start = dv.start.min((secs - 0.02).max(0.));
+                        // a roll: the audio loops the slice (the disc's phase comes n times faster, deck.rs)
+                        let len = dv.heard_len().min(secs - start).max(0.02);
+                        // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
+                        let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
+                        // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)
+                        let m = if len > MIPS_MAX_LEN { None } else { Some(match mips.iter().find(|(k, _)| *k == key) {
+                            Some((_, m)) => m.clone(),
+                            None => {
+                                let m = Arc::new(cogs_dsp::Mips::build(&sample, start - 0.05 * len - 0.01, start + len + 0.05));
+                                mips.push((key, m.clone()));
+                                // the oldest go first, past the budget (seconds of loop kept); never the one just made
+                                while mips.len() > 1 && mips.iter().map(|(_, m)| m.to - m.from).sum::<f64>() > MIPS_BUDGET { mips.remove(0); }
+                                m
+                            }
+                        }) };
+                        // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
+                        let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
+                        DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.pitch() as f32, sample, mips: m,
+                            filter: dv.filter as f32, res: dv.res as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons }
+                    });
+                    cmds.push(Ctl::Cmd(Cmd::Deck { part: sid, set }));
+                    decks.insert(sid, (dv.clone(), level, sv));
+                }
             }
             decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); deck_sends.remove(id); } keep });
-            // the fields each reader stands in (at its middle, as a note from it would be): sent when they change
+            // the fields each stylus stands in (at its needle): sent when they change
             let mut got = Vec::new();
-            for r in &w.readers {
-                if !on_deck.contains(&r.id) { continue }
-                let dry = w.field_sends_at((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0, &mut got);
+            for &(sid, x, y) in &sends_at {
+                let dry = w.field_sends_at(x, y, &mut got);
                 let mut sd = Sends { dry: dry as f32, ..Sends::default() };
                 for x in &got { if (x.slot as usize) < sd.amt.len() { sd.amt[x.slot as usize] = x.amount } }
-                if deck_sends.get(&r.id) == Some(&sd) { continue }
+                if deck_sends.get(&sid) == Some(&sd) { continue }
                 for x in &got { cmds.push(Ctl::Cmd(Cmd::FieldHit { at: 0, slot: x.slot, q: x.q, amt: x.amount })) }
-                deck_sends.insert(r.id, sd);
-                cmds.push(Ctl::Cmd(Cmd::DeckSends { part: r.id, sends: sd }));
+                deck_sends.insert(sid, sd);
+                cmds.push(Ctl::Cmd(Cmd::DeckSends { part: sid, sends: sd }));
             }
             w.decks(&mut |m| {
                 // a hand on it: the audio plays the finger's points (Render takes them), not the disc's program
-                if m.held { deck_pos.remove(&m.reader); return }
-                // send only when the disc has not done what was last said: a new speed, or a jump (a hand on it)
-                if let Some(&(t0, ph0, rate)) = deck_pos.get(&m.reader) {
+                if m.held { deck_pos.remove(&m.stylus); return }
+                // send only when the disc has not done what was last said: a new speed, or a jump (a hand on it, a
+                // stylus moved)
+                if let Some(&(t0, ph0, rate)) = deck_pos.get(&m.stylus) {
                     let said = ph0 + rate * (m.t0 - t0);
                     if (said - m.ph0).abs() < 1e-5 && (rate - m.rate).abs() < 1e-9 { return }
                 }
-                deck_pos.insert(m.reader, (m.t0, m.ph0, m.rate));
-                cmds.push(Ctl::DeckPos(m.reader, Some(DeckProg { f0: m.t0, ph0: m.ph0, rate: m.rate })));
+                deck_pos.insert(m.stylus, (m.t0, m.ph0, m.rate));
+                cmds.push(Ctl::DeckPos(m.stylus, Some(DeckProg { f0: m.t0, ph0: m.ph0, rate: m.rate })));
             });
         }
         if let Ok(l) = sh.listen.lock() { if l.e != *listen_e { *listen_e = l.e; cmds.push(Ctl::Cmd(Cmd::Listen { e: l.e })) } }
@@ -564,7 +574,7 @@ impl Render {
             let h = self.horizon.max(f0) as f64;
             let t_h = w.clock.sim_t;
             for p in w.touches.drain(..) {
-                self.engine.command(Cmd::DeckTouch { part: p.reader, f: (h + (p.t - t_h) * self.sr).max(f0 as f64), ph: p.ph, release: p.release });
+                self.engine.command(Cmd::DeckTouch { part: p.stylus, f: (h + (p.t - t_h) * self.sr).max(f0 as f64), ph: p.ph, release: p.release });
             }
         }
         match world {

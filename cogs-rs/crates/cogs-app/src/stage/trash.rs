@@ -23,6 +23,8 @@ fn carries(g: &Gesture) -> bool {
         Gesture::Field { edge, .. } => !*edge,
         Gesture::Pad { rim, .. } => !*rim,
         Gesture::Span { end, .. } => *end == 0,
+        // a deck's stylus, but its last (which always stays)
+        Gesture::Stylus { last, .. } => !*last,
         _ => false,
     }
 }
@@ -105,6 +107,17 @@ impl Stage {
     /// Under the chrome: the parts about to go, veiled in the ground and ringed in the danger colour.
     pub(super) fn draw_doomed(&self, p: &egui::Painter, w: &World) {
         if !self.bin_hot || !self.bin_shown() {
+            return;
+        }
+        // a stylus about to go: its arm veiled and ringed
+        if let (None, Some(Active { g: Gesture::Stylus { id, k, .. }, .. })) = (&self.grip, &self.gesture) {
+            if let Some((n, piv)) = w.cog(*id).and_then(|c| self.stylus_arm(w, c, *k)) {
+                let (a, b) = (self.scr(n), self.scr(piv));
+                let at = a + (b - a) / 2.0;
+                let rr = (a - b).length() / 2.0 + 10.0;
+                p.circle_filled(at, rr, alpha(pal().bg, 0.6));
+                p.circle_stroke(at, rr, Stroke::new(1.5, alpha(pal().bad, 0.9)));
+            }
             return;
         }
         let parts = match (&self.grip, &self.gesture) {

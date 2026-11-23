@@ -231,7 +231,8 @@ impl World {
         }
         for (ci, c) in self.cogs.iter().enumerate() {
             let Some(t) = &c.track else { continue };
-            if c.w == 0.0 {
+            // a deck's record is played by its own styluses: readers never read one
+            if c.w == 0.0 || c.is_deck() {
                 continue;
             }
             for (di, dot) in t.dots.iter().enumerate() {

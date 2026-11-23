@@ -360,6 +360,14 @@ impl World {
                 }
             }
         }
+        // A save from before styluses: the readers on a deck become its styluses, and go.
+        let gone = crate::deck::migrate_styluses(&mut cogs, &mut readers);
+        for m in &mut cams {
+            if m.to.map_or(false, |t| gone.contains(&t)) {
+                m.to = None;
+            }
+            m.more.retain(|l| !matches!(l.to, Part::Reader(t) if gone.contains(&t)));
+        }
         // ball pits
         let mut pits = Vec::new();
         for pv in arr(j, "pits") {
@@ -370,6 +378,12 @@ impl World {
             cogs, arms, belts, strings, pads, readers, cams, pits, ..World::new()
         };
         next.probes = crate::probe::probes_in(j, &next);
+        for p in &mut next.probes {
+            if p.to.map_or(false, |t| matches!(t, Part::Reader(r) if gone.contains(&r))) {
+                p.to = None;
+            }
+            p.more.retain(|l| !matches!(l.to, Part::Reader(t) if gone.contains(&t)));
+        }
         next.fields = arr(j, "fields").iter().filter_map(|v| v.as_object()).map(crate::field::field_in).collect();
 
         // swap in

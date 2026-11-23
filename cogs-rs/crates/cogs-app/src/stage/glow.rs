@@ -203,8 +203,14 @@ impl GlowLayer {
         self.smooth.retain(|_, e| e.level > 1e-3 || e.target.level > 0. || now - e.seen < 2.);
     }
 
-    /// Where each part sounds from and how big it is, in world units: the disc a reader reads, a pad, a box, a string.
+    /// Where each part sounds from and how big it is, in world units: the disc a reader reads, a deck under its stylus, a
+    /// pad, a box, a string.
     pub fn place(w: &World, id: u32) -> Option<(f64, f64, f64)> {
+        // a deck's stylus: the record it plays
+        if let Some((c, _)) = cogs_sim::stylus_of(id) {
+            let c = w.cog(c)?;
+            return Some((c.x, c.y, c.radius()));
+        }
         if let Some(r) = w.readers.iter().find(|r| r.id == id) {
             if let Some(ci) = r.on.and_then(|c| w.cog_ix(c)) { let c = &w.cogs[ci]; return Some((c.x, c.y, c.radius())) }
             let l = ((r.x2 - r.x1).hypot(r.y2 - r.y1) / 2.).max(8.);

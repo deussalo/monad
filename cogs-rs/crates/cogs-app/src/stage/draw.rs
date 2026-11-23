@@ -65,6 +65,9 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
     }
     let hub = if c.jam { pal().bad } else { pal().fg };
     if c.motor.is_some() { pen.fill(x, y, 3.0 * px, hub) } else { pen.circle(x, y, 3.0 * px, 1.0, hub) }
+    if c.is_deck() {
+        super::deck::draw_styluses(pen, c, x, y);
+    }
 }
 
 fn draw_disc_face(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, marks: &Marks) {

@@ -453,6 +453,10 @@ impl Stage {
                 }
             }
             Gesture::Belt(id) => format!("belt crossed: {}", on_off(w.belts.iter().find(|b| b.id == *id)?.cross)),
+            Gesture::Stylus { id, k, .. } => {
+                let a = *w.cog(*id)?.deck()?.styluses.get(*k)?;
+                format!("stylus {}: {:.0}°", k + 1, cogs_sim::wrap(a) * 180.0 / std::f64::consts::PI)
+            }
             Gesture::Cog { id, .. } => {
                 let c = w.cog(*id)?;
                 format!("{} position: {}, {}", if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" }, c.x.round(), c.y.round())

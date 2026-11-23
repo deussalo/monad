@@ -2,7 +2,7 @@
 //! to a PNG. For looking at the stage without a phone.
 //!
 //! cargo run -p cogs-app --example snapshot -- [--world PATH] [--out PNG] [--size 1080x2340] [--ppp 3] [--t SECS]
-//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck] [--theme NAME] [--open panel|notes] [--editor TAB] [--pads] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
+//!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck [--styluses N]] [--theme NAME] [--open panel|notes] [--editor TAB] [--pads] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
 
 use cogs::stage::{Sel, Stage, StageIo};
@@ -55,7 +55,8 @@ fn main() {
     // the world, run to t
     let mut text = std::fs::read_to_string(&world_path).expect("world");
     // --deck: the disc under the first reader made a deck disc with a made-up beat loaded (deck_beat), selected, its
-    // sheet open
+    // sheet open; the readers that were on it gone (a deck has its own stylus; --styluses N gives it N, each added as
+    // the deck sheet's + adds them)
     let deck = args.iter().any(|a| a == "--deck");
     let mut deck_id = None;
     if deck {
@@ -66,8 +67,11 @@ fn main() {
         let flip = probe.cog(on).map_or(false, |c| c.w < 0.0);
         for c in j["cogs"].as_array_mut().unwrap() { if c["id"].as_u64() == Some(on as u64) {
             c["track"]["dots"] = serde_json::json!([]);
-            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3,"flip":flip});
+            let mut d = cogs_sim::Deck::default();
+            for _ in 1..arg(&args, "--styluses").map_or(1, |n| n.parse::<usize>().expect("--styluses N")) { d.add_stylus(); }
+            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3,"flip":flip,"styluses":d.styluses});
         } }
+        j["readers"].as_array_mut().unwrap().retain(|r| r["on"].as_u64() != Some(on as u64));
         text = j.to_string();
         deck_id = Some(on);
     }

@@ -37,6 +37,10 @@ impl World {
         id
     }
     /// pickCog: the topmost (then smallest) cog under (x, y), optionally only discs.
+    /// The disc a reader at (x, y) seats on: the top disc there, unless that is a deck (a deck is no seat).
+    pub fn pick_seat(&self, x: f64, y: f64) -> Option<usize> {
+        self.pick_cog(x, y, true, 0.0).filter(|&i| !self.cogs[i].is_deck())
+    }
     pub fn pick_cog(&self, x: f64, y: f64, discs: bool, tol: f64) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, c) in self.cogs.iter().enumerate() {
@@ -113,7 +117,7 @@ impl World {
             id, on: None, x1: x - 30.0, y1: y, x2: x + 30.0, y2: y, voice: Voice::reader(), tines: if comb { 12.0 } else { 0.0 }, comb_base: 60.0,
             comb_scale: "major".into(), seat: None, on_ix: None, hits: 0, last_v: 0.0, last_midi: 0.0, flash: f64::NEG_INFINITY,
         };
-        if let Some(d) = self.pick_cog(x, y, true, 0.0) {
+        if let Some(d) = self.pick_seat(x, y) {
             let c = &self.cogs[d];
             let a = (y - c.y).atan2(x - c.x);
             let rings = c.track.as_ref().unwrap().rings();
@@ -474,7 +478,7 @@ impl World {
     /// Seat a reader on a disc (or unseat it with None), where it lies now.
     pub fn seat(&mut self, r: usize, disc: Option<usize>) {
         match disc {
-            Some(c) if self.cogs[c].track.is_some() => {
+            Some(c) if self.cogs[c].track.is_some() && !self.cogs[c].is_deck() => {
                 let c = self.cogs[c].clone();
                 seat_reader(&mut self.readers[r], &c);
             }

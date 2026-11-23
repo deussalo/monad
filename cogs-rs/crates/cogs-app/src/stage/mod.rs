@@ -851,6 +851,16 @@ impl Stage {
         let d = if rs >= 48.0 { rs * 0.55 } else { rs + KNOB_R + 8.0 };
         ((s.0 + a.cos() * d, s.1 + a.sin() * d), s)
     }
+    /// An angle caught at the nearest quarter turn when near it (a buzz as it catches), as `catch_zero`.
+    pub(crate) fn catch_quarter(&mut self, a: f64) -> f64 {
+        let q = (a / std::f64::consts::FRAC_PI_2).round() * std::f64::consts::FRAC_PI_2;
+        let on = wrap_pi(a - q).abs() < ZERO_CATCH;
+        if on && !self.caught {
+            self.buzz(8);
+        }
+        self.caught = on;
+        if on { q } else { a }
+    }
     pub(crate) fn catch_zero(&mut self, a: f64) -> f64 {
         let on = wrap_pi(a).abs() < ZERO_CATCH;
         if on && !self.caught {
@@ -958,6 +968,8 @@ impl Stage {
         let ci = w.pick_cog(p.0, p.1, true, 0.0)?;
         let c = &w.cogs[ci];
         if !c.is_deck() || self.hands.values().any(|h| h.c == c.id) { return None }
+        // a reader lying over it is the reader's to take (it has nothing to do with the record)
+        if w.readers.iter().any(|r| seg_dist(p, r.x1, r.y1, r.x2, r.y2) * w.s.zoom <= 14.0) { return None }
         // past this many hands at once a finger does what it would elsewhere
         if self.hands.len() >= MAX_HANDS { return None }
         let rs = c.radius() * w.s.zoom;

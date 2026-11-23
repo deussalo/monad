@@ -217,6 +217,44 @@ pub fn draw_deck_face(pen: &Pen, c: &Cog, th: f64, x: f64, y: f64, lib: Option<&
         }
     }
 }
+/// How far out past the rim a stylus's pivot sits, in screen points; its knob's radius.
+const PIVOT_OUT: f64 = 2.0;
+const PIVOT_R: f64 = 5.0;
+/// Stylus k of n's shade: the readers' colour when it is alone, else one each, apart.
+pub fn stylus_shade(k: usize, n: usize) -> Color32 {
+    if n <= 1 { return pal().read }
+    [pal().read, pal().blue, pal().green, pal().purple, pal().sel, pal().caption][k % 6]
+}
+/// A deck's styluses, over its face: each a tonearm, its pivot on the rim, its arm in along the radius to the
+/// headshell, the needle on the groove the record is read at. They stay where they are as the record turns.
+pub fn draw_styluses(pen: &Pen, c: &Cog, x: f64, y: f64) {
+    let Some(d) = c.deck() else { return };
+    let px = pen.px();
+    let r = c.radius();
+    let n = d.styluses.len();
+    let (g, piv) = (r * GROOVE, r + PIVOT_OUT * px);
+    for (k, &a) in d.styluses.iter().enumerate() {
+        let col = stylus_shade(k, n);
+        let (ca, sa) = (a.cos(), a.sin());
+        let at = |rr: f64| (x + ca * rr, y + sa * rr);
+        // a shadow under the arm, so it reads over the waveform
+        let (h0, h1, p0) = (at(g - 3.0 * px), at(g + 9.0 * px), at(piv));
+        pen.line(h1.0, h1.1, p0.0, p0.1, 4.0, alpha(pal().deep, 0.8));
+        pen.line(h1.0, h1.1, p0.0, p0.1, 1.75, col);
+        // the headshell: a short bar on the groove's line, the needle a dot at its tip
+        pen.line(h0.0, h0.1, h1.0, h1.1, 6.5, alpha(pal().deep, 0.8));
+        pen.line(h0.0, h0.1, h1.0, h1.1, 4.5, col);
+        let nd = at(g);
+        pen.fill(nd.0, nd.1, 1.6 * px, pal().fg);
+        // the pivot: a knob on the rim, the stylus's grip
+        pen.fill(p0.0, p0.1, PIVOT_R * px, pal().raise);
+        pen.circle(p0.0, p0.1, PIVOT_R * px, 1.5, col);
+        if n > 1 && r / px >= 40.0 {
+            let t = at(piv + 12.0 * px);
+            pen.text(t.0, t.1, &format!("{}", k + 1), 10.0, col, Align2::CENTER_CENTER);
+        }
+    }
+}
 fn short(s: &str, n: usize) -> String {
     let stem = s.rsplit_once('.').map_or(s, |(a, _)| a);
     if stem.chars().count() <= n { stem.into() } else { stem.chars().take(n - 1).collect::<String>() + "…" }
@@ -235,6 +273,26 @@ pub(super) const CUE_R: f64 = 12.0;
 pub(super) const CUE_OUT: f64 = 20.0;
 
 impl Stage {
+    /// Stylus k of deck c on screen: its needle and its pivot, in stage points.
+    pub(super) fn stylus_arm(&self, w: &World, c: &Cog, k: usize) -> Option<((f64, f64), (f64, f64))> {
+        let a = *c.deck()?.styluses.get(k)?;
+        let (o, rr) = (self.to_screen(w, c.x, c.y), c.radius() * w.s.zoom);
+        let at = |d: f64| (o.0 + a.cos() * d, o.1 + a.sin() * d);
+        Some((at(rr * GROOVE), at(rr + PIVOT_OUT)))
+    }
+    /// The stylus under s, if any (its deck and its place in the deck's list): the pivot's knob or along the arm.
+    pub(super) fn stylus_at(&self, w: &World, s: (f64, f64)) -> Option<(u32, usize)> {
+        let mut best: Option<(f64, (u32, usize))> = None;
+        for c in w.cogs.iter().filter(|c| c.is_deck()) {
+            let n = c.deck().map_or(0, |d| d.styluses.len());
+            for k in 0..n {
+                let Some((nd, piv)) = self.stylus_arm(w, c, k) else { continue };
+                let dd = dist(s, piv).min(super::seg_dist(s, nd.0, nd.1, piv.0, piv.1) + 6.0);
+                if dd <= 18.0 && best.map_or(true, |b| dd < b.0) { best = Some((dd, (c.id, k))) }
+            }
+        }
+        best.map(|b| b.1)
+    }
     /// The selected deck's cues as circles round its lower rim (screen point, cue, whether it is the loop now), while
     /// its sheet is up.
     pub(super) fn cue_spots(&self, w: &World, ci: usize) -> Vec<((f64, f64), usize, bool)> {
@@ -501,12 +559,18 @@ impl Stage {
                     }
                 }
             }
-            // where each stylus is now
-            for &t in &heads {
+            // where each stylus is now: one alone in the text's colour, more each in its own shade (as on the stage),
+            // its number by its head on the close-up
+            let nh = heads.len();
+            for (k, &t) in heads.iter().enumerate() {
                 let xx = tx(t);
+                let col = if nh > 1 { stylus_shade(k, nh) } else { pal().fg };
                 if xx >= r.left() && xx <= r.right() {
-                    p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(2.0, pal().fg));
-                    if r == detail { p.add(egui::Shape::convex_polygon(vec![pos2(xx - 5.0, r.top()), pos2(xx + 5.0, r.top()), pos2(xx, r.top() + 6.0)], pal().fg, Stroke::NONE)); }
+                    p.line_segment([pos2(xx, r.top()), pos2(xx, r.bottom())], Stroke::new(2.0, col));
+                    if r == detail {
+                        p.add(egui::Shape::convex_polygon(vec![pos2(xx - 5.0, r.top()), pos2(xx + 5.0, r.top()), pos2(xx, r.top() + 6.0)], col, Stroke::NONE));
+                        if nh > 1 { p.text(pos2(xx + 4.0, r.top() + 8.0), Align2::LEFT_TOP, format!("{}", k + 1), FontId::proportional(9.5), col); }
+                    }
                 }
             }
             // the overview: a bracket over what the close-up shows
@@ -589,6 +653,42 @@ impl Stage {
                     self.deck_drag = None;
                 }
             }
+        }
+        // the styluses: a chip each in its shade (× takes an extra off; the last stays), and + adds one (cogs-sim
+        // Deck::add_stylus: half a turn round, then the quarters)
+        {
+            let n = d.styluses.len();
+            let mut drop = None;
+            let mut add = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized([44.0, 26.0], egui::Label::new(RichText::new(if n > 1 { "styluses" } else { "stylus" }).size(10.5).color(pal().caption)));
+                for k in 0..n {
+                    let col = stylus_shade(k, n);
+                    let wd = if n > 1 { 54.0 } else { 34.0 };
+                    let (r, _) = ui.allocate_exact_size(vec2(wd, 26.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, 13.0, pal().raise);
+                    p.circle_filled(pos2(r.left() + 12.0, r.center().y), 4.5, col);
+                    p.text(pos2(r.left() + 21.0, r.center().y), Align2::LEFT_CENTER, format!("{}", k + 1), FontId::proportional(12.0), pal().fg);
+                    if n > 1 {
+                        let x = Rect::from_center_size(pos2(r.right() - 13.0, r.center().y), vec2(24.0, 26.0));
+                        let resp = ui.interact(x, ui.scope_id().with(("stylus-x", k)), egui::Sense::click());
+                        let st = Stroke::new(1.5, if resp.is_pointer_button_down_on() { pal().bad } else { pal().caption });
+                        let c = x.center();
+                        p.line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], st);
+                        p.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], st);
+                        if resp.clicked() { drop = Some(k) }
+                    }
+                }
+                if n < cogs_sim::deck::STYLI {
+                    let r = ui.add_sized([74.0, 26.0], egui::Button::new(RichText::new("+ stylus").size(11.5).color(pal().fg)).fill(pal().line).corner_radius(13.0));
+                    if r.clicked() { add = true }
+                }
+            });
+            if let Some(k) = drop { if d.remove_stylus(k) { say = Some(format!("Stylus {} · off", k + 1)); self.buzz(4) } }
+            if add { if let Some(k) = d.add_stylus() { say = Some(format!("Stylus {} · on at {:.0}°", k + 1, d.styluses[k] * 180.0 / std::f64::consts::PI)); self.buzz(4) } }
+            ui.add_space(2.0);
         }
         // the nudges, under the close-up, as its handles move: IN moves the start (the end stays), OUT the end (the
         // start stays), MOVE the whole loop; |< >| to the transient before or after

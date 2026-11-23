@@ -38,6 +38,8 @@ pub(crate) enum Gesture {
     Notes { id: u32, cell0: Option<(f64, f64)>, paint: Option<bool>, mode: u8, sweep: (f64, f64, i64) },
     PitBox { id: u32, at: (f64, f64) },
     PitIn { id: u32, w0: (f64, f64), ball: Option<u32>, held: bool, last: Option<(f64, f64)> },
+    /// A deck's stylus k, taken round the rim: where it was (`a0`), and whether it is the deck's last (which stays).
+    Stylus { id: u32, k: usize, a0: f64, last: bool },
 }
 
 /// The thumb row's buttons.
@@ -212,7 +214,7 @@ impl Stage {
             }
         }
         // a finger on a deck's face scratches it, whatever the other fingers are doing: one hand per deck
-        if self.grip.is_none() && self.pinch.is_none() && !self.carrying {
+        if self.grip.is_none() && self.pinch.is_none() && !self.carrying && self.stylus_at(w, s).is_none() {
             if let Some(c) = self.deck_face(w, s) {
                 self.hand_down(w, id, c, s);
                 return;
@@ -480,6 +482,12 @@ impl Stage {
     fn begin(&mut self, w: &mut World, s: (f64, f64), touch: bool) -> Gesture {
         if let Some(g) = self.chrome_hit(w, s) {
             return g;
+        }
+        // a deck's stylus: over whatever else is there, as it lies over the record
+        if let Some((id, k)) = self.stylus_at(w, s) {
+            let d = w.cog(id).and_then(|c| c.deck()).unwrap_or_default();
+            self.caught = false;
+            return Gesture::Stylus { id, k, a0: d.styluses.get(k).copied().unwrap_or(0.0), last: d.styluses.len() <= 1 };
         }
         let p = self.to_world(w, s);
         let z = w.s.zoom;
@@ -861,7 +869,8 @@ impl Stage {
                         r.y2 = k[3] + dy;
                     }
                     if *end == 0 && !self.scrap {
-                        if let Some(di) = w.pick_cog(q.0, q.1, true, 0.0) {
+                        // (a deck is no seat: a reader over one lies loose, and reads nothing)
+                        if let Some(di) = w.pick_seat(q.0, q.1) {
                             let d = w.cogs[di].clone();
                             let rings = d.track.as_ref().unwrap().rings();
                             let keep = w.readers[ri].seat.unwrap_or(Seat { ang: 0.0, f0: (d.ring_r(0.0) - 6.0) / d.radius(), f1: (d.ring_r((rings - 1) as f64) + 6.0) / d.radius() });
@@ -896,6 +905,17 @@ impl Stage {
                 }
             }
             Gesture::Belt(_) | Gesture::ArmBody(_) => self.scrap = self.scrap_at(s),
+            Gesture::Stylus { id, k, a0, last } => {
+                let Some(ci) = w.cog_ix(*id) else { return };
+                // the last stylus never goes: no bin for it
+                self.scrap = !*last && self.scrap_at(s);
+                let c = &w.cogs[ci];
+                // round the rim after the finger, caught at the quarter turns; over the bin, back where it was
+                let a = if self.scrap { *a0 } else { self.catch_quarter((q.1 - c.y).atan2(q.0 - c.x)) };
+                let Some(mut d) = c.deck() else { return };
+                if let Some(x) = d.styluses.get_mut(*k) { *x = cogs_sim::wrap(a) }
+                w.cogs[ci].set_deck(&d);
+            }
             Gesture::Cog { p0, start, last, id } => {
                 self.scrap = self.scrap_at(s);
                 let (dx, dy) = (q.0 - p0.0, q.1 - p0.1);
@@ -1098,6 +1118,19 @@ impl Stage {
                 }
             }
             Gesture::Belt(id) => self.end_scrap(w, PartRef::Belt(*id)),
+            Gesture::Stylus { id, k, .. } => {
+                if std::mem::take(&mut self.scrap) {
+                    if let Some(ci) = w.cog_ix(*id) {
+                        if let Some(mut d) = w.cogs[ci].deck() {
+                            if d.remove_stylus(*k) {
+                                w.cogs[ci].set_deck(&d);
+                                self.buzz(18);
+                            }
+                        }
+                    }
+                }
+                self.changed(w, false);
+            }
             Gesture::Cog { start, .. } => {
                 self.snapped = false;
                 if self.scrap {
@@ -1251,6 +1284,7 @@ impl Stage {
                 self.buzz(6);
             }
             Gesture::PitBox { id, .. } => self.choose(w, Sel::Pit(*id)),
+            Gesture::Stylus { id, .. } => self.choose(w, Sel::Cog(*id)),
             Gesture::Shelf { .. } => {}
             g => {
                 if let Some(o) = g.owner() {
@@ -1354,6 +1388,16 @@ impl Stage {
             }
             Gesture::PitIn { .. } => {
                 self.pit_band = None;
+                true
+            }
+            Gesture::Stylus { id, k, a0, .. } => {
+                self.scrap = false;
+                if let Some(ci) = w.cog_ix(*id) {
+                    if let Some(mut d) = w.cogs[ci].deck() {
+                        if let Some(x) = d.styluses.get_mut(*k) { *x = *a0 }
+                        w.cogs[ci].set_deck(&d);
+                    }
+                }
                 true
             }
             _ => false,
@@ -2118,7 +2162,7 @@ impl Stage {
 /// stage.js placePart for a reader: on a disc it lies along the radius there, seated, spanning the rings; elsewhere
 /// it lies level, free.
 fn place_reader(w: &mut World, ri: usize, p: (f64, f64)) {
-    match w.pick_cog(p.0, p.1, true, 0.0) {
+    match w.pick_seat(p.0, p.1) {
         Some(di) => {
             let d = w.cogs[di].clone();
             let a = (p.1 - d.y).atan2(p.0 - d.x);

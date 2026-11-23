@@ -115,7 +115,8 @@ impl World {
         for r in &mut self.readers {
             if r.on.is_some() {
                 match r.on_ix {
-                    Some(i) if self.cogs[i].track.is_some() => place_seated(r, &self.cogs[i]),
+                    // a deck is no seat: its styluses are its own (deck.rs)
+                    Some(i) if self.cogs[i].track.is_some() && !self.cogs[i].is_deck() => place_seated(r, &self.cogs[i]),
                     _ => {
                         r.on = None;
                         r.on_ix = None;
