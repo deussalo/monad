@@ -414,6 +414,8 @@ struct GlowGl {
     size: (i32, i32),
     half: bool,
     last_t: Option<f32>,
+    /// the frame time smoothed: the step the trail advances by
+    dt_smooth: Option<f32>,
 }
 
 unsafe fn program(gl: &glow::Context, fs: &str) -> Result<glow::Program, String> {
@@ -444,7 +446,7 @@ impl GlowGl {
         for t in self.tg { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
-        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, plain: false, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None };
+        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, plain: false, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None };
         let r = (|| -> Result<(), String> {
             g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
             g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
@@ -519,8 +521,15 @@ impl GlowGl {
                 _ => { self.ok = false; self.error = Some("no half floats, and the plain look would not compile".into()); return }
             }
         }
-        let dt = self.last_t.map_or(1. / 60., |t| (f.t - t).clamp(0., 0.1));
+        let raw = self.last_t.map_or(1. / 60., |t| (f.t - t).clamp(0., 0.1));
         self.last_t = Some(f.t);
+        // the trail steps by the frame time smoothed over some twenty frames, not each frame's own: the wave is an
+        // explicit step run near its limit (the more so zoomed in, as a sheet's framing does), and a step that changes
+        // from frame to frame (frames missed now and then, as a phone does with a sheet's widgets to lay out too) pumps
+        // it up until the light saturates. Smoothed, it keeps the same speed on average and stays put.
+        let s = self.dt_smooth.map_or(raw, |s| s + (raw - s) * 0.05);
+        self.dt_smooth = Some(s);
+        let dt = if raw > 0. { s } else { 0. };
         // sources in buffer pixels, y up (GL), and their bands as a texture: one row each
         let k = ppp / p.downscale;
         let n = f.srcs.len().min(MAX_SRC);
