@@ -1404,7 +1404,7 @@ fn jump_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
     p.add(egui::Shape::convex_polygon(vec![pos2(x - 1.5 * dir, c.y), pos2(x - 10.0 * dir, c.y - 6.0), pos2(x - 10.0 * dir, c.y + 6.0)], col, Stroke::NONE));
 }
 /// The filter's name and corner.
-fn filter_text(f: f64) -> String {
+pub(super) fn filter_text(f: f64) -> String {
     if f.abs() < 0.005 { "off".into() } else if f < 0.0 { format!("LP {}", fmt_hz(lp_hz(f))) } else { format!("HP {}", fmt_hz(hp_hz(f))) }
 }
 fn lp_hz(f: f64) -> f64 { 20000.0 * (80f64 / 20000.0).powf(-f) }

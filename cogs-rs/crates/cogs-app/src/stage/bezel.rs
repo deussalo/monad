@@ -68,6 +68,8 @@ pub enum Fmt {
     FxMode,
     /// A patch knob's value, from its normalised position.
     Dial(usize),
+    /// The DJ filter: -1 low-pass .. 0 off .. 1 high-pass, as its corner.
+    Filter,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +144,7 @@ impl Sector {
             (Fmt::Oct, _) => format!("{n} oct"),
             (Fmt::Verb, _) => VERB_MODES.get(n as usize).copied().unwrap_or("").into(),
             (Fmt::Color, _) => VERB_COLORS.get(n as usize).copied().unwrap_or("").into(),
+            (Fmt::Filter, _) => super::deck::filter_text(n),
             (Fmt::Dial(i), _) => {
                 let p = &cogs_dsp::params::wave_params()[i];
                 let x = cogs_dsp::params::wave_denorm(p, n);
@@ -223,6 +226,7 @@ pub fn get(w: &World, k: &Key) -> Val {
                 "flip" => num(d.flip as u8 as f64),
                 "oct" => num(d.oct),
                 "semi" => num(d.semi),
+                "filter" => num(d.filter),
                 _ => num(d.level),
             },
             None => num(0.0),
@@ -375,6 +379,8 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                         "flip" => d.flip = x != 0.0,
                         "oct" => d.oct = x.round().clamp(-3.0, 3.0),
                         "semi" => d.semi = x.round().clamp(-12.0, 12.0),
+                        // a detent at the middle, so off is easy to find from either side
+                        "filter" => d.filter = if x.abs() < 0.04 { 0.0 } else { x.clamp(-1.0, 1.0) },
                         _ => d.level = x,
                     }
                     c.set_deck(&d);
@@ -563,7 +569,8 @@ fn voice_sectors(w: &World, p: Part, with_note: bool) -> Vec<Sector> {
     let Some(v) = w.voice(p) else { return vec![] };
     let kind = Sector::choice("kind", "voice", Key::VoiceKind(p), strs(&KINDS), Fmt::Kind);
     if v.kind == VoiceKind::Wave {
-        let mut out = vec![Sector::action("patch", "edit patch".into(), Act::Patch)];
+        // the hub opens the patch
+        let mut out = vec![];
         if with_note {
             out.push(Sector::num("fork", "note", Key::Voice(p, "note"), 12.0, 108.0, 1.0));
         }
@@ -746,8 +753,9 @@ impl Stage {
                 let k = |key| Key::Deck(i, key);
                 let d = c.deck().unwrap_or_default();
                 let sec = vec![
-                    Sector::action("wave", "sample & loop".into(), Act::Deck),
+                    // the sample and loop sheet opens from the hub
                     Sector::num("level", "level", k("level"), 0.0, 1.5, 0.01),
+                    Sector { fmt: Fmt::Filter, log: false, ..Sector::num("cutoff", "filter", k("filter"), -1.0, 1.0, 0.01) },
                     Sector::step("octave", "octave", k("oct"), -3.0, 3.0, Fmt::Plain),
                     Sector::step("semi", "semitone", k("semi"), -12.0, 12.0, Fmt::Plain),
                     Sector::choice("hold", "hold", k("hold"), nums(&[0.0, 1.0]), Fmt::OnOff),
@@ -777,6 +785,7 @@ impl Stage {
             _ => None,
         };
         let owner = b.as_ref().map(|b| b.owner);
+        self.hub_edits.set(b.as_ref().map_or(false, |b| b.leader.is_some()) && self.editor_mode(w).is_some());
         if owner != self.bezel_owner {
             self.bezel_owner = owner;
             self.bezel_at = self.now;
@@ -981,10 +990,24 @@ impl Stage {
             }
             // a disc behind the ring, so it reads over the machine
             p.circle_filled(self.scr((b.cx, b.cy)), (r + b.bw + 1.0) as f32, alpha(pal().bg, 0.92 * ea));
+            // the hub: a button to the part's full settings (its notes, patch, shape or sample), where it has them
+            let edit = self.editor_mode(w);
+            let hub_r = (r - b.bw - 3.0).max(8.0) as f32;
+            let pressed = matches!(&self.gesture, Some(Active { g: super::gesture::Gesture::Hub, .. }));
+            if edit.is_some() {
+                p.circle_filled(self.scr((b.cx, b.cy)), hub_r, alpha(if pressed { pal().raise2 } else { pal().pad }, ea));
+                p.circle_stroke(self.scr((b.cx, b.cy)), hub_r, Stroke::new(1.5, alpha(pal().hot, ea)));
+            }
             if let Some((who, what)) = &b.hub {
-                p.text(self.scr((b.cx, b.cy - 7.0)), Align2::CENTER_CENTER, who, FontId::proportional(11.0), alpha(pal().dim, ea));
-                let what: String = if what.chars().count() > 14 { what.chars().take(13).collect::<String>() + "…" } else { what.clone() };
-                p.text(self.scr((b.cx, b.cy + 8.0)), Align2::CENTER_CENTER, what, FontId::proportional(12.0), alpha(pal().fg, ea));
+                let dy = if edit.is_some() { 6.0 } else { 0.0 };
+                if let Some(m) = edit {
+                    let icon = if m == "notes" { "Piano" } else { "MixerVertical" };
+                    self.icons.paint(p, icon, false, Rect::from_center_size(self.scr((b.cx, b.cy - 15.0)), vec2(14.0, 14.0)), alpha(pal().hot, ea));
+                }
+                p.text(self.scr((b.cx, b.cy - 7.0 + dy)), Align2::CENTER_CENTER, who, FontId::proportional(11.0), alpha(pal().dim, ea));
+                let most = if edit.is_some() { 10 } else { 14 };
+                let what: String = if what.chars().count() > most { what.chars().take(most - 1).collect::<String>() + "…" } else { what.clone() };
+                p.text(self.scr((b.cx, b.cy + 8.0 + dy)), Align2::CENTER_CENTER, what, FontId::proportional(12.0), alpha(pal().fg, ea));
             }
         }
         let active_i = match &self.gesture {
@@ -1035,13 +1058,15 @@ impl Stage {
             } else if let (None, Some(v)) = (&sec.action, &val) {
                 let nv = sec.norm(v.n()).clamp(0.0, 1.0);
                 let ae = a0 + 0.08 + (a1 - a0 - 0.16) * nv;
+                // a knob either side of zero fills from its middle
+                let az = if sec.min < 0.0 && sec.max > 0.0 { a0 + 0.08 + (a1 - a0 - 0.16) * sec.norm(0.0) } else { a0 + 0.08 };
                 let arc = |from: f64, to: f64, wd: f32, c: Color32| {
                     let mm = (((to - from).abs() * rv / 3.0).ceil() as usize).max(2);
                     let pts: Vec<Pos2> = (0..=mm).map(|j| at(from + (to - from) * j as f64 / mm as f64, rv)).collect();
                     p.add(egui::Shape::line(pts, Stroke::new(wd, c)));
                 };
                 arc(a0 + 0.08, a1 - 0.08, 1.0, alpha(pal().dim, ea));
-                arc(a0 + 0.08, ae.max(a0 + 0.081), 2.0, alpha(pal().fg, ea));
+                if (ae - az).abs() > 0.001 { arc(az, ae, 2.0, alpha(pal().fg, ea)) }
                 p.circle_filled(at(ae, rv), 2.6, alpha(pal().hot, ea));
             }
             if b.labels {

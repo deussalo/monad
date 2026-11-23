@@ -81,7 +81,8 @@ impl Stage {
         let r = |x: f64, y: f64, wd: f64| Rect::from_min_size(pos2(x as f32, y as f32), vec2(wd as f32, 44.0));
         let top = self.shelf_top() - 54.0;
         let mut x = 8.0;
-        if self.editor_mode(w).is_some() {
+        // a part whose bezel shows opens its settings from the bezel's middle; the others (a sphere) keep this button
+        if self.editor_mode(w).is_some() && !self.hub_edits.get() {
             out.push((Btn::Edit, r(x, top, 44.0)));
             x += 44.0;
         }

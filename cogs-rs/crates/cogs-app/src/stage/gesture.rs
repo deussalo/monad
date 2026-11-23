@@ -1244,7 +1244,14 @@ impl Stage {
                 self.room = false;
                 self.select(None);
             }
-            Gesture::Hub => self.select(None),
+            // the hub opens the part's settings; one with none lets go of the part
+            Gesture::Hub => {
+                if self.editor_mode(w).is_some() {
+                    self.press(w, Btn::Edit)
+                } else {
+                    self.select(None)
+                }
+            }
             Gesture::Marquee { .. } => {
                 self.marquee = None;
                 let mut g2 = self.begin(w, s, false);
