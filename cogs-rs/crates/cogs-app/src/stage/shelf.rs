@@ -527,6 +527,13 @@ impl Stage {
                 };
                 format!("probe {} on {host}: {}%", pr.id, (w.probe_now(pr) * 100.0).round())
             }
+            Gesture::Lfo { id, rim, .. } => {
+                let l = w.lfos.iter().find(|m| m.id == *id)?;
+                if *rim { format!("lfo {} radius {}", l.id, l.r.round()) } else {
+                    let rate = if l.sync == "free" { format!("{} Hz", super::draw::fmt_rate(l.rate)) } else { l.sync.clone() };
+                    format!("lfo {}: {} · {rate} · {}%", l.id, l.shape, (w.lfo_value(l) * 100.0).round())
+                }
+            }
             Gesture::Field { id, edge, .. } => {
                 let f = w.fields.iter().find(|m| m.id == *id)?;
                 if *edge { format!("fx {} radius {}", f.id, f.r.round()) } else { format!("fx {}: {}", f.id, if f.mode == "dist" { "distortion" } else { &f.mode }) }
@@ -547,6 +554,7 @@ impl Stage {
             Grip::Cog { id, anchor, .. } => self.resize_text(w, *id, *anchor),
             Grip::Field { id, .. } => format!("fx {id} radius {}", w.fields.iter().find(|f| f.id == *id).map(|f| f.r.round()).unwrap_or(0.0)),
             Grip::Pad { id, .. } => format!("pad radius: {} px", fmt3(w.pads.iter().find(|f| f.id == *id).map(|f| f.r).unwrap_or(0.0))),
+            Grip::Lfo { id, .. } => format!("lfo {id} radius {}", w.lfos.iter().find(|f| f.id == *id).map(|f| f.r.round()).unwrap_or(0.0)),
             Grip::Pit { id, .. } => format!("sphere: {} across", w.pits.iter().find(|p| p.id == *id).map(|p| p.w.round()).unwrap_or(0.0)),
             Grip::Arm { id, .. } => format!("arm length: {}", w.arms.iter().find(|f| f.id == *id).map(|f| f.len.round()).unwrap_or(0.0)),
             Grip::SpanSeated { id, .. } | Grip::SpanFree { reader: true, id, .. } => {
@@ -571,7 +579,7 @@ impl Stage {
             "cogs": list("cogs", &|v| has(v, "id")), "arms": list("arms", &|v| has(v, "id") || has(v, "cog")), "pads": list("pads", &|v| has(v, "id")),
             "readers": list("readers", &|v| has(v, "id")), "strings": list("strings", &|v| has(v, "id")),
             "belts": list("belts", &|v| has(v, "a") && has(v, "b")), "cams": list("cams", &|v| has(v, "id") || has(v, "cog")),
-            "pits": list("pits", &|v| has(v, "id")), "fields": list("fields", &|v| has(v, "id")),
+            "pits": list("pits", &|v| has(v, "id")), "fields": list("fields", &|v| has(v, "id")), "lfos": list("lfos", &|v| has(v, "id")),
         }));
         true
     }
@@ -588,7 +596,9 @@ impl Stage {
         };
         let get = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
         let mut pts = Vec::new();
-        for k in ["cogs", "pads", "pits", "fields"] {
+        if c.get("lfos").is_none() { c["lfos"] = json!([]) }
+        if j.get("lfos").is_none() { j["lfos"] = json!([]) }
+        for k in ["cogs", "pads", "pits", "fields", "lfos"] {
             for o in c[k].as_array().unwrap() {
                 pts.push((get(o, "x"), get(o, "y")));
             }
@@ -611,7 +621,8 @@ impl Stage {
             let v = o[k].as_f64().unwrap_or(0.0) + d;
             o[k] = json!(v);
         };
-        for k in ["cogs", "pads", "fields", "pits"] {
+        // an LFO pasted keeps its links to the parts it turned
+        for k in ["cogs", "pads", "fields", "pits", "lfos"] {
             for o in c[k].as_array_mut().unwrap() {
                 let id = fresh(o["id"].as_u64().unwrap_or(0), &mut map);
                 o["id"] = json!(id);
@@ -706,6 +717,12 @@ impl Stage {
                             o.y += ey;
                         }
                     }
+                    Sel::Lfo(i) => {
+                        if let Some(o) = w.lfos.iter_mut().find(|o| o.id == i) {
+                            o.x += ex;
+                            o.y += ey;
+                        }
+                    }
                     Sel::Pit(i) => {
                         if let Some(o) = w.pits.iter_mut().find(|o| o.id == i) {
                             o.shift(ex, ey);
@@ -746,7 +763,7 @@ impl Stage {
 
 pub(super) fn sel_id(s: Sel) -> u32 {
     match s {
-        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::String(i) | Sel::Belt(i) | Sel::Cam(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) => i,
+        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::String(i) | Sel::Belt(i) | Sel::Cam(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) | Sel::Lfo(i) => i,
         Sel::Dot { cog, .. } => cog,
     }
 }

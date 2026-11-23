@@ -418,6 +418,10 @@ impl World {
             (o.x, o.y) = at(o.x, o.y);
             o.r *= f;
         }
+        for o in &mut self.lfos {
+            (o.x, o.y) = at(o.x, o.y);
+            o.r *= f;
+        }
         self.solve();
         self.interlock_all();
         (cx, cy)

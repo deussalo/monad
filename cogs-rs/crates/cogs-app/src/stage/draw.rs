@@ -445,6 +445,58 @@ pub fn part_point(w: &World, p: Part) -> Option<(f64, f64)> {
     }
 }
 
+// ---------- the LFO disc ----------
+/// Its wave drawn round the disc (one cycle a turn, the radius its value), turning as it runs so the part about to be
+/// heard comes round to the reader at 12 o'clock; a dot where the reader is, its rate in the middle.
+pub fn lfo_face(pen: &Pen, l: &cogs_sim::lfo::Lfo, u_now: f64, live: bool) {
+    let px = pen.px();
+    let (x, y, r) = (l.x, l.y, l.r);
+    let col = pal().green;
+    pen.fill(x, y, r, pal().deep);
+    pen.circle(x, y, r, 1.0, alpha(col, 0.8));
+    let cyc = l.cycles();
+    let rad = |v: f64| r * (0.3 + 0.55 * v);
+    let n = 120;
+    let pts: Vec<_> = (0..=n).map(|i| {
+        let f = i as f64 / n as f64;
+        // clockwise from 12 o'clock, ahead of now
+        let a = -PI / 2.0 + f * TAU;
+        let v = l.at(u_now + f / cyc);
+        let rr = rad(v);
+        pen.at(x + a.cos() * rr, y + a.sin() * rr)
+    }).collect();
+    pen.poly(pts, 1.6, if live { col } else { alpha(col, 0.55) });
+    pen.circle(x, y, rad(0.0), 1.0, alpha(col, 0.18));
+    // the reader: a tick over the rim, and the value it reads
+    let v = l.at(u_now);
+    pen.line(x, y - r - 2.0 * px, x, y - r + 6.0 * px, 2.0, pal().fg);
+    pen.fill(x, y - rad(v), 3.0 * px, pal().hot);
+}
+pub fn fmt_rate(hz: f64) -> String {
+    if hz >= 10.0 { format!("{hz:.1}") } else if hz >= 1.0 { format!("{hz:.2}") } else { format!("{hz:.3}") }
+}
+pub fn draw_lfo(pen: &Pen, w: &World, l: &cogs_sim::lfo::Lfo) {
+    lfo_face(pen, l, w.lfo_u_drawn(l), !l.more.is_empty());
+    // its rate under it, small (the face is the wave's)
+    let px = pen.px();
+    if l.r / px > 16.0 {
+        let rate = if l.sync == "free" { format!("{} Hz", fmt_rate(l.rate)) } else { l.sync.clone() };
+        pen.text(l.x, l.y + l.r + 3.0 * px, &rate, 9.0, alpha(pal().green, 0.9), Align2::CENTER_TOP);
+    }
+    // one line to each part it turns
+    let mut drawn: Vec<Part> = Vec::new();
+    for t in l.more.iter().map(|k| k.to) {
+        if drawn.contains(&t) { continue }
+        drawn.push(t);
+        let Some(b) = part_point(w, t) else { continue };
+        let (dx, dy) = (b.0 - l.x, b.1 - l.y);
+        let d = dx.hypot(dy).max(1e-9);
+        let a = (l.x + dx / d * l.r, l.y + dy / d * l.r);
+        pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().green, 0.6), 2.0, 3.0, 0.0);
+        pen.fill(b.0, b.1, 2.0 * pen.px(), pal().green);
+    }
+}
+
 /// hitWindow arcs: where each arm meets each pad, shown when asked for or for a selected arm or pad.
 pub fn draw_windows(pen: &Pen, w: &World, show: impl Fn(u32, u32) -> bool) {
     for arm in &w.arms {
@@ -522,10 +574,13 @@ pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32
     for pr in &w.probes {
         draw_probe(pen, w, pr);
     }
+    for l in &w.lfos {
+        draw_lfo(pen, w, l);
+    }
 }
 
 // ---------- the shelf's pictures ----------
-pub const PARTS: [&str; 14] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "string", "reader", "comb", "cam", "sphere", "probe", "field"];
+pub const PARTS: [&str; 15] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "string", "reader", "comb", "cam", "sphere", "probe", "lfo", "field"];
 pub fn icon_scale(kind: &str) -> f64 {
     match kind {
         "disc" | "deck" => 0.235,
@@ -600,6 +655,11 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
             field_glyph(pen, "delay", 0.0, 0.0, 5.0, w, alpha(pal().blue, 1.0));
         }
         "pad" => draw_pad(pen, 0.0, 0.0, 11.0, VoiceKind::Kick, f64::NEG_INFINITY, 0.0, 500.0),
+        "lfo" => {
+            let mut l = cogs_sim::lfo::new_lfo(0, 0.0, 0.0);
+            l.r = 20.0;
+            lfo_face(pen, &l, 0.15, true);
+        }
         "belt" => {
             pen.circle(-12.0, 0.0, 9.0, 1.0, pal().dim);
             pen.circle(14.0, 0.0, 6.0, 1.0, pal().dim);

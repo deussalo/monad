@@ -58,6 +58,7 @@ pub enum Sel {
     Pit(u32),
     Probe(u32),
     Field(u32),
+    Lfo(u32),
     Dot { cog: u32, ring: f64, a: f64 },
 }
 impl Sel {
@@ -73,6 +74,7 @@ impl Sel {
             Sel::Pit(i) => PartRef::Pit(i),
             Sel::Probe(i) => PartRef::Probe(i),
             Sel::Field(i) => PartRef::Field(i),
+            Sel::Lfo(i) => PartRef::Lfo(i),
             Sel::Dot { .. } => return None,
         })
     }
@@ -88,6 +90,7 @@ impl Sel {
             Sel::Pit(_) => "sphere",
             Sel::Probe(_) => "probe",
             Sel::Field(_) => "fx",
+            Sel::Lfo(_) => "lfo",
             Sel::Dot { .. } => "pin",
         }
     }
@@ -821,6 +824,10 @@ impl Stage {
                 let Some(p) = w.pits.iter().find(|a| a.id == i) else { return };
                 ((self.cw * 0.8 / p.w).min((self.shelf_top() - 40.0) * 0.8 / p.h), (p.x, p.y))
             }
+            Sel::Lfo(i) => match w.lfos.iter().find(|p| p.id == i) {
+                Some(p) => (60.0 / p.r, (p.x, p.y)),
+                None => return,
+            },
             Sel::Field(i) => {
                 let Some(f) = w.fields.iter().find(|a| a.id == i) else { return };
                 ((self.cw * 0.8).min((self.shelf_top() - 40.0) * 0.8) / (2.0 * f.r), (f.x, f.y))
@@ -1161,6 +1168,11 @@ impl Stage {
                         draw_field_sel(&pen, f);
                     }
                 }
+                Sel::Lfo(i) => {
+                    if let Some(p) = w.lfos.iter().find(|p| p.id == i) {
+                        halo(&pen, p.x, p.y, p.r + 2.4);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1225,6 +1237,11 @@ impl Stage {
                 Sel::Field(i) => {
                     if let Some(c) = w.fields.iter().find(|o| o.id == i) {
                         ring(c.x, c.y, 12.0)
+                    }
+                }
+                Sel::Lfo(i) => {
+                    if let Some(c) = w.lfos.iter().find(|o| o.id == i) {
+                        ring(c.x, c.y, c.r * w.s.zoom + 5.0)
                     }
                 }
                 Sel::Arm(i) => {
@@ -1325,6 +1342,7 @@ pub(crate) fn exists(w: &World, s: Sel) -> bool {
         Sel::Pit(i) => w.pits.iter().any(|o| o.id == i),
         Sel::Probe(i) => w.probes.iter().any(|o| o.id == i),
         Sel::Field(i) => w.fields.iter().any(|o| o.id == i),
+        Sel::Lfo(i) => w.lfos.iter().any(|o| o.id == i),
         Sel::Dot { cog, ring, a } => w.cog(cog).and_then(|c| c.track.as_ref()).map_or(false, |t| {
             t.dots.iter().any(|d| d.ring == ring && wrap_pi(d.a - a).abs() < 1e-6)
         }),

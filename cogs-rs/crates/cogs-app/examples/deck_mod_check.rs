@@ -66,8 +66,13 @@ fn edit_deck(w: &mut World, on: u32, f: impl FnOnce(&mut cogs_sim::Deck)) {
 fn main() {
     let mut ok = true;
     // ---------- saves ----------
-    let plain = World::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap().to_string();
-    ok &= say(!plain.contains("\"mods\"") && !plain.contains("\"mac\""), "the default world saves with no deck mod keys".into());
+    // (a synth voice has a "mods" key of its own: only the decks' records are looked at)
+    let mut pw = World::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
+    // a fresh deck on its first disc
+    if let Some(c) = pw.cogs.iter_mut().find(|c| c.track.is_some()) { c.track = Some(cogs_sim::deck_track()) }
+    let plain = pw.serialize();
+    let decks: Vec<&Value> = plain["cogs"].as_array().unwrap().iter().filter_map(|c| c.pointer("/track/deck")).collect();
+    ok &= say(decks.len() == 1 && decks.iter().all(|d| d.get("mods").is_none() && d.get("mac").is_none()), format!("a fresh deck in the default world ({} deck) saves with no deck mod keys", decks.len()));
     let (mut w, on, tone) = deck_world();
     let before = w.cog(on).unwrap().deck().unwrap().to_json();
     ok &= say(before.get("mods").is_none() && before.get("mac").is_none(), format!("a deck without routes saves as before: {before}"));

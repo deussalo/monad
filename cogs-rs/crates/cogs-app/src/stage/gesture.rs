@@ -26,6 +26,8 @@ pub(crate) enum Gesture {
     Cam(u32),
     Probe(u32),
     Field { id: u32, off: (f64, f64), edge: bool },
+    /// An LFO disc: its body moves it, its rim sizes it.
+    Lfo { id: u32, off: (f64, f64), rim: bool },
     Arm { id: u32, shaft: Option<(f64, f64)> },
     /// The finger left on an arm after a two-finger grab: it only carries the arm to the shelf.
     ArmBody(u32),
@@ -68,6 +70,7 @@ pub(crate) enum Grip {
     /// `anchor`: the cog the resize keeps its mesh with, and snaps its ratio against.
     Cog { id: u32, start: Vec<(u32, f64, f64)>, last: Option<(f64, f64)>, b: (f64, f64), n0: f64, raw: f64, anchor: Option<u32> },
     Field { id: u32, x: f64, y: f64, r: f64 },
+    Lfo { id: u32, x: f64, y: f64, r: f64 },
     Pad { id: u32, x: f64, y: f64, r: f64 },
     Pit { id: u32, x: f64, y: f64, d: f64 },
     Arm { id: u32, l: f64 },
@@ -82,6 +85,7 @@ impl Gesture {
             Gesture::Cam(i) => Sel::Cam(i),
             Gesture::Probe(i) => Sel::Probe(i),
             Gesture::Field { id, .. } => Sel::Field(id),
+            Gesture::Lfo { id, .. } => Sel::Lfo(id),
             Gesture::Arm { id, .. } | Gesture::ArmBody(id) => Sel::Arm(id),
             Gesture::Pad { id, .. } => Sel::Pad(id),
             Gesture::Span { reader: true, id, .. } => Sel::Reader(id),
@@ -570,6 +574,11 @@ impl Stage {
             let r = o.r * z;
             near(dd - r, (22.0 - r).max(8.0), Gesture::Pad { id: o.id, off: (o.x - p.0, o.y - p.1), rim: !touch && r >= 18.0 && dd >= r - 8.0 });
         }
+        for o in &w.lfos {
+            let dd = d((o.x, o.y));
+            let r = o.r * z;
+            near(dd - r, (22.0 - r).max(8.0), Gesture::Lfo { id: o.id, off: (o.x - p.0, o.y - p.1), rim: !touch && r >= 18.0 && dd >= r - 8.0 });
+        }
         let span = |reader: bool, id: u32, x1: f64, y1: f64, x2: f64, y2: f64, end: u8| Gesture::Span {
             reader, id, p0: p, k: [x1, y1, x2, y2], end, note: 0, turn: 0.0,
         };
@@ -706,6 +715,7 @@ impl Stage {
                 Sel::Cog(i) => w.cog(i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Pad(i) => w.pads.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Field(i) => w.fields.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
+                Sel::Lfo(i) => w.lfos.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Pit(i) => w.pits.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Reader(i) => w.readers.iter().find(|o| o.id == i).map(|o| [o.x1, o.y1, o.x2, o.y2]),
                 Sel::String(i) => w.strings.iter().find(|o| o.id == i).map(|o| [o.x1, o.y1, o.x2, o.y2]),
@@ -762,6 +772,12 @@ impl Stage {
                         }
                         Sel::Field(i) => {
                             if let Some(c) = w.fields.iter_mut().find(|o| o.id == i) {
+                                c.x = k[0] + dx;
+                                c.y = k[1] + dy;
+                            }
+                        }
+                        Sel::Lfo(i) => {
+                            if let Some(c) = w.lfos.iter_mut().find(|o| o.id == i) {
                                 c.x = k[0] + dx;
                                 c.y = k[1] + dy;
                             }
@@ -861,6 +877,19 @@ impl Stage {
                     None => {
                         a.a = cogs_sim::wrap((q.1 - cy).atan2(q.0 - cx) - rth);
                         a.len = ((q.0 - cx).hypot(q.1 - cy) - a.r0).max(4.0);
+                    }
+                }
+            }
+            Gesture::Lfo { id, off, rim } => {
+                if !*rim {
+                    self.scrap = self.scrap_at(s);
+                }
+                if let Some(o) = w.lfos.iter_mut().find(|o| o.id == *id) {
+                    if *rim {
+                        o.r = (q.0 - o.x).hypot(q.1 - o.y).clamp(20.0, 400.0);
+                    } else {
+                        o.x = q.0 + off.0;
+                        o.y = q.1 + off.1;
                     }
                 }
             }
@@ -1161,6 +1190,9 @@ impl Stage {
             Gesture::Pad { id, rim, .. } => {
                 if *rim { self.changed(w, false) } else { self.end_scrap(w, PartRef::Pad(*id)) }
             }
+            Gesture::Lfo { id, rim, .. } => {
+                if *rim { self.changed(w, false) } else { self.end_scrap(w, PartRef::Lfo(*id)) }
+            }
             Gesture::Span { reader, id, end, .. } => {
                 if *end != 0 {
                     self.changed(w, false);
@@ -1392,6 +1424,10 @@ impl Stage {
             }
             Gesture::Pad { id, .. } => {
                 self.focus(w, Sel::Pad(*id), s);
+                true
+            }
+            Gesture::Lfo { id, .. } => {
+                self.focus(w, Sel::Lfo(*id), s);
                 true
             }
             Gesture::Span { reader, id, .. } => {
@@ -1633,6 +1669,16 @@ impl Stage {
                     o.y = p.1;
                 }
             }
+            ("lfo", None) => {
+                *made = Some(PartRef::Lfo(w.add_lfo(p.0, p.1)));
+                self.buzz(6);
+            }
+            ("lfo", Some(PartRef::Lfo(id))) => {
+                if let Some(o) = w.lfos.iter_mut().find(|o| o.id == id) {
+                    o.x = p.0;
+                    o.y = p.1;
+                }
+            }
             ("field", None) => {
                 *made = Some(PartRef::Field(w.add_field(p.0, p.1)));
                 self.buzz(6);
@@ -1825,7 +1871,7 @@ impl Stage {
         for r in &w.readers {
             take(seg_dist(p, r.x1, r.y1, r.x2, r.y2) * z, 24.0, Part::Reader(r.id));
         }
-        if let Sel::Probe(_) = m {
+        if let Sel::Probe(_) | Sel::Lfo(_) = m {
             for o in &w.pads {
                 take((dist(p, (o.x, o.y)) - o.r).max(0.0) * z, 16.0, Part::Pad(o.id));
             }
@@ -1847,6 +1893,7 @@ impl Stage {
                 let n = match from {
                     cogs_sim::MotionFrom::Cam(id) => w.cams.iter().find(|m| m.id == id).map_or(0, |m| m.to.is_some() as usize + m.more.len()),
                     cogs_sim::MotionFrom::Probe(id) => w.probes.iter().find(|p| p.id == id).map_or(0, |p| p.to.is_some() as usize + p.more.len()),
+                    cogs_sim::MotionFrom::Lfo(id) => w.lfos.iter().find(|o| o.id == id).map_or(0, |o| o.more.len()),
                 };
                 self.say(format!("link: macro {slot}{}", if n > 1 { format!(" · {n} macros") } else { String::new() }), false);
                 true
@@ -1858,6 +1905,8 @@ impl Stage {
             (Sel::Probe(pr), Some((_, o @ Part::Deck(_)))) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) if w.voice(o).map(|v| v.kind) == Some(cogs_sim::VoiceKind::Wave) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) => w.link_probe(pr, o),
+            (Sel::Lfo(l), Some((_, o))) if w.takes_macros(o) => add(w, cogs_sim::MotionFrom::Lfo(l), o),
+            (Sel::Lfo(_), Some(_)) => { self.say("link: an LFO turns synths' and decks' macros".into(), false); false }
             _ => false,
         };
         if ok {
@@ -1869,6 +1918,7 @@ impl Stage {
                     Sel::Cam(c) => w.cams.iter().find(|x| x.id == c).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id))).map(|l| l.macro_),
                     Sel::Probe(pr) => w.probes.iter().find(|x| x.id == pr).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id)).map(|l| l.macro_)
                         .or_else(|| (x.to == Some(Part::Deck(id))).then_some(x.macro_))),
+                    Sel::Lfo(l) => w.lfos.iter().find(|x| x.id == l).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id))).map(|l| l.macro_),
                     _ => None,
                 };
                 self.select(Some(Sel::Cog(id)));
@@ -1920,6 +1970,10 @@ impl Stage {
             Gesture::Pad { id, .. } => {
                 let f = w.pads.iter().find(|f| f.id == *id)?;
                 if fills(f.r) { None } else { Some(Grip::Pad { id: *id, x: f.x, y: f.y, r: f.r }) }
+            }
+            Gesture::Lfo { id, .. } => {
+                let f = w.lfos.iter().find(|f| f.id == *id)?;
+                if fills(f.r) { None } else { Some(Grip::Lfo { id: *id, x: f.x, y: f.y, r: f.r }) }
             }
             Gesture::PitBox { id, .. } | Gesture::PitIn { id, held: false, .. } => {
                 let p = w.pits.iter().find(|p| p.id == *id)?;
@@ -1997,6 +2051,13 @@ impl Stage {
                     f.r = (*r * k).clamp(30.0, 800.0);
                 }
             }
+            Grip::Lfo { id, x, y, r } => {
+                if let Some(f) = w.lfos.iter_mut().find(|f| f.id == *id) {
+                    f.x = *x + m.0;
+                    f.y = *y + m.1;
+                    f.r = (*r * k).clamp(20.0, 400.0);
+                }
+            }
             Grip::Pad { id, x, y, r } => {
                 if let Some(f) = w.pads.iter_mut().find(|f| f.id == *id) {
                     f.x = *x + m.0;
@@ -2056,6 +2117,10 @@ impl Stage {
             Grip::Pad { id, .. } => {
                 let f = w.pads.iter().find(|f| f.id == id).unwrap();
                 Gesture::Pad { id, off: (f.x - p.0, f.y - p.1), rim: false }
+            }
+            Grip::Lfo { id, .. } => {
+                let f = w.lfos.iter().find(|f| f.id == id).unwrap();
+                Gesture::Lfo { id, off: (f.x - p.0, f.y - p.1), rim: false }
             }
             Grip::Pit { id, .. } => Gesture::PitBox { id, at: p },
             Grip::Arm { id, .. } => Gesture::ArmBody(id),
@@ -2180,6 +2245,7 @@ impl Stage {
             Key::O => Some("sphere"),
             Key::Y => Some("probe"),
             Key::F => Some("field"),
+            Key::L => Some("lfo"),
             _ => None,
         };
         if let Some(p) = part {
@@ -2289,6 +2355,7 @@ pub(super) fn sel_of(p: PartRef) -> Sel {
         PartRef::Pit(i) => Sel::Pit(i),
         PartRef::Probe(i) => Sel::Probe(i),
         PartRef::Field(i) => Sel::Field(i),
+        PartRef::Lfo(i) => Sel::Lfo(i),
     }
 }
 
@@ -2315,6 +2382,11 @@ pub(super) fn box_select(w: &World, a: (f64, f64), b: (f64, f64)) -> Vec<Sel> {
     for o in &w.fields {
         if inside((o.x, o.y)) {
             g.push(Sel::Field(o.id));
+        }
+    }
+    for o in &w.lfos {
+        if inside((o.x, o.y)) {
+            g.push(Sel::Lfo(o.id));
         }
     }
     for o in &w.readers {

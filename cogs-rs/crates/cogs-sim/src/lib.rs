@@ -1,4 +1,4 @@
-//! cogs' machine: the world (cogs, plates, arms, pads, readers, belts, strings, cams, boxes, probes, fields), the
+//! cogs' machine: the world (cogs, plates, arms, pads, readers, belts, strings, cams, boxes, probes, fields, LFO discs), the
 //! solver, and `advance`, which steps it and reports every sound it makes, ported from sim.js, motion.js, pit.js,
 //! probe.js and field.js. It reads and writes the same `.cogs.json` saves as the HTML build.
 //!
@@ -17,6 +17,7 @@ pub mod deck_mod;
 pub mod edit;
 pub mod field;
 pub mod grid;
+pub mod lfo;
 pub mod model;
 pub mod motion;
 pub mod pit;

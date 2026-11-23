@@ -31,6 +31,8 @@ pub enum Key {
     Cam(u32, &'static str),
     Probe(u32, &'static str),
     Field(u32, &'static str),
+    /// An LFO disc: shape, sync, rate, phase, lo, hi.
+    Lfo(u32, &'static str),
     Dot(u32, f64, f64, &'static str),
     Space(&'static str),
     S(&'static str),
@@ -264,6 +266,18 @@ pub fn get(w: &World, k: &Key) -> Val {
             },
             None => num(0.0),
         },
+        Key::Lfo(id, key) => match w.lfos.iter().find(|l| l.id == *id) {
+            Some(l) => match *key {
+                "shape" => Val::S(l.shape.clone()),
+                "sync" => Val::S(l.sync.clone()),
+                "rate" => num(l.rate),
+                "phase" => num(l.phase),
+                "lo" => num(l.lo),
+                "hi" => num(l.hi),
+                _ => num(l.r),
+            },
+            None => num(0.0),
+        },
         Key::Field(id, key) => match w.fields.iter().find(|f| f.id == *id) {
             Some(f) => match *key {
                 "mode" => Val::S(f.mode.clone()),
@@ -432,6 +446,22 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                     ("hi", _) => p.hi = x,
                     ("macro", _) => p.macro_ = x as i64,
                     ("param", Val::S(s)) => p.param = Some(s),
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        Key::Lfo(id, key) => {
+            if let Some(l) = w.lfos.iter_mut().find(|l| l.id == *id) {
+                use cogs_sim::lfo::*;
+                match (*key, v) {
+                    ("shape", Val::S(s)) => l.set_shape(&s),
+                    ("sync", Val::S(s)) => if LFO_SYNCS.iter().any(|o| o.0 == s) { l.sync = s },
+                    ("rate", _) => l.rate = x.clamp(LFO_RATE_MIN, LFO_RATE_MAX),
+                    ("phase", _) => l.phase = x.clamp(0.0, 1.0),
+                    ("lo", _) => l.lo = x.clamp(0.0, 1.0),
+                    ("hi", _) => l.hi = x.clamp(0.0, 1.0),
+                    ("r", _) => l.r = x.clamp(20.0, 400.0),
                     _ => {}
                 }
             }
@@ -711,6 +741,28 @@ impl Stage {
                     }
                 };
                 self.beside(w, (at, at), clear, Some(w.probe_point(pr)), sec, s, (format!("probe {i}"), pr.axis.name().into()))
+            }),
+            Some(s @ Sel::Lfo(i)) => w.lfos.iter().find(|o| o.id == i).map(|l| {
+                use cogs_sim::lfo::*;
+                let k = |key| Key::Lfo(i, key);
+                let syncs: Vec<&str> = LFO_SYNCS.iter().map(|s| s.0).collect();
+                let link = match l.more.len() {
+                    0 => "link to a synth or a deck".to_string(),
+                    n => format!("turns {n} macro{}: tap to link another", if n == 1 { "" } else { "s" }),
+                };
+                let mut sec = vec![
+                    Sector::choice("sweep", "shape", k("shape"), strs(&LFO_SHAPES), Fmt::Plain),
+                    Sector::choice("tempo", "sync", k("sync"), strs(&syncs), Fmt::Plain),
+                ];
+                if l.sync == "free" { sec.push(Sector::num("tempo", "rate Hz", k("rate"), LFO_RATE_MIN, LFO_RATE_MAX, 0.001)) }
+                sec.extend([
+                    Sector::num("odds", "phase", k("phase"), 0.0, 1.0, 0.01),
+                    Sector::num("level", "low", k("lo"), 0.0, 1.0, 0.01),
+                    Sector::num("level", "high", k("hi"), 0.0, 1.0, 0.01),
+                    Sector::action("link", link, Act::Link(s)),
+                ]);
+                let at = (l.x, l.y);
+                self.beside(w, (at, at), l.r, None, sec, s, (format!("lfo {i}"), l.shape.clone()))
             }),
             Some(s @ Sel::Field(i)) => w.fields.iter().find(|o| o.id == i).map(|f| {
                 let k = |key| Key::Field(i, key);

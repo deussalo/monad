@@ -101,6 +101,7 @@ pub(super) fn deck_drivers(w: &World, id: u32) -> [Vec<String>; DECK_MACROS] {
         if p.to == Some(me) { put(p.macro_, format!("probe {}", p.id)) }
         for l in p.more.iter().filter(|l| l.to == me) { put(l.macro_, format!("probe {}", p.id)) }
     }
+    for o in &w.lfos { for l in o.more.iter().filter(|l| l.to == me) { put(l.macro_, format!("lfo {}", o.id)) } }
     who
 }
 

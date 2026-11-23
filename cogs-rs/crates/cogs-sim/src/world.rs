@@ -26,6 +26,8 @@ pub struct World {
     pub pits: Vec<Pit>,
     pub probes: Vec<Probe>,
     pub fields: Vec<Field>,
+    /// LFO discs (lfo.rs)
+    pub lfos: Vec<crate::lfo::Lfo>,
     pub next: u32,
     pub clock: Clock,
     pub stats: Stats,
@@ -385,6 +387,7 @@ impl World {
             p.more.retain(|l| !matches!(l.to, Part::Reader(t) if gone.contains(&t)));
         }
         next.fields = arr(j, "fields").iter().filter_map(|v| v.as_object()).map(crate::field::field_in).collect();
+        next.lfos = arr(j, "lfos").iter().filter_map(|v| v.as_object()).map(crate::lfo::lfo_in).collect();
 
         // swap in
         self.cogs = std::mem::take(&mut next.cogs);
@@ -397,6 +400,7 @@ impl World {
         self.pits = std::mem::take(&mut next.pits);
         self.probes = std::mem::take(&mut next.probes);
         self.fields = std::mem::take(&mut next.fields);
+        self.lfos = std::mem::take(&mut next.lfos);
         self.next = 1 + self.max_id();
         // Object.assign(S, j.S)
         if let Some(Value::Object(sj)) = j.get("S") {
@@ -469,6 +473,7 @@ impl World {
             .chain(self.pits.iter().map(|o| o.id))
             .chain(self.probes.iter().map(|o| o.id))
             .chain(self.fields.iter().map(|o| o.id))
+            .chain(self.lfos.iter().map(|o| o.id))
         {
             m = m.max(i);
         }
@@ -530,8 +535,13 @@ impl World {
         let pits: Vec<Value> = self.pits.iter().map(crate::pit::pit_out).collect();
         let probes: Vec<Value> = self.probes.iter().filter(|p| self.probe_alive(p)).map(|p| crate::probe::probe_out(p)).collect();
         let fields: Vec<Value> = self.fields.iter().map(crate::field::field_out).collect();
-        json!({"S":sj,"SPACE":self.space,"climax":self.climax,"view":view,"cogs":cogs,"arms":arms,"pads":pads,"readers":readers,
-            "belts":belts,"strings":strings,"cams":cams,"pits":pits,"probes":probes,"fields":fields})
+        let mut out = json!({"S":sj,"SPACE":self.space,"climax":self.climax,"view":view,"cogs":cogs,"arms":arms,"pads":pads,"readers":readers,
+            "belts":belts,"strings":strings,"cams":cams,"pits":pits,"probes":probes,"fields":fields});
+        // only when there are any: a world without one saves as before
+        if !self.lfos.is_empty() {
+            out["lfos"] = Value::Array(self.lfos.iter().map(crate::lfo::lfo_out).collect());
+        }
+        out
     }
 
     // ---------- lookups ----------
@@ -638,6 +648,13 @@ impl World {
                 let mut more = std::mem::take(&mut self.probes[k].more);
                 more.retain(|l| !gone(self, l));
                 self.probes[k].more = more;
+            }
+        }
+        for k in 0..self.lfos.len() {
+            if self.lfos[k].more.iter().any(|l| gone(self, l)) {
+                let mut more = std::mem::take(&mut self.lfos[k].more);
+                more.retain(|l| !gone(self, l));
+                self.lfos[k].more = more;
             }
         }
     }

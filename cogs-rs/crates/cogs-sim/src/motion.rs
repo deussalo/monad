@@ -76,6 +76,7 @@ impl Cam {
 pub enum MotionFrom {
     Cam(u32),
     Probe(u32),
+    Lfo(u32),
 }
 
 /// A motion program for one macro of a synth part: value(t) = lo + (hi − lo)·table(ph0 + rate·(t − t0)), linear or
@@ -187,6 +188,14 @@ impl World {
                     if take(&mo) {
                         out(mo);
                     }
+                }
+            }
+        }
+        for l in &self.lfos {
+            for k in l.more.iter().filter(|k| self.takes_macros(k.to)) {
+                let mo = self.lfo_program(l, k.to, k.macro_);
+                if take(&mo) {
+                    out(mo);
                 }
             }
         }

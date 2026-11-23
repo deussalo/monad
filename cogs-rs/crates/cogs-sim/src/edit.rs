@@ -20,6 +20,7 @@ pub enum PartRef {
     Pit(u32),
     Probe(u32),
     Field(u32),
+    Lfo(u32),
 }
 
 /// What a new cog is: a plain cog, a motor, or a disc with a score.
@@ -227,6 +228,7 @@ impl World {
             PartRef::Pit(id) => self.pits.retain(|o| o.id != id),
             PartRef::Probe(id) => self.probes.retain(|o| o.id != id),
             PartRef::Field(id) => self.fields.retain(|o| o.id != id),
+            PartRef::Lfo(id) => self.lfos.retain(|o| o.id != id),
         }
         self.relink();
         self.prune_probes();
@@ -284,6 +286,9 @@ impl World {
             }
             for l in p.more.iter().filter(|l| l.to == target) { mark(l.macro_); }
         }
+        for o in &self.lfos {
+            for l in o.more.iter().filter(|l| l.to == target) { mark(l.macro_); }
+        }
         if let Part::Deck(id) = target {
             // a deck: a macro the deck itself turns, or that moves a knob, is the user's
             let d = self.cog(id)?.deck()?;
@@ -321,9 +326,14 @@ impl World {
                 Some(p) => (p.to.filter(|&t| self.takes_macros(t)), p.more.len()),
                 None => return Err("no such probe"),
             },
+            MotionFrom::Lfo(id) => match self.lfos.iter().find(|o| o.id == id) {
+                Some(o) => (None, o.more.len()),
+                None => return Err("no such lfo"),
+            },
         };
         // a cam's first link is a reader's: a deck is one more
-        let cam_deck = matches!((from, target), (MotionFrom::Cam(_), Part::Deck(_)));
+        // an LFO's links are all `more`
+        let cam_deck = matches!((from, target), (MotionFrom::Cam(_), Part::Deck(_)) | (MotionFrom::Lfo(_), _));
         if first.is_none() && !cam_deck {
             let ok = match (from, target) {
                 (MotionFrom::Cam(id), Part::Reader(r)) => self.link_cam(id, r),
@@ -334,6 +344,7 @@ impl World {
             return Ok(match from {
                 MotionFrom::Cam(id) => self.cams.iter().find(|m| m.id == id).map_or(1, |m| m.macro_),
                 MotionFrom::Probe(id) => self.probes.iter().find(|p| p.id == id).map_or(1, |p| p.macro_),
+                MotionFrom::Lfo(_) => 1,
             });
         }
         if n + 1 >= MACRO_LINKS {
@@ -344,6 +355,7 @@ impl World {
         match from {
             MotionFrom::Cam(id) => if let Some(m) = self.cams.iter_mut().find(|m| m.id == id) { m.more.push(l) },
             MotionFrom::Probe(id) => if let Some(p) = self.probes.iter_mut().find(|p| p.id == id) { p.more.push(l) },
+            MotionFrom::Lfo(id) => if let Some(o) = self.lfos.iter_mut().find(|o| o.id == id) { o.more.push(l) },
         }
         self.solve();
         Ok(slot)
@@ -379,6 +391,12 @@ impl World {
                     p.more.remove(i - 1);
                 }
             }
+            MotionFrom::Lfo(id) => {
+                let Some(o) = self.lfos.iter_mut().find(|o| o.id == id) else { return };
+                if i >= 1 && i - 1 < o.more.len() {
+                    o.more.remove(i - 1);
+                }
+            }
         }
         self.relink();
         self.solve();
@@ -393,6 +411,9 @@ impl World {
             },
             MotionFrom::Probe(id) => if let Some(p) = self.probes.iter_mut().find(|p| p.id == id) {
                 if i == 0 { p.macro_ = slot } else if let Some(l) = p.more.get_mut(i - 1) { l.macro_ = slot }
+            },
+            MotionFrom::Lfo(id) => if let Some(o) = self.lfos.iter_mut().find(|o| o.id == id) {
+                if let Some(l) = i.checked_sub(1).and_then(|i| o.more.get_mut(i)) { l.macro_ = slot }
             },
         }
     }

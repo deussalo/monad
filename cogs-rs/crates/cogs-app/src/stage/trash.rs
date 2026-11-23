@@ -22,6 +22,7 @@ fn carries(g: &Gesture) -> bool {
         Gesture::Shelf { mode, .. } => *mode == 1,
         Gesture::Field { edge, .. } => !*edge,
         Gesture::Pad { rim, .. } => !*rim,
+        Gesture::Lfo { rim, .. } => !*rim,
         Gesture::Span { end, .. } => *end == 0,
         // a deck's stylus, but its last (which always stays)
         Gesture::Stylus { last, .. } => !*last,
@@ -97,6 +98,7 @@ impl Stage {
             Grip::Cog { id, .. } => Sel::Cog(id),
             Grip::Field { id, .. } => Sel::Field(id),
             Grip::Pad { id, .. } => Sel::Pad(id),
+            Grip::Lfo { id, .. } => Sel::Lfo(id),
             Grip::Pit { id, .. } => Sel::Pit(id),
             Grip::Arm { id, .. } => Sel::Arm(id),
             Grip::SpanSeated { id, .. } | Grip::SpanFree { reader: true, id, .. } => Sel::Reader(id),
@@ -170,6 +172,7 @@ pub(super) fn part_disc(w: &World, o: Sel) -> Option<((f64, f64), f64)> {
         Sel::Pad(i) => w.pads.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.r)),
         Sel::Pit(i) => w.pits.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.w.hypot(p.h) / 2.0)),
         Sel::Field(i) => w.fields.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.r)),
+        Sel::Lfo(i) => w.lfos.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.r)),
         Sel::Reader(i) => w.readers.iter().find(|r| r.id == i).map(|r| seg(r.x1, r.y1, r.x2, r.y2)),
         Sel::String(i) => w.strings.iter().find(|r| r.id == i).map(|r| seg(r.x1, r.y1, r.x2, r.y2)),
         Sel::Arm(i) => {

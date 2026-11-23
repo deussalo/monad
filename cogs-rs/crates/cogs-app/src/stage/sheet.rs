@@ -1276,6 +1276,25 @@ impl Stage {
                     ro_row(ui, "value", format!("{}%", ((pr.lo + (pr.hi - pr.lo) * w.probe_now(pr)) * 100.0).round()));
                 }
             }
+            Sel::Lfo(id) => {
+                use cogs_sim::lfo::*;
+                let k = |key| Key::Lfo(id, key);
+                ch |= choice_row_s(ui, "shape", &k("shape"), w, &LFO_SHAPES);
+                let syncs: Vec<&str> = LFO_SYNCS.iter().map(|s| s.0).collect();
+                ch |= choice_row_s(ui, "sync", &k("sync"), w, &syncs);
+                if w.lfos.iter().any(|l| l.id == id && l.sync == "free") {
+                    ch |= key_row(ui, "rate Hz", &k("rate"), w, LFO_RATE_MIN, LFO_RATE_MAX, 0.001);
+                }
+                for (key, l) in [("phase", "phase"), ("lo", "low"), ("hi", "high")] {
+                    ch |= key_row(ui, l, &k(key), w, 0.0, 1.0, 0.01);
+                }
+                st |= link_rows(ui, w, cogs_sim::MotionFrom::Lfo(id), false);
+                if let Some(l) = w.lfos.iter().find(|l| l.id == id) {
+                    let p = w.lfo_period(l);
+                    ro_row(ui, "cycle", if p >= 1.0 { format!("{p:.2} s") } else { format!("{:.0} ms", p * 1000.0) });
+                    ro_row(ui, "value", format!("{}%", ((l.lo + (l.hi - l.lo) * w.lfo_value(l)) * 100.0).round()));
+                }
+            }
             Sel::Field(id) => {
                 let k = |key| Key::Field(id, key);
                 ch |= choice_row_s(ui, "effect", &k("mode"), w, &["delay", "reverb", "dist"]);
@@ -1497,11 +1516,13 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
     let links: Vec<(Part, i64)> = match from {
         MotionFrom::Cam(id) => w.cams.iter().find(|m| m.id == id).map(|m| m.to.map(|r| (Part::Reader(r), m.macro_)).into_iter().chain(m.more.iter().map(|l| (l.to, l.macro_))).collect()),
         MotionFrom::Probe(id) => w.probes.iter().find(|p| p.id == id).map(|p| p.to.map(|t| (t, p.macro_)).into_iter().chain(p.more.iter().map(|l| (l.to, l.macro_))).collect()),
+        MotionFrom::Lfo(id) => w.lfos.iter().find(|o| o.id == id).map(|o| o.more.iter().map(|l| (l.to, l.macro_)).collect()),
     }.unwrap_or_default();
     // the first link's place in `links`, when it is shown: a cam with none has no first entry at all
     let has_first = match from {
         MotionFrom::Cam(id) => w.cams.iter().any(|m| m.id == id && m.to.is_some()),
         MotionFrom::Probe(id) => w.probes.iter().any(|p| p.id == id && p.to.is_some()),
+        MotionFrom::Lfo(_) => false,
     };
     let mut ch = false;
     let (mut drop, mut set) = (None, None);
