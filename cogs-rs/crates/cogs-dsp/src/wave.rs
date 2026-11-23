@@ -123,8 +123,8 @@ pub struct MotionProg {
     pub glide: f64,
 }
 #[derive(Clone, Copy)]
-struct Motion { p: MotionProg, g: f64, y: f64 }
-fn motion_at(p: &MotionProg, frame: f64, fs: f64) -> f64 {
+pub(crate) struct Motion { pub(crate) p: MotionProg, pub(crate) g: f64, pub(crate) y: f64 }
+pub(crate) fn motion_at(p: &MotionProg, frame: f64, fs: f64) -> f64 {
     let n = p.len.clamp(1, MOTION_POINTS);
     let ph = p.ph0 + p.rate * (frame - p.f0) / fs;
     let u = (ph - ph.floor()) * n as f64;

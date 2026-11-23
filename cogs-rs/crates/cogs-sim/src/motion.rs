@@ -169,7 +169,7 @@ impl World {
                 (self.clock.sim_t, m.u(c.th), -c.w / TAU)
             };
             for (target, mac) in first.into_iter().chain(m.more.iter().map(|l| (l.to, l.macro_))) {
-                if self.voice(target).map(|v| v.kind) != Some(VoiceKind::Wave) {
+                if !self.takes_macros(target) {
                     continue;
                 }
                 let mo = Motion {

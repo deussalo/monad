@@ -13,6 +13,7 @@
 //! places and setPhase read.
 
 pub mod deck;
+pub mod deck_mod;
 pub mod edit;
 pub mod field;
 pub mod grid;

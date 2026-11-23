@@ -553,7 +553,7 @@ impl World {
             Part::Pad(i) => self.pads.iter().find(|o| o.id == i).map(|o| &o.voice),
             Part::Reader(i) => self.readers.iter().find(|o| o.id == i).map(|o| &o.voice),
             Part::Pit(i) => self.pits.iter().find(|o| o.id == i).map(|o| &o.voice),
-            Part::String(_) => None,
+            Part::String(_) | Part::Deck(_) => None,
         }
     }
     pub fn voice_mut(&mut self, p: Part) -> Option<&mut Voice> {
@@ -561,12 +561,20 @@ impl World {
             Part::Pad(i) => self.pads.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
             Part::Reader(i) => self.readers.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
             Part::Pit(i) => self.pits.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
-            Part::String(_) => None,
+            Part::String(_) | Part::Deck(_) => None,
+        }
+    }
+    /// Whether a part takes macro links (a cam's, probe's or LFO's motion programs): a wave synth, or a deck.
+    pub fn takes_macros(&self, p: Part) -> bool {
+        match p {
+            Part::Deck(i) => self.cogs.iter().any(|c| c.id == i && c.is_deck()),
+            _ => self.voice(p).map(|v| v.kind) == Some(VoiceKind::Wave),
         }
     }
     pub fn part_exists(&self, p: Part) -> bool {
         match p {
             Part::String(i) => self.strings.iter().any(|o| o.id == i),
+            Part::Deck(i) => self.cogs.iter().any(|c| c.id == i && c.is_deck()),
             _ => self.voice(p).is_some(),
         }
     }

@@ -12,7 +12,7 @@ fn main() {
     for hand in [false, true] { for decks in [1usize, 12, 24, 32] {
         let mut e = Engine::new(sr as f32);
         for d in 0..decks as u32 {
-            e.command(Cmd::Deck { part: d, set: Some(DeckSet { sample: smp.clone(), start: 0.5, len: 2.0, hold: d % 2 == 0, level: 0.1, pan: 0., pitch: (d % 7) as f32 - 3., mips: Some(mips.clone()), filter: 0.0, res: 0.0, eq: [1.0; 3], keylock: false, onsets: None }) });
+            e.command(Cmd::Deck { part: d, set: Some(DeckSet { sample: smp.clone(), start: 0.5, len: 2.0, hold: d % 2 == 0, level: 0.1, pan: 0., pitch: (d % 7) as f32 - 3., mips: Some(mips.clone()), filter: 0.0, res: 0.0, eq: [1.0; 3], keylock: false, onsets: None, md: Default::default() }) });
         }
         let (mut a, mut b) = (vec![0f32; 128], vec![0f32; 128]);
         let secs = 5.0;

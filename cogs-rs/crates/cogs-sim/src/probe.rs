@@ -40,6 +40,7 @@ fn parse_key(s: &str) -> Option<Part> {
         "reader" => Some(Part::Reader(i)),
         "pad" => Some(Part::Pad(i)),
         "pit" => Some(Part::Pit(i)),
+        "deck" => Some(Part::Deck(i)),
         _ => None,
     }
 }
@@ -49,6 +50,7 @@ pub fn target_key(p: Part) -> String {
         Part::Pad(i) => format!("pad:{i}"),
         Part::Pit(i) => format!("pit:{i}"),
         Part::String(i) => format!("string:{i}"),
+        Part::Deck(i) => format!("deck:{i}"),
     }
 }
 pub fn probe_out(p: &Probe) -> Value {
@@ -95,6 +97,7 @@ pub fn probes_in(j: &Map<String, Value>, next: &World) -> Vec<Probe> {
             "reader" => next.readers.iter().find(|o| o.id as f64 == ti).map(|o| Part::Reader(o.id)),
             "pad" => next.pads.iter().find(|o| o.id as f64 == ti).map(|o| Part::Pad(o.id)),
             "pit" => next.pits.iter().find(|o| o.id as f64 == ti).map(|o| Part::Pit(o.id)),
+            "deck" => next.cogs.iter().find(|o| o.id as f64 == ti && o.is_deck()).map(|o| Part::Deck(o.id)),
             _ => None,
         };
         let or0 = |k: &str| {
@@ -324,8 +327,7 @@ impl World {
     }
     /// What a probe sends one macro (1-based) of a synth part it is linked to.
     pub fn probe_program_to<'a>(&'a self, pr: &'a Probe, to: Part, mac: i64) -> Option<Motion<'a>> {
-        let v = self.voice(to)?;
-        if v.kind != VoiceKind::Wave || !self.probe_alive(pr) {
+        if !self.takes_macros(to) || !self.probe_alive(pr) {
             return None;
         }
         let slot = (mac - 1).clamp(0, 7) as u8;

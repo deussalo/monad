@@ -5,6 +5,7 @@
 //!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck [--styluses N]] [--theme NAME] [--open panel|notes] [--editor TAB] [--pads] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
 //!   --decks: every disc a deck (no sheet open); --dup ID: a copy of cog ID square on it (a paste gone wrong);
+//!   --deck-mods JSON: keys merged into --deck's record (its macros and routes, deck_mod.rs);
 //!   --watch ID: cog ID's speed and place each frame. Ops besides tap/drag/hold/pinch: "press X,Y FRAMES" (a finger
 //!   resting there that long), "drag2 AX,AY BX,BY CX,CY DX,DY" (two fingers at once, A to B and C to D).
 
@@ -73,6 +74,11 @@ fn main() {
             let mut d = cogs_sim::Deck::default();
             for _ in 1..arg(&args, "--styluses").map_or(1, |n| n.parse::<usize>().expect("--styluses N")) { d.add_stylus(); }
             c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":2.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"snap":true,"filter":-0.3,"res":0.4,"eq":[2.0,0.0,-6.0],"kill":[false,false,true],"semi":3,"flip":flip,"styluses":d.styluses});
+            // --deck-mods JSON: keys merged into the deck's record (its macros and routes: {"mac":[..],"mods":[..]})
+            if let Some(m) = arg(&args, "--deck-mods") {
+                let m: serde_json::Value = serde_json::from_str(m).expect("--deck-mods json");
+                for (k, v) in m.as_object().expect("--deck-mods object") { c["track"]["deck"][k] = v.clone(); }
+            }
         } }
         j["readers"].as_array_mut().unwrap().retain(|r| r["on"].as_u64() != Some(on as u64));
         text = j.to_string();

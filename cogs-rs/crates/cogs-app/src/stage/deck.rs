@@ -847,14 +847,16 @@ impl Stage {
         ui.horizontal(|ui| {
             let gap = 3.0;
             ui.spacing_mut().item_spacing.x = gap;
-            let tw = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
-            for (i, t) in ["Loop", "Tone", "Files"].iter().enumerate() {
+            let tw = ((ui.available_width() - 3.0 * gap) / 4.0).floor();
+            // (the files keep their place as tab 2; the macros' page, 3, shows before them)
+            for (i, t) in [(0usize, "Loop"), (1, "Tone"), (3, "Mod"), (2, "Files")] {
                 let on = self.deck_tab == i as u8;
-                let txt = RichText::new(*t).size(13.0).color(if on && tall { pal().ink } else { pal().fg });
+                let txt = RichText::new(t).size(13.0).color(if on && tall { pal().ink } else { pal().fg });
                 let r = ui.add_sized([tw, 40.0], egui::Button::new(txt).selected(on && tall));
                 // the tone tab says when the sound is shaped: a band killed (red), the isolator or resonance moved
-                if i == 1 {
+                if i == 1 || i == 3 {
                     let dot = if d.kill.iter().any(|k| *k) { Some(pal().bad) } else if d.eq != [0.0; 3] || d.res != 0.0 { Some(pal().accent) } else { None };
+                    let dot = if i == 3 { (!d.mods.routes.is_empty()).then(|| pal().orange) } else { dot };
                     if let Some(c) = dot.map(|c| if on && tall && c == pal().accent { pal().ink } else { c }) {
                         let g = ui.painter().layout_no_wrap(t.to_string(), FontId::proportional(13.0), pal().fg);
                         ui.painter().circle_filled(pos2(r.rect.center().x + g.size().x / 2.0 + 8.0, r.rect.center().y - 5.0), 3.5, c);
@@ -928,6 +930,7 @@ impl Stage {
                         }
                     });
                 }),
+                3 => if let Some(s) = self.deck_mod_page(ui, w, id, &mut d) { say = Some(s) },
                 _ => card(ui, "", |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if lib.can_pick {
@@ -1050,7 +1053,7 @@ fn pad_near(rects: &[Rect], q: Pos2) -> usize {
 enum CueAct { Play(usize), Kept(usize), Cleared(usize) }
 
 /// A small rounded chip: lit (filled with `col`) or quiet (outlined); a drawn cross after the text if `cross`.
-fn chip(ui: &mut egui::Ui, text: &str, lit: bool, col: Color32, cross: bool) -> egui::Response {
+pub(super) fn chip(ui: &mut egui::Ui, text: &str, lit: bool, col: Color32, cross: bool) -> egui::Response {
     let en = ui.is_enabled();
     let ink = if lit { pal().ink } else if en { col } else { pal().dim };
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.5), ink);

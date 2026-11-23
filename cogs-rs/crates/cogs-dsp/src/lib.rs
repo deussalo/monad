@@ -33,7 +33,7 @@ pub use modal::{ModalVoice, Strike};
 pub use patch::{WavePatch, WAVE_PRESET_NAMES};
 pub use verb::{VerbParams, VERB_COLORS, VERB_DEFAULT, VERB_DEFS, VERB_MODES};
 pub use wave::{CompiledPatch, MotionProg};
-pub use deck::{DeckProg, DeckSet, Mips, Sample};
+pub use deck::{DeckMod, DeckProg, DeckSet, Mips, Sample};
 
 use std::sync::Arc;
 
@@ -144,6 +144,8 @@ pub enum Cmd {
     DeckTouch { part: u32, f: f64, ph: f64, release: bool },
     /// Where a turntable reader's sound goes besides the dry mix: the fields it stands in.
     DeckSends { part: u32, sends: Sends },
+    /// A deck's macro (0-based) turned by a cam, probe or LFO (as `Motion` for a synth's), or None: back to rest.
+    DeckMotion { part: u32, slot: u8, prog: Option<MotionProg> },
     /// Every voice off at once.
     Panic,
 }
@@ -244,6 +246,8 @@ impl Engine {
     pub fn decks(&self) -> usize { self.decks.active() }
     /// A turntable's playhead (loop turns), for tests.
     pub fn deck_phase(&self, part: u32) -> Option<f64> { self.decks.phase(part) }
+    /// Where a deck's macros are now, for tests.
+    pub fn deck_macros(&self, part: u32) -> Option<[f64; deck::DECK_MACROS]> { self.decks.macros(part) }
     /// The watched part's modulated knobs, where its newest note has them (normalised 0..1), into out; how many.
     pub fn watched(&self, out: &mut [(u16, f64)]) -> usize { self.wave.watched_into(out) }
     /// Where a field slot's parameters are now (0 at the rim, 1 at the centre).
@@ -275,6 +279,7 @@ impl Engine {
             Cmd::DeckPos { part, prog } => self.decks.prog(part, prog),
             Cmd::DeckTouch { part, f, ph, release } => self.decks.touch(part, f, ph, release),
             Cmd::DeckSends { part, sends } => self.decks.sends(part, sends),
+            Cmd::DeckMotion { part, slot, prog } => self.decks.motion(part, slot as usize, prog),
             Cmd::Note { at, part, key, midi, amp, vel, pan, hold, dark, sends } => self.wave.note(wave::NoteMsg { at: at as f64, part, key,
                 midi: (midi as f64).clamp(0., 127.), amp: amp as f64, vel: vel as f64, pan: pan as f64, hold: hold as f64, dark: dark as f64, sends }),
             Cmd::Off { at, key } => { self.wave.off(at as f64, key); self.modal.damp(at, key); }

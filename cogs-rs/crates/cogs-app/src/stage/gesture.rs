@@ -1835,6 +1835,12 @@ impl Stage {
                 }
             }
         }
+        // a deck disc takes macro links too: anywhere on its record (a reader nearer wins)
+        for c in w.cogs.iter().filter(|c| c.is_deck()) {
+            if dist(p, (c.x, c.y)) <= c.radius() {
+                take(20.0, 24.0, Part::Deck(c.id));
+            }
+        }
         // a synth takes one more macro link (a cam or probe turns up to 64); a probe on any other voice drives a knob
         let mut add = |w: &mut World, from: cogs_sim::MotionFrom, o: Part| match w.add_macro_link(from, o) {
             Ok(slot) => {
@@ -1848,7 +1854,8 @@ impl Stage {
             Err(why) => { self.say(format!("link: {why}"), false); false }
         };
         let ok = match (m, best) {
-            (Sel::Cam(c), Some((_, o @ Part::Reader(_)))) => add(w, cogs_sim::MotionFrom::Cam(c), o),
+            (Sel::Cam(c), Some((_, o @ (Part::Reader(_) | Part::Deck(_))))) => add(w, cogs_sim::MotionFrom::Cam(c), o),
+            (Sel::Probe(pr), Some((_, o @ Part::Deck(_)))) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) if w.voice(o).map(|v| v.kind) == Some(cogs_sim::VoiceKind::Wave) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) => w.link_probe(pr, o),
             _ => false,
@@ -1856,7 +1863,21 @@ impl Stage {
         if ok {
             self.buzz(12);
             self.changed(w, true);
-            if let (Sel::Probe(_), Some((_, o))) = (m, best) {
+            if let Some((_, Part::Deck(id))) = best {
+                // a deck: its sheet, on its macros, the macro just linked armed, so a knob dragged routes it
+                let slot = match m {
+                    Sel::Cam(c) => w.cams.iter().find(|x| x.id == c).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id))).map(|l| l.macro_),
+                    Sel::Probe(pr) => w.probes.iter().find(|x| x.id == pr).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id)).map(|l| l.macro_)
+                        .or_else(|| (x.to == Some(Part::Deck(id))).then_some(x.macro_))),
+                    _ => None,
+                };
+                self.select(Some(Sel::Cog(id)));
+                self.open_deck(w);
+                self.deck_tab = 3;
+                self.deck_tab_set = true;
+                self.deck_arm = slot.map(|s| (s - 1).clamp(0, 7) as u8);
+                if let Some(sh) = &mut self.sheet { sh.tall = true }
+            } else if let (Sel::Probe(_), Some((_, o))) = (m, best) {
                 if let Some(v) = w.voice(o) {
                     if v.kind == cogs_sim::VoiceKind::Wave {
                         self.select(Some(super::gesture::sel_of_part(o)));
@@ -2252,6 +2273,7 @@ pub(super) fn sel_of_part(p: Part) -> Sel {
         Part::Reader(i) => Sel::Reader(i),
         Part::Pit(i) => Sel::Pit(i),
         Part::String(i) => Sel::String(i),
+        Part::Deck(i) => Sel::Cog(i),
     }
 }
 
