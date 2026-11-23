@@ -4,15 +4,17 @@
 //!
 //! cargo run -p cogs-app --release --example glow_film -- [--world 0|1|2|PATH] [--secs 20] [--fps 30] [--size 720x1560]
 //!   [--ppp 2] [--out /tmp/glow.mp4] [--ffmpeg /srv/rig/tools/ffmpeg] [--zoom-out 0.3] [--no-glow] [--still SECS:PNG]
-//!   [--glow DIR] [--dump-glow DIR] [--theme ember|ice|rose] [--look nord|black|tokyo-night|...]
+//!   [--frames-ms 17,33] [--glow DIR] [--dump-glow DIR] [--theme ember|ice|rose] [--look nord|black|tokyo-night|...] [--open panel|notes|deck@SECS]
 //! COGS_GLOW_BYTES=1 pretends half-float buffers are missing (the 8-bit fallback).
 //! --glow DIR takes the glow's look from DIR without a rebuild: params.json (GlowParams' knobs, any subset) and
 //! emit.frag, blur.frag, comp.frag (each optional; see the uniforms in stage/glow.rs). --dump-glow DIR writes the
 //! built-in ones there (a starting point) and exits. A shader that fails to compile stops the film with its log.
 //! The camera holds the fitted view, eases out to --zoom-out × it over the middle third (sources seen from far off),
 //! and comes back. --still writes one frame as a PNG too (several allowed). --look draws in that app theme (stage/theme.rs),
-//! the glow in its palette unless --theme or --glow says otherwise.
-use cogs::stage::{Stage, StageIo};
+//! the glow in its palette unless --theme or --glow says otherwise. --open opens that sheet at SECS (notes and deck on the
+//! first reader's disc, made a deck for deck) and leaves the camera to the stage from then on (it frames the machine
+//! above the sheet); the light's mean level above the sheet is logged each second, so a runaway trail shows.
+use cogs::stage::{Sel, Stage, StageIo};
 use egui::{pos2, vec2, RawInput, Rect, ViewportId};
 use glow::HasContext;
 use khronos_egl as egl;
@@ -52,9 +54,23 @@ fn main() {
     let mut painter = egui_glow::Painter::new(gl.clone(), "", None, false).expect("painter");
 
     // the sound, offline
-    let world = cogs_sim::World::from_str(&text).expect("load");
+    let open: Option<(String, f64)> = arg(&args, "--open").map(|o| { let (k, t) = o.split_once('@').unwrap_or((o, "0")); (k.to_string(), t.parse().expect("--open KIND@SECS")) });
+    let mut world = cogs_sim::World::from_str(&text).expect("load");
+    let first_disc = world.readers.first().and_then(|r| r.on);
+    // a deck: the first reader's disc as one (silent without its sample, the other parts still sound)
+    if open.as_ref().map_or(false, |o| o.0 == "deck") {
+        let mut j: serde_json::Value = serde_json::from_str(&text).expect("world json");
+        let on = first_disc.expect("a reader on a disc");
+        for c in j["cogs"].as_array_mut().unwrap() { if c["id"].as_u64() == Some(on as u64) {
+            c["track"]["dots"] = serde_json::json!([]);
+            c["track"]["deck"] = serde_json::json!({"sample":"beat.wav","start":0.0,"len":2.0,"level":0.8,"cues":[[0.0,2.0],[4.0,1.0]],"styluses":cogs_sim::Deck::default().styluses});
+        } }
+        j["readers"].as_array_mut().unwrap().retain(|r| r["on"].as_u64() != Some(on as u64));
+        world = cogs_sim::World::from_str(&j.to_string()).expect("load deck");
+    }
     let sr = 48000.0f32;
     let (sh, mut render) = cogs::play::start(world, sr);
+    if open.as_ref().map_or(false, |o| o.0 == "deck") { sh.add_sample("beat.wav", deck_beat()) }
     std::thread::sleep(std::time::Duration::from_millis(500));
     sh.world.lock().unwrap().set_paused(false);
     let block = 160usize;
@@ -95,14 +111,22 @@ fn main() {
     }
     if args.iter().any(|a| a == "--no-glow") { stage.glow.params.on = false }
     if let Some(th) = arg(&args, "--theme") { stage.glow.params.theme(th); stage.glow.follow_theme = false }
+    if open.as_ref().map_or(false, |o| o.0 == "deck") {
+        let mut lib = cogs::stage::deck::SampleLib::default();
+        lib.peaks.insert("beat.wav".into(), cogs::stage::deck::Peaks::of(&deck_beat()));
+        stage.lib = Arc::new(lib);
+    }
     let ctx = egui::Context::default();
     let n_frames = (secs * fps) as usize;
     let mut buf = vec![0u8; (pw * ph * 4) as usize];
     let mut fit: Option<(f64, f64, f64)> = None;
     let mut spectra = cogs::glow::Spectra::default();
     let t0 = std::time::Instant::now();
+    // --frames-ms 17,33: the stage's frame times cycle through these (a phone missing vsync now and then) instead of 1/fps
+    let pattern: Vec<f64> = arg(&args, "--frames-ms").map(|s| s.split(',').map(|v| v.trim().parse::<f64>().unwrap() / 1000.).collect()).unwrap_or_default();
+    let mut t_pat = 0.0;
     for k in 0..n_frames {
-        let t = k as f64 / fps;
+        let t = if pattern.is_empty() { k as f64 / fps } else { let t = t_pat; t_pat += pattern[k % pattern.len()]; t };
         // the sound up to this frame
         let want = ((t + 1. / fps) * sr as f64) as usize;
         while frames_done < want {
@@ -119,7 +143,15 @@ fn main() {
         let (z0, _, _) = fit.unwrap();
         let u = ((t / secs - 1. / 3.) * 3.).clamp(0., 1.);
         let bump = (std::f64::consts::PI * u).sin().powi(2);
-        w.s.zoom = z0 * (1. - (1. - zoom_out) * bump);
+        let opened = open.as_ref().map_or(false, |o| t >= o.1);
+        if !opened { w.s.zoom = z0 * (1. - (1. - zoom_out) * bump) }
+        if let Some((kind, at)) = &open {
+            if (t - at).abs() < 0.5 / fps {
+                stage.sel = first_disc.map(Sel::Cog);
+                match kind.as_str() { "panel" => stage.toggle_panel(), "notes" => stage.open_notes(&w), "deck" => stage.open_deck(&w), k => panic!("--open {k}?") }
+                eprintln!("t {t:.1}s: opened {kind}");
+            }
+        }
         let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), time: Some(t), ..Default::default() };
         raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let full = ctx.run_ui(raw, |ui| { let _ = stage.show(ui, &mut w, &io); });
@@ -142,6 +174,12 @@ fn main() {
                 enc.write_header().unwrap().write_image_data(&flipped).unwrap();
             }
         }
+        if open.is_some() && k % fps as usize == 0 {
+            // the light above the sheet: mean of the top third of the screen (GL rows are bottom up), 0..255
+            let top = &buf[(pw * 4 * (ph - ph / 3)) as usize..];
+            let m = top.chunks(4).map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>() / (top.len() / 4) as f64 / 3.;
+            eprintln!("t {t:.1}s · zoom {:.3} · mean {m:.1}", sh.world.lock().unwrap().s.zoom);
+        }
         if k % (fps as usize * 2) == 0 { eprintln!("t {t:.1}s · {} taps · {:.1} s elapsed", spectra.taps.len(), t0.elapsed().as_secs_f64()); }
     }
     drop(pipe);
@@ -162,4 +200,24 @@ fn main() {
     let _ = std::fs::remove_file(&vid); let _ = std::fs::remove_file(&wav);
     painter.destroy();
     eprintln!("wrote {out}: {n_frames} frames in {:.1} s", t0.elapsed().as_secs_f64());
+}
+
+/// The deck's record for --open deck (snapshot's made-up beat): 8 s at 120 bpm, kick, snare, hats and a bass line.
+fn deck_beat() -> cogs_dsp::Sample {
+    let sr = 44100.0;
+    let n = (8.0 * sr) as usize;
+    let mut seed = 1u32;
+    let mut noise = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0 };
+    let l: Vec<f32> = (0..n).map(|i| {
+        let t = i as f64 / sr;
+        let (b, u) = ((t / 0.5).floor() as i64, t % 0.5);
+        let kick = (std::f64::consts::TAU * (50.0 + 90.0 * (-u * 30.0).exp()) * u).sin() * (-u * 9.0).exp();
+        let nz = noise();
+        let snare = if b % 2 == 1 { nz * (-u * 18.0).exp() * 0.6 } else { 0.0 };
+        let h = (t - 0.25) % 0.5;
+        let hat = if t >= 0.25 { nz * (-h * 60.0).exp() * 0.25 } else { 0.0 };
+        let bass = (std::f64::consts::TAU * [55.0, 55.0, 65.4, 49.0][(b / 4 % 4) as usize] * t).sin() * 0.2 * (1.0 - (u * 1.6).min(1.0));
+        ((kick * 0.8 + snare + hat + bass) * (0.6 + 0.4 * (t / 8.0 * std::f64::consts::PI).sin())) as f32
+    }).collect();
+    cogs_dsp::Sample { r: l.clone(), l, sr }
 }
