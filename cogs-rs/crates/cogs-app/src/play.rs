@@ -131,6 +131,21 @@ enum Ctl {
     Motion(u32, u8, Option<MotionProg>),
     /// A turntable's motion, its start in sim seconds as `Motion`'s.
     DeckPos(u32, Option<DeckProg>),
+    /// A motion on a deck's macro (by stylus), as `Motion`.
+    DeckMotion(u32, u8, Option<MotionProg>),
+}
+
+/// A deck's macros and routes as the audio side takes them (cogs-sim deck_mod.rs: the knobs' sweeps and places).
+pub fn deck_mod(d: &Deck) -> cogs_dsp::DeckMod {
+    use cogs_sim::deck_mod::{knob_norm, knob_range, knob_value, DECK_KNOBS};
+    let mut m = cogs_dsp::DeckMod { on: !d.mods.routes.is_empty(), ..Default::default() };
+    for k in 0..DECK_KNOBS.len().min(cogs_dsp::deck::DECK_KNOBS) {
+        let (a, b) = knob_range(k);
+        m.lo[k] = a as f32; m.hi[k] = b as f32; m.base[k] = knob_norm(k, knob_value(d, k)) as f32;
+    }
+    m.mac = d.mods.mac.map(|x| x as f32);
+    for r in &d.mods.routes { m.amt[r.src as usize][r.dst as usize] = r.amt as f32 }
+    m
 }
 
 /// Before a whole world replaces another: start the new voices' versions past every old one, so the sync thread
@@ -337,16 +352,22 @@ impl Sync {
             }
             let mut seen = Vec::new();
             w.motions(&mut |m| {
-                let k = (m.target.id(), m.slot); seen.push(k);
-                let sig = (m.sig, m.t0, m.ph0, m.rate, m.lo, m.hi);
-                if motions.get(&k) == Some(&sig) { return }
-                motions.insert(k, sig);
-                let mut prog = MotionProg { table: [0.; cogs_dsp::wave::MOTION_POINTS], len: 0, step: m.step, f0: m.t0, ph0: m.ph0, rate: m.rate, lo: m.lo, hi: m.hi, glide: m.glide };
-                if m.table.is_empty() { prog.table[0] = m.value as f32; prog.len = 1 } else {
-                    let n = m.table.len().min(prog.table.len()); for i in 0..n { prog.table[i] = m.table[i] as f32 } prog.len = n }
-                cmds.push(Ctl::Motion(k.0, k.1, Some(prog)));
+                // a deck's macro: each of its styluses is an audio deck of its own (stylus_id), each takes the motion
+                let n_styl = match m.target { cogs_sim::Part::Deck(c) => w.cog(c).and_then(|c| c.deck()).map_or(0, |d| d.styluses.len()), _ => 1 };
+                for s in 0..n_styl {
+                    let k = match m.target { cogs_sim::Part::Deck(c) => (cogs_sim::stylus_id(c, s), m.slot), t => (t.id(), m.slot) };
+                    seen.push(k);
+                    let sig = (m.sig, m.t0, m.ph0, m.rate, m.lo, m.hi);
+                    if motions.get(&k) == Some(&sig) { continue }
+                    motions.insert(k, sig);
+                    let mut prog = MotionProg { table: [0.; cogs_dsp::wave::MOTION_POINTS], len: 0, step: m.step, f0: m.t0, ph0: m.ph0, rate: m.rate, lo: m.lo, hi: m.hi, glide: m.glide };
+                    if m.table.is_empty() { prog.table[0] = m.value as f32; prog.len = 1 } else {
+                        let n = m.table.len().min(prog.table.len()); for i in 0..n { prog.table[i] = m.table[i] as f32 } prog.len = n }
+                    cmds.push(if cogs_sim::stylus_of(k.0).is_some() { Ctl::DeckMotion(k.0, k.1, Some(prog)) } else { Ctl::Motion(k.0, k.1, Some(prog)) });
+                }
             });
-            motions.retain(|k, _| { let keep = seen.contains(k); if !keep { cmds.push(Ctl::Motion(k.0, k.1, None)) } keep });
+            motions.retain(|k, _| { let keep = seen.contains(k); if !keep {
+                cmds.push(if cogs_sim::stylus_of(k.0).is_some() { Ctl::DeckMotion(k.0, k.1, None) } else { Ctl::Motion(k.0, k.1, None) }) } keep });
             // turntables: a sample, loop or mode changed (or a sample named was just loaded), and where the disc is
             let sv = sh.samples_ver.load(Relaxed);
             // each deck's styluses: one audio deck each (stylus_id), the same record
@@ -387,7 +408,7 @@ impl Sync {
                         // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
                         let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
                         DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.heard_pitch() as f32, sample, mips: m,
-                            filter: dv.heard_filter() as f32, res: dv.heard_res() as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons }
+                            filter: dv.heard_filter() as f32, res: dv.heard_res() as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons, md: deck_mod(&dv) }
                     });
                     cmds.push(Ctl::Cmd(Cmd::Deck { part: sid, set }));
                     decks.insert(sid, (dv.clone(), level, sv));
@@ -534,6 +555,12 @@ impl Render {
                     let h = self.horizon.max(f0) as f64;
                     let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
                     self.engine.command(Cmd::Motion { part, slot, prog })
+                }
+                Ctl::DeckMotion(part, slot, prog) => {
+                    let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);
+                    let h = self.horizon.max(f0) as f64;
+                    let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
+                    self.engine.command(Cmd::DeckMotion { part, slot, prog })
                 }
                 Ctl::DeckPos(part, prog) => {
                     let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);

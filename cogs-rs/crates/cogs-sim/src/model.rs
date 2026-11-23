@@ -491,7 +491,7 @@ impl Axis {
 }
 /// How many macros one cam or probe may turn, its first link included.
 pub const MACRO_LINKS: usize = 64;
-/// One more macro a cam or probe turns: a synth part and its 1-based macro slot.
+/// One more macro a cam or probe turns: a synth part (or a deck) and its 1-based macro slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroLink {
     pub to: Part,
@@ -505,11 +505,13 @@ pub enum Part {
     Reader(u32),
     Pit(u32),
     String(u32),
+    /// A deck disc (its cog's id): its knobs, through its macros (deck_mod.rs). Never an event's part.
+    Deck(u32),
 }
 impl Part {
     pub fn id(self) -> u32 {
         match self {
-            Part::Pad(i) | Part::Reader(i) | Part::Pit(i) | Part::String(i) => i,
+            Part::Pad(i) | Part::Reader(i) | Part::Pit(i) | Part::String(i) | Part::Deck(i) => i,
         }
     }
 }

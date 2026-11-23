@@ -12,7 +12,7 @@
 //! each anchored where the stylus was when it began, read on from there at the pitch's ratio times the stylus's own
 //! motion, so a scrub or a slower motor still bends it, and the loop stays locked to the disc.
 
-use crate::wave::Aux;
+use crate::wave::{motion_at, Aux, Motion, MotionProg};
 use crate::{Sends, BLOCK, FIELD_SLOTS};
 use crate::keylock::Keylock;
 use std::sync::Arc;
@@ -36,11 +36,35 @@ pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub 
     pub eq: [f32; 3],
     /// keylock: the sound keeps its pitch (the sample's own, or `pitch`) whatever the disc's speed; and the sample's
     /// attacks (`onset::detect`, off the audio thread), which keylock keeps crisp
-    pub keylock: bool, pub onsets: Option<Arc<Vec<crate::onset::Onset>>> }
+    pub keylock: bool, pub onsets: Option<Arc<Vec<crate::onset::Onset>>>,
+    /// the macros' routes to the knobs (cogs-sim deck_mod.rs): with none, the knobs are as set above
+    pub md: DeckMod }
+
+/// The knobs a deck's macros move, in order: level, pitch (semitones), filter, resonance, the isolator's low, mid and
+/// high (dB).
+pub const DECK_KNOBS: usize = 7;
+pub const DECK_MACROS: usize = 8;
+/// A deck's macros and routes, as the audio thread needs them: each knob's own place on its sweep (0 .. 1) and the
+/// sweep's ends in its units, the macros' resting values (a macro turned by a cam, probe or LFO takes its motion's
+/// value instead, `Cmd::DeckMotion`), and how far each macro moves each knob (of its sweep, at the macro's full turn).
+/// A killed band stays killed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeckMod { pub on: bool, pub base: [f32; DECK_KNOBS], pub lo: [f32; DECK_KNOBS], pub hi: [f32; DECK_KNOBS], pub mac: [f32; DECK_MACROS], pub amt: [[f32; DECK_KNOBS]; DECK_MACROS] }
+impl DeckMod {
+    /// Knob k (in its units) with the macros at `mac`; `own` is the knob as set, used when nothing is routed.
+    #[inline]
+    fn knob(&self, k: usize, mac: &[f64; DECK_MACROS], own: f64) -> f64 {
+        if !self.on || self.amt.iter().all(|r| r[k] == 0.) { return own }
+        let mut n = self.base[k] as f64;
+        for (j, m) in mac.iter().enumerate() { n += m.clamp(0., 1.) * self.amt[j][k] as f64 }
+        let (a, b) = (self.lo[k] as f64, self.hi[k] as f64);
+        a + (b - a) * n.clamp(0., 1.)
+    }
+}
 impl DeckSet {
     /// A deck playing `sample`'s loop from `start`, `len` long, nothing else set.
     pub fn plain(sample: Arc<Sample>, start: f64, len: f64) -> DeckSet {
-        DeckSet { sample, start, len, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3], keylock: false, onsets: None }
+        DeckSet { sample, start, len, hold: false, level: 1.0, pan: 0.0, pitch: 0.0, mips: None, filter: 0.0, res: 0.0, eq: [1.0; 3], keylock: false, onsets: None, md: DeckMod::default() }
     }
 }
 
@@ -143,6 +167,11 @@ struct Deck {
     eq_f: [[Svf; 6]; 2], eq_mix: f64, flt: [Svf; 2], flt_x: f64,
     /// keylock's stretcher (from the pool, while the deck lives) and its share (0 plain .. 1)
     kl: Option<Box<Keylock>>, kl_mix: f64,
+    /// the macros' motions (a cam, probe or LFO turning one), as the wave synth's: followed with a short glide
+    mo: [Option<Motion>; DECK_MACROS],
+    /// the knobs as heard, each following where the macros put it (NaN: not yet heard): the level and resonance
+    /// glide sample by sample, the pitch and the isolator's gains ramp across a block
+    gain: f64, pitch_s: f64, res_x: f64, eq_g: [f64; 3],
 }
 
 /// A state-variable filter (trapezoidal, so it can be swept freely): its two integrators.
@@ -188,6 +217,8 @@ pub struct Decks {
     pub(crate) retired: Vec<Arc<Sample>>,
     /// keylock stretchers, made with the engine, lent to decks as they come
     kl_pool: Vec<Box<Keylock>>,
+    /// the frame the next block starts at (a motion's glide starts from where it is now)
+    frame: u64,
 }
 /// How many decks can be keylocked at once (each stretcher holds about 120 KB).
 const KEYLOCKS: usize = 12;
@@ -195,7 +226,7 @@ const KEYLOCKS: usize = 12;
 impl Decks {
     pub fn new(fs: f64, max: usize) -> Self {
         let kl_pool = (0..KEYLOCKS).map(|i| Box::new(Keylock::new(fs, i as f64 / KEYLOCKS as f64))).collect();
-        Decks { fs, decks: Vec::with_capacity(max), follow: 1. - (-1. / (0.004 * fs)).exp(), retired: Vec::with_capacity(32), kl_pool }
+        Decks { fs, decks: Vec::with_capacity(max), follow: 1. - (-1. / (0.004 * fs)).exp(), retired: Vec::with_capacity(32), kl_pool, frame: 0 }
     }
     /// A deck's playhead (loop turns, unwrapped), for tests.
     pub fn phase(&self, part: u32) -> Option<f64> { self.decks.iter().find(|d| d.part == part).map(|d| d.ph) }
@@ -208,12 +239,29 @@ impl Decks {
         if self.decks.len() == self.decks.capacity() { return None }
         let kl = self.kl_pool.pop();
         self.decks.push(Deck { kl, kl_mix: 0., part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
-            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0. });
+            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0., mo: [None; DECK_MACROS], gain: f64::NAN, pitch_s: f64::NAN, res_x: f64::NAN, eq_g: [f64::NAN; 3] });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
         let old = match self.slot(part) { Some(d) => std::mem::replace(&mut d.set, set), None => set };
         self.retire(old);
+    }
+    /// A macro's motion (0-based slot), or None: back to its resting value.
+    pub fn motion(&mut self, part: u32, slot: usize, prog: Option<MotionProg>) {
+        if slot >= DECK_MACROS { return }
+        let (fs, frame) = (self.fs, self.frame as f64);
+        let Some(d) = self.slot(part) else { return };
+        d.mo[slot] = prog.map(|p| {
+            let g = 1. - (-(BLOCK as f64) / (if p.glide > 0. { p.glide } else { 0.003 } * fs)).exp();
+            let y = d.mo[slot].map_or_else(|| motion_at(&p, frame, fs), |o| o.y);
+            Motion { p, g, y }
+        });
+    }
+    /// Where a deck's macros are now (its motions as followed, else at rest), for tests.
+    pub fn macros(&self, part: u32) -> Option<[f64; DECK_MACROS]> {
+        let d = self.decks.iter().find(|d| d.part == part)?;
+        let set = d.set.as_ref()?;
+        Some(std::array::from_fn(|k| d.mo[k].map_or(set.md.mac[k] as f64, |m| m.y)))
     }
     pub fn prog(&mut self, part: u32, prog: Option<DeckProg>) {
         if let Some(d) = self.slot(part) { d.prog = prog; d.prog_new = true }
@@ -260,26 +308,52 @@ impl Decks {
         let lvl_a = 1. - (-1. / (0.001 * fs)).exp();
         let xf_a = 1. - (-1. / (SHIFT_XF * fs)).exp();
         let coast = (-1. / (COAST * fs)).exp();
+        let gain_a = 1. - (-1. / (0.004 * fs)).exp();
+        let flt_a = 1. - (-1. / (0.009 * fs)).exp();
+        self.frame = frame + n as u64;
         for d in &mut self.decks {
             // the settings held apart from the deck for the block (the deck's state is changed as it plays)
             let Some(set) = d.set.clone() else { continue };
-            if d.prog.is_none() && !d.touching { continue }
+            // the macros: each motion followed (as the wave synth's are), else at rest; and the knobs they move
+            let mut mac = set.md.mac.map(|x| x as f64);
+            for k in 0..DECK_MACROS { if let Some(mo) = &mut d.mo[k] { let x = motion_at(&mo.p, frame as f64, fs); mo.y += (x - mo.y) * mo.g; mac[k] = mo.y } }
+            let md = set.md;
+            let lvl_t = md.knob(0, &mac, set.level as f64).max(0.);
+            let pitch_t = md.knob(1, &mac, set.pitch as f64).clamp(-48., 48.);
+            let flt_t = md.knob(2, &mac, set.filter as f64).clamp(-1., 1.);
+            let res_t = md.knob(3, &mac, set.res as f64).clamp(0., 1.);
+            let eq_t: [f64; 3] = std::array::from_fn(|i| {
+                let own = set.eq[i].clamp(0., 4.) as f64;
+                // killed stays killed; else the band's dB moved and back to a gain
+                if own == 0. { 0. } else { let db = md.knob(4 + i, &mac, 20. * own.log10()); 10f64.powf(db / 20.).clamp(0., 4.) }
+            });
+            if d.gain.is_nan() { d.gain = lvl_t }
+            if d.pitch_s.is_nan() { d.pitch_s = pitch_t }
+            if d.res_x.is_nan() { d.res_x = res_t }
+            if d.eq_g[0].is_nan() { d.eq_g = eq_t }
+            if d.prog.is_none() && !d.touching { d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; continue }
             let smp = &*set.sample;
             let mips = set.mips.as_deref();
             if smp.l.is_empty() || set.len <= 0. { continue }
             let (len, start) = (set.len, set.start);
             // silent and still: a stopped vinyl deck, settled, costs nothing
             if !d.touching && !set.hold && d.fade == 0. && d.lvl < 1e-6 && d.started {
-                if let Some(p) = d.prog { if p.rate == 0. && ((p.ph0 - d.ph) * len).abs() < 1e-4 && d.dcx[0].abs() < 1e-6 && d.dcx[1].abs() < 1e-6 { continue } }
+                if let Some(p) = d.prog { if p.rate == 0. && ((p.ph0 - d.ph) * len).abs() < 1e-4 && d.dcx[0].abs() < 1e-6 && d.dcx[1].abs() < 1e-6 {
+                    d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; continue } }
             }
-            let (gl, gr) = { let a = (set.pan.clamp(-1., 1.) as f64 + 1.) * std::f64::consts::FRAC_PI_4; (set.level as f64 * a.cos(), set.level as f64 * a.sin()) };
+            // the pan's two sides; the level glides sample by sample (a macro on it never steps)
+            let (gl, gr) = { let a = (set.pan.clamp(-1., 1.) as f64 + 1.) * std::f64::consts::FRAC_PI_4; (a.cos(), a.sin()) };
             // the crossfade at the loop's seam: 5 ms, at most a twentieth of the loop
             let xf = (0.005 / len).min(0.05);
-            let ratio = 2f64.powf(set.pitch.clamp(-48., 48.) as f64 / 12.);
-            let shift = (ratio - 1.).abs() > 1e-6;
+            // the pitch: from where it was heard to where the macros have it, across the block
+            let (p0, p1) = (d.pitch_s, pitch_t);
+            d.pitch_s = pitch_t;
+            let ratio_1 = 2f64.powf(p1 / 12.);
             let gstep = 1. / (GRAIN * fs);
             let (mut bl, mut br) = ([0f32; BLOCK], [0f32; BLOCK]);
             for s in 0..n {
+                let ratio = if p0 == p1 { ratio_1 } else { 2f64.powf((p0 + (p1 - p0) * (s + 1) as f64 / n as f64) / 12.) };
+                let shift = (ratio - 1.).abs() > 1e-6;
                 let f = (frame + s as u64) as f64;
                 let rate_n = d.prog.map_or(0., |p| p.rate);
                 if d.touching { touch_step(d, f, fs, coast) }
@@ -411,12 +485,15 @@ impl Decks {
                 }
                 // DC blocker: a stylus at rest on a non-zero sample must not hold an offset
                 for (c, y) in [(0, &mut yl), (1, &mut yr)] { d.dcx[c] += (*y - d.dcx[c]) * dc_a; let o = *y - d.dcx[c]; d.dc[c] = o; *y = o }
-                bl[s] = (yl * gl) as f32; br[s] = (yr * gr) as f32;
+                d.gain += (lvl_t - d.gain) * gain_a;
+                bl[s] = (yl * gl * d.gain) as f32; br[s] = (yr * gr * d.gain) as f32;
             }
             // the isolator: Linkwitz-Riley splits (24 dB an octave) at 250 Hz and 2.5 kHz, each band at its gain. Flat, it is
             // not run at all; it fades in and out over a few ms, so its phase shift never clicks
-            let eqg = set.eq.map(|g| g.clamp(0., 4.) as f64);
-            let flat = eqg.iter().all(|g| (g - 1.).abs() < 1e-4);
+            // each band's gain ramps from where it was to where it is now across the block
+            let (eq0, eq1) = (d.eq_g, eq_t);
+            d.eq_g = eq_t;
+            let flat = eq0.iter().chain(eq1.iter()).all(|g| (g - 1.).abs() < 1e-4);
             if !flat || d.eq_mix > 0. {
                 let (lo, hi) = (SvfC::new(250., fs, std::f64::consts::SQRT_2), SvfC::new(2500., fs, std::f64::consts::SQRT_2));
                 let step = 1. / (0.01 * fs);
@@ -433,30 +510,40 @@ impl Decks {
                         let (m1, h2) = f[3].run(&hi, rest);
                         let (m, _) = f[4].run(&hi, m1);
                         let (_, h) = f[5].run(&hi, h2);
-                        let y = l * eqg[0] + m * eqg[1] + h * eqg[2];
+                        let u = (s + 1) as f64 / n as f64;
+                        let g = |i: usize| eq0[i] + (eq1[i] - eq0[i]) * u;
+                        let y = l * g(0) + m * g(1) + h * g(2);
                         b[s] = (x + (y - x) * mix) as f32;
                     }
                 }
                 d.eq_mix = mix;
             }
-            // the DJ filter: the knob glides; near the middle it fades out, so passing from low-pass to high-pass is clean
-            let target = (set.filter as f64).clamp(-1., 1.);
-            d.flt_x += (target - d.flt_x) * 0.25;
-            if d.flt_x.abs() < 1e-4 && target == 0. { d.flt_x = 0. }
-            if d.flt_x != 0. {
-                let x = d.flt_x;
-                let wet = { let u = (x.abs() / 0.08).min(1.); u * u * (3. - 2. * u) };
-                let fc = if x < 0. { 20000. * (80f64 / 20000.).powf(-x) } else { 20. * (10000f64 / 20.).powf(x) };
-                let k = std::f64::consts::SQRT_2 * (1. - set.res.clamp(0., 1.) as f64) + 0.12 * set.res.clamp(0., 1.) as f64;
-                let cf = SvfC::new(fc, fs, k);
-                for (c, b) in [(0, &mut bl), (1, &mut br)] {
-                    for s in 0..n {
+            // the DJ filter: the knob (and its resonance) glides sample by sample, its coefficients made anew every few
+            // samples, so a macro sweeping it never steps; near the middle it fades out, so passing from low-pass to
+            // high-pass is clean
+            let target = flt_t;
+            if d.flt_x != 0. || target != 0. {
+                let (mut cf, mut made) = (SvfC::new(1000., fs, 1.), false);
+                for s in 0..n {
+                    d.flt_x += (target - d.flt_x) * flt_a;
+                    d.res_x += (res_t - d.res_x) * flt_a;
+                    if d.flt_x.abs() < 1e-4 && target == 0. { d.flt_x = 0. }
+                    let x = d.flt_x;
+                    if x == 0. { continue }
+                    if !made || s % 8 == 0 {
+                        made = true;
+                        let fc = if x < 0. { 20000. * (80f64 / 20000.).powf(-x) } else { 20. * (10000f64 / 20.).powf(x) };
+                        let k = std::f64::consts::SQRT_2 * (1. - d.res_x) + 0.12 * d.res_x;
+                        cf = SvfC::new(fc, fs, k);
+                    }
+                    let wet = { let u = (x.abs() / 0.08).min(1.); u * u * (3. - 2. * u) };
+                    for (c, b) in [(0, &mut bl), (1, &mut br)] {
                         let v = b[s] as f64;
                         let (l, h) = d.flt[c].run(&cf, v);
                         b[s] = (v + ((if x < 0. { l } else { h }) - v) * wet) as f32;
                     }
                 }
-            }
+            } else { d.res_x = res_t }
             aux.taps.add(d.part, 0, &bl[..n], &br[..n]);
             // dry, and into each field it stands in, each gliding from last block's amount
             let (a, b) = (d.sends_was, d.sends);

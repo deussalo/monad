@@ -284,6 +284,12 @@ impl World {
             }
             for l in p.more.iter().filter(|l| l.to == target) { mark(l.macro_); }
         }
+        if let Part::Deck(id) = target {
+            // a deck: a macro the deck itself turns, or that moves a knob, is the user's
+            let d = self.cog(id)?.deck()?;
+            if let Some(i) = (0..8u8).find(|&i| !used[i as usize + 1] && d.mods.mac[i as usize] == 0.0 && !d.mods.routed(i)) { return Some(i as i64 + 1) }
+            return (1..=8).find(|&i| !used[i as usize]);
+        }
         let v = self.voice(target)?;
         let mac = v.raw.get("macro").and_then(|m| m.as_array());
         let mods = v.raw.get("mods").and_then(|m| m.as_array());
@@ -303,8 +309,8 @@ impl World {
     /// Ok(the 1-based slot), or Err(why not).
     pub fn add_macro_link(&mut self, from: crate::motion::MotionFrom, target: Part) -> Result<i64, &'static str> {
         use crate::motion::MotionFrom;
-        if self.voice(target).map(|v| v.kind) != Some(VoiceKind::Wave) {
-            return Err("that part is not a synth");
+        if !self.takes_macros(target) {
+            return Err("that part is not a synth or a deck");
         }
         let (first, n) = match from {
             MotionFrom::Cam(id) => match self.cams.iter().find(|m| m.id == id) {
@@ -312,11 +318,13 @@ impl World {
                 None => return Err("no such cam"),
             },
             MotionFrom::Probe(id) => match self.probes.iter().find(|p| p.id == id) {
-                Some(p) => (p.to.filter(|&t| self.voice(t).map(|v| v.kind) == Some(VoiceKind::Wave)), p.more.len()),
+                Some(p) => (p.to.filter(|&t| self.takes_macros(t)), p.more.len()),
                 None => return Err("no such probe"),
             },
         };
-        if first.is_none() {
+        // a cam's first link is a reader's: a deck is one more
+        let cam_deck = matches!((from, target), (MotionFrom::Cam(_), Part::Deck(_)));
+        if first.is_none() && !cam_deck {
             let ok = match (from, target) {
                 (MotionFrom::Cam(id), Part::Reader(r)) => self.link_cam(id, r),
                 (MotionFrom::Probe(id), t) => self.link_probe(id, t),
@@ -405,6 +413,14 @@ impl World {
     /// linkProbe: a synth gives it a free macro; anything else, a knob (its `param`, or the preferred one).
     pub fn link_probe(&mut self, probe: u32, to: Part) -> bool {
         let Some(pi) = self.probes.iter().position(|p| p.id == probe) else { return false };
+        if matches!(to, Part::Deck(_)) {
+            if !self.takes_macros(to) { return false }
+            let slot = self.free_macro(to, crate::motion::MotionFrom::Probe(probe));
+            self.probes[pi].to = Some(to);
+            self.probes[pi].macro_ = slot;
+            self.solve();
+            return true;
+        }
         let Some(v) = self.voice(to) else { return false };
         let kind = v.kind;
         if kind == VoiceKind::Wave {

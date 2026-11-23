@@ -1234,13 +1234,15 @@ impl Stage {
             Sel::Probe(id) => {
                 let k = |key| Key::Probe(id, key);
                 ch |= choice_row_s(ui, "axis", &k("axis"), w, &["y", "x", "reach"]);
-                let targets: Vec<Part> = w.readers.iter().map(|o| Part::Reader(o.id)).chain(w.pads.iter().map(|o| Part::Pad(o.id))).chain(w.pits.iter().map(|o| Part::Pit(o.id))).collect();
+                let targets: Vec<Part> = w.readers.iter().map(|o| Part::Reader(o.id)).chain(w.pads.iter().map(|o| Part::Pad(o.id))).chain(w.pits.iter().map(|o| Part::Pit(o.id)))
+                    .chain(w.cogs.iter().filter(|c| c.is_deck()).map(|c| Part::Deck(c.id))).collect();
                 let cur = w.probes.iter().find(|p| p.id == id).and_then(|p| p.to);
                 let name = |p: Part| match p {
                     Part::Reader(i) => format!("reader {i}"),
                     Part::Pad(i) => format!("pad {i}"),
                     Part::Pit(i) => format!("sphere {i}"),
                     Part::String(i) => format!("string {i}"),
+                    Part::Deck(i) => format!("deck {i}"),
                 };
                 ui.label("drives");
                 egui::ComboBox::from_id_salt("probe-to").selected_text(cur.map(name).unwrap_or("nothing".into())).show_ui(ui, |ui| {
@@ -1259,6 +1261,7 @@ impl Stage {
                 });
                 ui.end_row();
                 match cur.and_then(|t| w.voice(t)).map(|v| v.kind) {
+                    _ if matches!(cur, Some(Part::Deck(_))) => st |= link_rows(ui, w, cogs_sim::MotionFrom::Probe(id), false),
                     Some(VoiceKind::Wave) => st |= link_rows(ui, w, cogs_sim::MotionFrom::Probe(id), false),
                     Some(kind) => {
                         let defs: Vec<&str> = cogs_sim::voice::probe_defs(kind).iter().map(|d| d.0).collect();
@@ -1484,6 +1487,7 @@ fn part_name(p: Part) -> String {
         Part::Pad(i) => format!("pad {i}"),
         Part::Pit(i) => format!("sphere {i}"),
         Part::String(i) => format!("string {i}"),
+        Part::Deck(i) => format!("deck {i}"),
     }
 }
 /// A cam's or probe's synth macros, a row each (its synth, which macro, a cross to take it away), then a picker to
@@ -1525,9 +1529,10 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
         let cams = matches!(from, MotionFrom::Cam(_));
         let synths: Vec<Part> = w.readers.iter().filter(|o| o.voice.kind == VoiceKind::Wave).map(|o| Part::Reader(o.id))
             .chain(w.pads.iter().filter(|o| !cams && o.voice.kind == VoiceKind::Wave).map(|o| Part::Pad(o.id)))
-            .chain(w.pits.iter().filter(|o| !cams && o.voice.kind == VoiceKind::Wave).map(|o| Part::Pit(o.id))).collect();
+            .chain(w.pits.iter().filter(|o| !cams && o.voice.kind == VoiceKind::Wave).map(|o| Part::Pit(o.id)))
+            .chain(w.cogs.iter().filter(|c| c.is_deck()).map(|c| Part::Deck(c.id))).collect();
         let mut add = None;
-        egui::ComboBox::from_id_salt(("link-add", format!("{from:?}"))).selected_text(if n == 0 { "nothing: add a synth" } else { "+ another macro" }).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(("link-add", format!("{from:?}"))).selected_text(if n == 0 { "nothing: add a synth or deck" } else { "+ another macro" }).show_ui(ui, |ui| {
             for t in synths {
                 if ui.selectable_label(false, part_name(t)).clicked() { add = Some(t) }
             }

@@ -662,7 +662,8 @@ impl Stage {
                 shapes.push("drawn");
                 let link = match m.to {
                     Some(r) => format!("linked to reader {r}: tap to relink"),
-                    None => "link to a synth reader".into(),
+                    None if m.more.is_empty() => "link to a synth reader or a deck".into(),
+                    None => format!("turns {} macro{}: tap to link another", m.more.len(), if m.more.len() == 1 { "" } else { "s" }),
                 };
                 let sec = vec![
                     Sector::choice("sweep", "shape", k("shape"), strs(&shapes), Fmt::Plain),
@@ -686,6 +687,7 @@ impl Stage {
                 ];
                 let to_kind = pr.to.and_then(|t| w.voice(t)).map(|v| v.kind);
                 match to_kind {
+                    _ if matches!(pr.to, Some(Part::Deck(_))) => sec.push(Sector::step("knob", "macro", k("macro"), 1.0, 8.0, Fmt::Macro)),
                     Some(VoiceKind::Wave) => sec.push(Sector::step("knob", "macro", k("macro"), 1.0, 8.0, Fmt::Macro)),
                     Some(kind) => {
                         let defs: Vec<&str> = cogs_sim::voice::probe_defs(kind).iter().map(|d| d.0).collect();
@@ -696,8 +698,8 @@ impl Stage {
                     None => {}
                 }
                 let link = match pr.to {
-                    Some(t) => format!("drives {} {}: tap to relink", match t { Part::Reader(_) => "reader", Part::Pad(_) => "pad", Part::Pit(_) => "sphere", Part::String(_) => "string" }, t.id()),
-                    None => "link to a reader, pad or sphere".into(),
+                    Some(t) => format!("drives {} {}: tap to relink", match t { Part::Reader(_) => "reader", Part::Pad(_) => "pad", Part::Pit(_) => "sphere", Part::String(_) => "string", Part::Deck(_) => "deck" }, t.id()),
+                    None => "link to a reader, pad, sphere or deck".into(),
                 };
                 sec.push(Sector::action("link", link, Act::Link(s)));
                 // placed by what it rides, which stands still
@@ -932,7 +934,7 @@ impl Stage {
                 Act::Link(o) => {
                     self.linking = Some(*o);
                     self.buzz(6);
-                    let say = if matches!(o, Sel::Probe(_)) { "tap a reader, pad or sphere to drive it" } else { "tap a synth reader to link it" };
+                    let say = if matches!(o, Sel::Probe(_)) { "tap a reader, pad, sphere or deck to drive it" } else { "tap a synth reader or a deck to link it" };
                     self.say(format!("{} {}: {say}", o.name(), super::shelf::sel_id(*o)), true);
                 }
                 Act::Share => self.share(w),

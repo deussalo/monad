@@ -441,6 +441,7 @@ pub fn part_point(w: &World, p: Part) -> Option<(f64, f64)> {
         Part::Pad(i) => w.pads.iter().find(|r| r.id == i).map(|r| (r.x, r.y)),
         Part::Pit(i) => w.pits.iter().find(|r| r.id == i).map(|r| (r.x, r.y)),
         Part::String(i) => w.strings.iter().find(|r| r.id == i).map(|r| ((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0)),
+        Part::Deck(i) => w.cog(i).map(|c| (c.x, c.y)),
     }
 }
 

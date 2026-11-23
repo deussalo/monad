@@ -70,6 +70,8 @@ pub struct Deck {
     pub roll: f64,
     /// the styluses: each one's angle round the disc (radians on the stage, as `atan2` from the centre), one at least
     pub styluses: Vec<f64>,
+    /// the macros and their routes to the knobs (deck_mod.rs)
+    pub mods: crate::deck_mod::DeckMods,
     /// each cue pad's own settings, by pad (as `cues`; a pad past the end has none): while that cue's loop is the
     /// loop, they stand in for the deck's
     pub cue_mods: Vec<CueMods>,
@@ -100,7 +102,7 @@ pub const EQ_MIN: f64 = -24.0;
 pub const EQ_MAX: f64 = 6.0;
 impl Default for Deck {
     fn default() -> Self { Deck { sample: String::new(), start: 0.0, len: 2.0, hold: false, flip: false, level: 0.8, oct: 0.0, semi: 0.0,
-        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0, styluses: vec![STYLUS_A], cue_mods: Vec::new() } }
+        cues: Vec::new(), filter: 0.0, res: 0.0, eq: [0.0; 3], kill: [false; 3], snap: false, keylock: false, roll: 1.0, styluses: vec![STYLUS_A], cue_mods: Vec::new(), mods: Default::default() } }
 }
 impl Deck {
     /// Keep the loop now on pad k (the list grown to reach it).
@@ -175,6 +177,7 @@ impl Deck {
                     .map(crate::wrap).take(STYLI).collect()).unwrap_or_default();
                 if s.is_empty() { vec![STYLUS_A] } else { s }
             },
+            mods: crate::deck_mod::DeckMods::from_json(v),
         }
     }
     pub fn to_json(&self) -> Value {
@@ -194,6 +197,7 @@ impl Deck {
             if self.roll != 1.0 { o.insert("roll".into(), json!(self.roll)); }
             // always: a deck saved without them is from before styluses (its reader becomes one)
             o.insert("styluses".into(), json!(self.styluses));
+            self.mods.write(o);
         }
         j
     }
