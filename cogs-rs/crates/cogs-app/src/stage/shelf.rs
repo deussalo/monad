@@ -684,7 +684,12 @@ impl Stage {
         }
         // a paste that would land on cogs slides to the nearest clear spot, everything it brought with it
         let pc: Vec<(usize, f64, f64)> = pasted.iter().filter_map(|s| if let Sel::Cog(i) = s { w.cog_ix(*i).map(|ci| (ci, w.cogs[ci].x, w.cogs[ci].y)) } else { None }).collect();
-        let (ex, ey) = w.clear_shift(&pc, 0.0, 0.0, None);
+        // one landing square on a part already there (on its axle) would be grabbed with it: a step aside first,
+        // then clear of it
+        let mine: Vec<usize> = pc.iter().map(|m| m.0).collect();
+        let tol = w.s.coax_tol;
+        let on_axle = pc.iter().any(|&(_, x, y)| w.cogs.iter().enumerate().any(|(o, c)| !mine.contains(&o) && (c.x - x).hypot(c.y - y) <= tol));
+        let (ex, ey) = if on_axle { w.clear_shift(&pc, step, step, None) } else { w.clear_shift(&pc, 0.0, 0.0, None) };
         if ex != 0.0 || ey != 0.0 {
             for s in &pasted {
                 match *s {

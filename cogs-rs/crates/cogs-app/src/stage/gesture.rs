@@ -213,10 +213,22 @@ impl Stage {
                 }
             }
         }
-        // a finger on a deck's face scratches it, whatever the other fingers are doing: one hand per deck
-        if self.grip.is_none() && self.pinch.is_none() && !self.carrying && self.stylus_at(w, s).is_none() {
-            if let Some(c) = self.deck_face(w, s) {
+        // the selected deck's knob is its one handle on the record: held, it brakes it; taken round, it scratches
+        if self.pinch.is_none() && !self.carrying {
+            if let Some(c) = self.deck_knob(w, s) {
                 self.hand_down(w, id, c, s);
+                return;
+            }
+        }
+        // a further finger on another deck, while other fingers are busy: it carries that deck, each its own
+        if touch && self.pinch.is_none() && !self.carrying && (self.gesture.is_some() || self.grip.is_some() || !self.drags.is_empty()) {
+            if let Some(c) = self.deck_free_at(w, s) {
+                let p0 = self.to_world(w, s);
+                let start: Vec<(u32, f64, f64)> = self.move_set(w, c).into_iter().map(|o| (w.cogs[o].id, w.cogs[o].x, w.cogs[o].y)).collect();
+                let ix: Vec<usize> = start.iter().filter_map(|m| w.cog_ix(m.0)).collect();
+                let stuck = ix.iter().any(|&o| w.clashes(o, &ix));
+                self.drags.insert(id, DeckDrag { c, p0, start, last: if stuck { None } else { Some((0.0, 0.0)) }, moved: false, s0: s });
+                self.buzz(6);
                 return;
             }
         }
@@ -250,6 +262,11 @@ impl Stage {
     fn moved(&mut self, w: &mut World, id: u64, s: (f64, f64)) {
         if self.hands.contains_key(&id) {
             self.hand_move(w, id, s);
+            return;
+        }
+        if let Some(mut d) = self.drags.remove(&id) {
+            self.drag_move(w, &mut d, s);
+            self.drags.insert(id, d);
             return;
         }
         let Some(f) = self.fingers.get_mut(&id) else { return };
@@ -301,6 +318,12 @@ impl Stage {
         if self.hands.contains_key(&id) {
             self.hand_up(id);
             self.changed(w, false);
+            return;
+        }
+        if let Some(d) = self.drags.remove(&id) {
+            if d.moved {
+                self.changed(w, true);
+            }
             return;
         }
         if self.fingers.remove(&id).is_none() {
@@ -382,11 +405,37 @@ impl Stage {
         self.carrying = false;
         self.carry_ghost = None;
         self.band = None;
-        if let Some((c, _)) = self.knob.take() {
+        // (a hand on a deck's knob keeps it: that finger is not this gesture's)
+        if let Some((c, _)) = self.knob {
             if !self.hands.values().any(|h| h.c == c) {
+                self.knob = None;
                 self.let_go(c);
             }
         }
+    }
+    /// A further finger's deck carried to s: as `Gesture::Cog` moves one, without the bin (that is the first
+    /// finger's).
+    fn drag_move(&mut self, w: &mut World, d: &mut DeckDrag, s: (f64, f64)) {
+        if !d.moved && dist(s, d.s0) < 8.0 {
+            return;
+        }
+        d.moved = true;
+        let q = self.to_world(w, s);
+        let ms: Vec<(usize, f64, f64)> = d.start.iter().filter_map(|c| w.cog_ix(c.0).map(|i| (i, c.1, c.2))).collect();
+        let r = w.clear_shift(&ms, q.0 - d.p0.0, q.1 - d.p0.1, d.last);
+        d.last = Some(r);
+        let stack: Vec<usize> = ms.iter().map(|m| m.0).collect();
+        if let Some(ci) = w.cog_ix(d.c) {
+            w.snap_clear(ci, &stack);
+        }
+        w.solve();
+    }
+    /// What moves with cog ci: the cogs on its axle; a deck leaves other decks there behind (a deck pasted onto
+    /// another comes off it, the top one first).
+    pub(super) fn move_set(&self, w: &World, c: u32) -> Vec<usize> {
+        let Some(ci) = w.cog_ix(c) else { return Vec::new() };
+        let deck = w.cogs[ci].is_deck();
+        w.stack_at(w.cogs[ci].x, w.cogs[ci].y).filter(|&o| o == ci || !(deck && w.cogs[o].is_deck())).collect()
     }
     fn pinch_now(&self) -> ((f64, f64), f64) {
         let mut it = self.fingers.values();
@@ -615,8 +664,7 @@ impl Stage {
         }
     }
     fn cog_gesture(&mut self, w: &World, id: u32, p0: (f64, f64)) -> Gesture {
-        let c = w.cog(id).unwrap();
-        let stack: Vec<usize> = w.stack_at(c.x, c.y).collect();
+        let stack = self.move_set(w, id);
         let stuck = stack.iter().any(|&o| w.clashes(o, &stack));
         Gesture::Cog { id, p0, start: stack.iter().map(|&o| (w.cogs[o].id, w.cogs[o].x, w.cogs[o].y)).collect(), last: if stuck { None } else { Some((0.0, 0.0)) } }
     }
@@ -1828,7 +1876,7 @@ impl Stage {
                 if fills(c.radius()) {
                     return None;
                 }
-                let stack: Vec<usize> = w.stack_at(c.x, c.y).collect();
+                let stack = self.move_set(w, *id);
                 let stuck = stack.iter().any(|&o| w.clashes(o, &stack));
                 let ci = w.cog_ix(*id)?;
                 Some(Grip::Cog {
@@ -2127,6 +2175,7 @@ impl Stage {
     pub(super) fn to_start(&mut self, w: &mut World) {
         self.spins.clear();
         self.hands.clear();
+        self.drags.clear();
         w.to_start();
         self.out.push(StageOut::Paused { paused: true, from_start: false });
         self.changed(w, false);

@@ -690,8 +690,9 @@ impl Stage {
             if add { if let Some(k) = d.add_stylus() { say = Some(format!("Stylus {} · on at {:.0}°", k + 1, d.styluses[k] * 180.0 / std::f64::consts::PI)); self.buzz(4) } }
             ui.add_space(2.0);
         }
-        // the nudges, under the close-up, as its handles move: IN moves the start (the end stays), OUT the end (the
-        // start stays), MOVE the whole loop; |< >| to the transient before or after
+        // the nudges, under the close-up, as its handles move: the handle last taken there (the start, the end, or
+        // the loop's body) is the one nudged; |< >| to the transient before or after. First in the row, the pitch a
+        // semitone down or up: the knob's fine steps, at hand
         {
             let hi_s = if secs > 0.0 { secs } else { 1e6 };
             let what = self.deck_end.min(2);
@@ -704,7 +705,17 @@ impl Stage {
             let mut go = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(k) = seg3(ui, ["IN", "MOVE", "OUT"], [0, 2, 1].iter().position(|x| *x == what).unwrap_or(0)) { self.deck_end = [0u8, 2, 1][k]; self.buzz(3) }
+                let semis = d.oct * 12.0 + d.semi;
+                let mut step = 0.0;
+                if repeat_btn(ui, "−1 st", vec2(64.0, 36.0), semis > -36.0).is_some() { step = -1.0 }
+                if repeat_btn(ui, "+1 st", vec2(64.0, 36.0), semis < 36.0).is_some() { step = 1.0 }
+                if step != 0.0 {
+                    let s = (semis + step).clamp(-36.0, 36.0);
+                    d.oct = (s / 12.0).trunc();
+                    d.semi = s - d.oct * 12.0;
+                    self.buzz(3);
+                }
+                ui.add_space(4.0);
                 let vw = 78.0;
                 let bw = ((ui.available_width() - vw - 4.0 * 4.0) / 4.0).floor().max(30.0);
                 let ons = pk.as_ref().filter(|p| !p.onsets.is_empty());
@@ -981,24 +992,6 @@ fn triplet(n: f64) -> bool { (n as u32) % 3 == 0 }
 /// How near (points) a transient must be for snapping to take it.
 const SNAP_PT: f32 = 14.0;
 
-/// Three segments, one chosen: Some(the one tapped) when another is.
-fn seg3(ui: &mut egui::Ui, names: [&str; 3], on: usize) -> Option<usize> {
-    let (r, resp) = ui.allocate_exact_size(vec2(132.0, 36.0), egui::Sense::click());
-    let p = ui.painter();
-    p.rect_filled(r, 8.0, pal().raise);
-    let w = r.width() / 3.0;
-    let mut out = None;
-    for (i, t) in names.iter().enumerate() {
-        let h = Rect::from_min_size(pos2(r.left() + i as f32 * w, r.top()), vec2(w, r.height()));
-        if i == on {
-            p.rect_filled(h.shrink(1.5), 7.0, alpha(pal().accent, 0.18));
-            p.rect_stroke(h.shrink(1.5), 7.0, Stroke::new(1.5, pal().accent), egui::StrokeKind::Inside);
-        }
-        p.text(h.center(), Align2::CENTER_CENTER, *t, FontId::proportional(11.0), if i == on { pal().accent } else { pal().caption });
-        if resp.clicked() && i != on && resp.interact_pointer_pos().map_or(false, |q| h.contains(q)) { out = Some(i) }
-    }
-    out
-}
 /// A button that steps on the press and, held, repeats: a step a frame-ish after a moment, ten at a time after a
 /// second. Some(how many steps) when it steps.
 fn repeat_btn(ui: &mut egui::Ui, label: &str, size: egui::Vec2, enabled: bool) -> Option<f64> {

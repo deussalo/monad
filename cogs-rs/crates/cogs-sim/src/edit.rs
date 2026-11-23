@@ -54,7 +54,8 @@ impl World {
                 None => Some(i),
                 Some(b) => {
                     let o = &self.cogs[b];
-                    if c.layer > o.layer || (c.layer == o.layer && c.n < o.n) { Some(i) } else { Some(b) }
+                    // the same size on the same layer: the later one, drawn over it
+                    if c.layer > o.layer || (c.layer == o.layer && c.n <= o.n) { Some(i) } else { Some(b) }
                 }
             };
         }

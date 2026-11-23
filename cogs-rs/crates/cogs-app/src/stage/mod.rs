@@ -194,10 +194,15 @@ struct GripState {
     hinted: bool,
 }
 
-/// A finger scratching a deck: which, the finger's last angle about the hub, how far it has turned, and the record's
-/// angle when it took hold.
+/// A finger on a deck's knob: which deck, the finger's last angle about the hub, how far it has turned, and the
+/// record's angle when it took hold. `brake`: the finger has only pressed (not yet left `s0`): the record slows under
+/// it as under a hand resting on the slipmat; once it moves the record goes where the finger takes it (a scratch).
 #[derive(Clone, Copy, Debug)]
-struct Hand { c: u32, at: f64, acc: f64, th0: f64, t0: f64, far: f64 }
+struct Hand { c: u32, at: f64, acc: f64, th0: f64, brake: bool, s0: (f64, f64) }
+
+/// A further finger on another deck while a gesture is under way: that deck carried on its own, as `Gesture::Cog`
+/// carries one (clear of the others, snapped into mesh), so each finger moves its own deck.
+struct DeckDrag { c: u32, p0: (f64, f64), start: Vec<(u32, f64, f64)>, last: Option<(f64, f64)>, moved: bool, s0: (f64, f64) }
 
 /// The speed knob being scrubbed: a hand on a turntable, sprung toward the drag's speed.
 struct Spin {
@@ -207,6 +212,8 @@ struct Spin {
     rpm: f64,
     v: f64,
     samples: Vec<(f64, f64)>,
+    /// a deck under a resting finger: braked to a stop (DECK_BRAKE), not sprung toward the finger's speed
+    brake: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -241,12 +248,12 @@ pub struct Stage {
     grip: Option<GripState>,
     /// Every plate under a hand or springing back from one: the speed knob's, and each scratched deck's.
     spins: Vec<Spin>,
-    /// Fingers on decks, scratching: each its own, beside whatever else the other fingers do.
+    /// Fingers on decks' knobs, braking or scratching: each its own, beside whatever else the other fingers do.
     hands: BTreeMap<u64, Hand>,
+    /// Further fingers each carrying a deck of its own.
+    drags: BTreeMap<u64, DeckDrag>,
     /// Decks a finger has just let go of, and where: the audio hears the lift at the next frame.
     lifted: Vec<(u32, f64)>,
-    /// Any deck scratches at a drag (not only a selected one); a selected one's label moves it.
-    pub scratch_any: bool,
     /// The knob being turned: its cog and angle on screen.
     knob: Option<(u32, f64)>,
     /// A motor's speed dial is up.
@@ -381,7 +388,7 @@ impl Stage {
             theme_next: None,
             app: Default::default(),
             sel: None, group: Vec::new(), room: false, armed: None, marquee: None, fly: None, fingers: BTreeMap::new(), gesture: None,
-            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), lifted: Vec::new(), scratch_any: true, knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
+            pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), drags: BTreeMap::new(), lifted: Vec::new(), knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, bin_hot: false, bin_live: false, bin_a: 0.0, bin_k: 0.0, bin_t: 0.0, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
@@ -894,23 +901,29 @@ impl Stage {
             let dt = (t - p.t).clamp(0.0, 0.1);
             p.t = t;
             let goal = if p.held { drag_rpm(p, t) } else { set_rpm(w, ci) };
-            let w0 = if p.held { SPIN_HOLD } else { SPIN_FREE };
-            if deck && !p.held {
-                // a record let go: the slipmat's friction is a steady pull, so it catches its platter in a straight
-                // ramp (DECK_CATCH from a standstill to the platter's speed), not a spring's ease
-                let a = goal.abs().max(10.0) / DECK_CATCH * dt;
-                p.rpm += (goal - p.rpm).clamp(-a, a);
+            let (w0, damp) = match (deck, p.held) {
+                (true, false) => (DECK_SPRING, DECK_DAMP),
+                (_, true) => (SPIN_HOLD, SPIN_DAMP),
+                _ => (SPIN_FREE, SPIN_DAMP),
+            };
+            if deck && p.held && p.brake {
+                // a finger resting on a record: friction, a steady pull to a stop. A record at its platter's speed
+                // stops in DECK_BRAKE; a light tap only slows it
+                let a = set_rpm(w, ci).abs().max(p.rpm.abs()).max(10.0) / DECK_BRAKE * dt;
+                p.rpm -= p.rpm.clamp(-a, a);
                 p.v = 0.0;
             } else {
+                // a record let go comes back to its platter's speed as on elastic, in about half a second
                 let n = (dt * 240.0).ceil().max(1.0) as usize;
                 let h = dt / n as f64;
                 for _ in 0..n {
-                    p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * SPIN_DAMP * w0 * p.v) * h;
+                    p.v += (w0 * w0 * (goal - p.rpm) - 2.0 * damp * w0 * p.v) * h;
                     p.rpm += p.v * h;
                 }
             }
-            // a finger at rest on a record holds it still (a phone sends no moves for a finger that stops)
-            if p.held && deck && p.samples.last().map_or(true, |s| t - s.0 > 0.03) { p.rpm = 0.0; p.v = 0.0 }
+            // a finger scratching a record that stops there holds it still (a phone sends no moves for a finger
+            // that stops)
+            if p.held && deck && !p.brake && p.samples.last().map_or(true, |s| t - s.0 > 0.03) { p.rpm = 0.0; p.v = 0.0 }
             let done = !p.held && (p.rpm - goal).abs() < 0.01 * goal.abs().max(1.0) && p.v.abs() < 0.5;
             if deck {
                 w.deck_hand(ci, if done { None } else { Some(p.rpm) });
@@ -937,7 +950,7 @@ impl Stage {
         let was = self.spins.iter().position(|p| p.c == c).map(|i| self.spins.swap_remove(i));
         let rpm = was.as_ref().map(|p| p.rpm).unwrap_or(if w.cogs[ci].jam { 0.0 } else { w.rpm(ci) });
         let v = was.as_ref().map(|p| p.v).unwrap_or(0.0);
-        self.spins.push(Spin { c, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)] });
+        self.spins.push(Spin { c, held: true, t: self.now, rpm, v, samples: vec![(self.now, 0.0)], brake: false });
     }
     /// The finger's travel round plate c, for its speed.
     fn spin_sample(&mut self, c: u32, acc: f64) {
@@ -953,6 +966,11 @@ impl Stage {
         let now = self.now;
         if let Some(p) = self.spin_mut(c) {
             p.held = false;
+            // a brake let go: the record springs back from the speed it had slowed to
+            if std::mem::take(&mut p.brake) {
+                p.v = 0.0;
+                return;
+            }
             // thrown as fast as the finger went over its last few ms (still: dropped at rest)
             let (te, ae) = *p.samples.last().unwrap();
             if now - te > 0.03 { p.rpm = 0.0 } else if let Some(&(t0, a0)) = p.samples.iter().rev().find(|s| te - s.0 >= 0.025) {
@@ -962,30 +980,30 @@ impl Stage {
         }
     }
 
-    // ---------- scratching: fingers on decks ----------
-    /// The deck whose face is under s, if a press there scratches it.
-    fn deck_face(&self, w: &World, s: (f64, f64)) -> Option<u32> {
+    // ---------- scratching: a finger on a deck's knob ----------
+    /// The deck whose knob is under s: the selected deck's (shown once it is tapped). Its face is a part like any
+    /// other's: a drag there moves it, two fingers size it.
+    fn deck_knob(&self, w: &World, s: (f64, f64)) -> Option<u32> {
+        let c = self.knob_cog(w)?;
+        if !w.cog(c)?.is_deck() || self.hands.values().any(|h| h.c == c) || self.hands.len() >= MAX_HANDS { return None }
+        let (k, _) = self.knob_at(w, c, -std::f64::consts::FRAC_PI_2);
+        (dist(s, k) <= KNOB_R + 12.0).then_some(c)
+    }
+    /// The deck under s for a further finger to carry: a deck no other finger has, its face, clear of its styluses.
+    pub(super) fn deck_free_at(&self, w: &World, s: (f64, f64)) -> Option<u32> {
+        if self.stylus_at(w, s).is_some() { return None }
         let p = self.to_world(w, s);
-        let ci = w.pick_cog(p.0, p.1, true, 0.0)?;
-        let c = &w.cogs[ci];
-        if !c.is_deck() || self.hands.values().any(|h| h.c == c.id) { return None }
-        // a reader lying over it is the reader's to take (it has nothing to do with the record)
-        if w.readers.iter().any(|r| seg_dist(p, r.x1, r.y1, r.x2, r.y2) * w.s.zoom <= 14.0) { return None }
-        // past this many hands at once a finger does what it would elsewhere
-        if self.hands.len() >= MAX_HANDS { return None }
-        let rs = c.radius() * w.s.zoom;
-        let cd = dist(self.to_screen(w, c.x, c.y), s);
-        // unselected, a drag anywhere on a deck turns it (a tap selects it); selected, it is a part like any other: a
-        // drag anywhere on it moves it
-        let sel = self.is_sel(Sel::Cog(c.id)) || self.group.contains(&Sel::Cog(c.id));
-        if cd > rs || sel { return None }
-        // the selected plate's speed knob is the knob's
-        if self.knob_cog(w) == Some(c.id) {
-            let (k, _) = self.knob_at(w, c.id, -std::f64::consts::FRAC_PI_2);
-            if dist(s, k) < 26.0 { return None }
+        let c = w.cogs[w.pick_cog(p.0, p.1, true, 0.0)?].id;
+        if !w.cog(c)?.is_deck() || self.hands.values().any(|h| h.c == c) || self.drags.values().any(|d| d.start.iter().any(|m| m.0 == c)) { return None }
+        let busy = |g: &Gesture| match g {
+            Gesture::Cog { start, .. } => start.iter().any(|m| m.0 == c),
+            g => g.owner() == Some(Sel::Cog(c)),
+        };
+        if self.gesture.as_ref().map_or(false, |a| busy(&a.g)) { return None }
+        if let Some(GripState { hand: Grip::Cog { start, .. }, .. }) = &self.grip {
+            if start.iter().any(|m| m.0 == c) { return None }
         }
-        if !self.scratch_any { return None }
-        Some(c.id)
+        Some(c)
     }
     /// Each frame, every finger on a deck: the record where the finger has it (drawn), and that place to the audio,
     /// which plays the finger's path through these points; and each just lifted, let go there.
@@ -993,7 +1011,7 @@ impl Stage {
         for (c, a) in std::mem::take(&mut self.lifted) {
             if let Some(ci) = w.cog_ix(c) { w.deck_touch(ci, a, true) }
         }
-        for h in self.hands.values() {
+        for h in self.hands.values().filter(|h| !h.brake) {
             let Some(ci) = w.cog_ix(h.c) else { continue };
             let a = h.th0 + h.acc;
             w.set_phase(ci, cogs_sim::wrap(a));
@@ -1005,32 +1023,47 @@ impl Stage {
         let k = { let cg = &w.cogs[ci]; self.to_screen(w, cg.x, cg.y) };
         let at = (s.1 - k.1).atan2(s.0 - k.0);
         self.hold_spin(w, c);
-        self.hands.insert(id, Hand { c, at, acc: 0.0, th0: w.render_th(ci), t0: self.now, far: 0.0 });
+        if let Some(p) = self.spin_mut(c) { p.brake = true }
+        self.hands.insert(id, Hand { c, at, acc: 0.0, th0: w.render_th(ci), brake: true, s0: s });
+        self.knob = Some((c, at));
         self.buzz(6);
     }
     fn hand_move(&mut self, w: &mut World, id: u64, s: (f64, f64)) {
-        let Some(h) = self.hands.get_mut(&id) else { return };
+        let Some(h) = self.hands.get(&id) else { return };
         let Some(ci) = w.cog_ix(h.c) else { return };
         let k = { let cg = &w.cogs[ci]; (cg.x, cg.y) };
         let k = self.to_screen(w, k.0, k.1);
+        let th = w.render_th(ci);
+        let now = self.now;
         let h = self.hands.get_mut(&id).unwrap();
         let a = (s.1 - k.1).atan2(s.0 - k.0);
         h.acc += wrap_pi(a - h.at);
         h.at = a;
-        h.far = h.far.max(h.acc.abs());
+        if h.brake {
+            if dist(s, h.s0) < 6.0 { return }
+            // the finger sets off: from here the record is where the finger has it, from where the brake left it
+            h.brake = false;
+            h.th0 = th - h.acc;
+        }
         let (c, acc, th0) = (h.c, h.acc, h.th0);
+        self.knob = Some((c, a));
+        if let Some(p) = self.spin_mut(c) {
+            if p.brake {
+                p.brake = false;
+                p.samples = vec![(now, acc)];
+            }
+        }
         self.spin_sample(c, acc);
         // the record is where the finger has it, not only as fast
         w.set_phase(ci, cogs_sim::wrap(th0 + acc));
     }
-    /// A finger off a deck: the record springs back to its train's speed. A tap (hardly turned, quickly) selects it.
+    /// A finger off a deck's knob: the record springs back to its train's speed.
     fn hand_up(&mut self, id: u64) {
         if let Some(h) = self.hands.remove(&id) {
             self.let_go(h.c);
-            self.lifted.push((h.c, h.th0 + h.acc));
-            if h.far < 0.05 && self.now - h.t0 < 0.35 {
-                self.select(Some(Sel::Cog(h.c)));
-            }
+            // a brake alone never told the audio of a finger: there is no touch to lift
+            if !h.brake { self.lifted.push((h.c, h.th0 + h.acc)) }
+            if self.knob.map_or(false, |k| k.0 == h.c) { self.knob = None }
         }
     }
 
@@ -1352,8 +1385,12 @@ pub(crate) fn detent(w: &World, rpm: f64) -> f64 {
     let d = ds.iter().copied().fold(ds[0], |b, d| if (d / a).ln().abs() < (b / a).ln().abs() { d } else { b });
     if (d / a).ln().abs() < 1.06f64.ln() { rpm.signum() * d } else { rpm }
 }
-/// A record let go catches its platter in this long from a standstill (seconds): felt on a direct drive, by ear.
-const DECK_CATCH: f64 = 0.15;
+/// A finger resting on a record's knob stops a record at its platter's speed in this long (seconds).
+const DECK_BRAKE: f64 = 0.6;
+/// A record let go springs back to its platter's speed: this stiffness and damping settle it in about half a second,
+/// with the slightest give past it (elastic, not a ramp).
+const DECK_SPRING: f64 = 9.0;
+const DECK_DAMP: f64 = 0.85;
 fn set_rpm(w: &World, c: usize) -> f64 {
     let cg = &w.cogs[c];
     match cg.driver {

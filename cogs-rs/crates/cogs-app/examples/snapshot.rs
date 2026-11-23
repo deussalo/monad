@@ -4,6 +4,9 @@
 //! cargo run -p cogs-app --example snapshot -- [--world PATH] [--out PNG] [--size 1080x2340] [--ppp 3] [--t SECS]
 //!   [--zoom Z --view X,Y] [--sel cog:2] [--paused] [--deck [--styluses N]] [--theme NAME] [--open panel|notes] [--editor TAB] [--pads] [--do "tap 100,200" --do "drag 100,200 300,400" ...]
 //! Points in --do are in stage points (pixels / ppp). Each --do runs over a few frames before the snapshot.
+//!   --decks: every disc a deck (no sheet open); --dup ID: a copy of cog ID square on it (a paste gone wrong);
+//!   --watch ID: cog ID's speed and place each frame. Ops besides tap/drag/hold/pinch: "press X,Y FRAMES" (a finger
+//!   resting there that long), "drag2 AX,AY BX,BY CX,CY DX,DY" (two fingers at once, A to B and C to D).
 
 use cogs::stage::{Sel, Stage, StageIo};
 use egui::{pos2, vec2, Event, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, ViewportId};
@@ -75,6 +78,28 @@ fn main() {
         text = j.to_string();
         deck_id = Some(on);
     }
+    if args.iter().any(|a| a == "--decks") || arg(&args, "--dup").is_some() {
+        let mut j: serde_json::Value = serde_json::from_str(&text).expect("world json");
+        if args.iter().any(|a| a == "--decks") {
+            let mut ons = Vec::new();
+            for c in j["cogs"].as_array_mut().unwrap() { if c["track"].is_object() {
+                c["track"]["dots"] = serde_json::json!([]);
+                c["track"]["deck"] = cogs_sim::Deck::default().to_json();
+                ons.push(c["id"].clone());
+            } }
+            j["readers"].as_array_mut().unwrap().retain(|r| !ons.contains(&r["on"]));
+        }
+        if let Some(id) = arg(&args, "--dup").map(|s| s.parse::<u64>().unwrap()) {
+            let top = j["cogs"].as_array().unwrap().iter().filter_map(|c| c["id"].as_u64()).max().unwrap_or(0).max(j["next"].as_u64().unwrap_or(0));
+            let mut c = j["cogs"].as_array().unwrap().iter().find(|c| c["id"].as_u64() == Some(id)).expect("--dup id").clone();
+            c["id"] = serde_json::json!(top + 1);
+            eprintln!("dup: cog {} square on cog {id}", top + 1);
+            j["cogs"].as_array_mut().unwrap().push(c);
+            j["next"] = serde_json::json!(top + 2);
+        }
+        text = j.to_string();
+    }
+    let watch: Option<u32> = arg(&args, "--watch").map(|s| s.parse().unwrap());
     let mut w = cogs_sim::World::from_str(&text).expect("load");
     w.set_paused(false);
     let mut t = 0.0;
@@ -201,6 +226,28 @@ fn main() {
                 }
                 frames.extend(std::iter::repeat_with(Vec::new).take(5));
             }
+            "press" => {
+                let (x, y) = pair(parts.next().unwrap());
+                let n: usize = parts.next().unwrap().parse().unwrap();
+                frames.push(vec![touch(1, TouchPhase::Start, x, y)]);
+                frames.extend(std::iter::repeat_with(Vec::new).take(n));
+                frames.push(vec![touch(1, TouchPhase::End, x, y)]);
+                frames.extend(std::iter::repeat_with(Vec::new).take(5));
+            }
+            "drag2" => {
+                let (ax, ay) = pair(parts.next().unwrap());
+                let (bx, by) = pair(parts.next().unwrap());
+                let (cx, cy) = pair(parts.next().unwrap());
+                let (dx, dy) = pair(parts.next().unwrap());
+                frames.push(vec![touch(1, TouchPhase::Start, ax, ay)]);
+                frames.push(vec![touch(2, TouchPhase::Start, cx, cy)]);
+                for k in 1..=20 {
+                    let f = k as f32 / 20.0;
+                    frames.push(vec![touch(1, TouchPhase::Move, ax + (bx - ax) * f, ay + (by - ay) * f), touch(2, TouchPhase::Move, cx + (dx - cx) * f, cy + (dy - cy) * f)]);
+                }
+                frames.push(vec![touch(1, TouchPhase::End, bx, by), touch(2, TouchPhase::End, dx, dy)]);
+                frames.extend(std::iter::repeat_with(Vec::new).take(5));
+            }
             "pinch" => {
                 // pinch CX,CY D0 D1: two fingers about a centre spread from d0 to d1
                 let (cx, cy) = pair(parts.next().unwrap());
@@ -317,6 +364,10 @@ fn main() {
         });
         for o in outs {
             eprintln!("frame {k}: {o:?}");
+        }
+        if let Some(ci) = watch.and_then(|id| w.cog_ix(id)) {
+            let c = &w.cogs[ci];
+            eprintln!("watch {k}: rpm {:+.2} at {:.1},{:.1}", c.w * 60.0 / std::f64::consts::TAU, c.x, c.y);
         }
         // paint every frame: it keeps the textures (fonts, icons) current, and the last one is read back
         let _ = (k, n);
