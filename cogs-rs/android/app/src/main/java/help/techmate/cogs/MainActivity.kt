@@ -103,7 +103,7 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
     /** Called from Rust: pick a .cogs.json to open; its text goes back through Native.fileText. */
     @Suppress("unused")
     fun openFile() = runOnUiThread {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        val i = allRoots(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"))
         try { startActivityForResult(i, 10) } catch (e: Exception) { Native.fileText(null, "no file picker: ${e.message}") }
     }
 
@@ -175,10 +175,28 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
     private val sampleIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val audioExt = Regex(".*\\.(wav|wave|mp3|ogg|oga|flac|opus|m4a|mp4|aac|aif|aiff|caf|webm|mka|3gp|amr)$", RegexOption.IGNORE_CASE)
 
-    /** Called from Rust: choose the samples folder. */
+    /** The system picker with every root in its drawer: the phone's own storage and an SD card too (many pickers
+     *  hide them until "show internal storage" is turned on in their menu; these extras turn it on). */
+    private fun allRoots(i: Intent): Intent = i.putExtra("android.content.extra.SHOW_ADVANCED", true)
+        .putExtra("android.provider.extra.SHOW_ADVANCED", true).putExtra("android.content.extra.FANCY", true)
+        .putExtra("android.content.extra.SHOW_FILESIZE", true)
+
+    /** Called from Rust: choose the samples folder. It opens where the last one was; with none yet and an SD card in,
+     *  on the card (the drawer reaches the phone's own storage). A card's top level can't be chosen on Android 11 and
+     *  later (the picker greys out its button): a folder on it can. */
     @Suppress("unused")
     fun pickSampleFolder() = runOnUiThread {
-        try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 13) } catch (e: Exception) { toast("no folder picker: ${e.message}") }
+        var i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        val last = prefs.getString("samples", null)
+        if (last != null) {
+            runCatching { i.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.net.Uri.parse(last)) }
+        } else if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                val sm = getSystemService(android.os.storage.StorageManager::class.java)
+                sm.storageVolumes.firstOrNull { it.isRemovable && it.state == android.os.Environment.MEDIA_MOUNTED }?.let { i = it.createOpenDocumentTreeIntent() }
+            }
+        }
+        try { startActivityForResult(allRoots(i), 13) } catch (e: Exception) { toast("no folder picker: ${e.message}") }
     }
     /** Called from Rust at launch: list the samples folder (Native.sampleList). */
     @Suppress("unused")
