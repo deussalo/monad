@@ -268,6 +268,21 @@ impl Stage {
         let mut structural = false;
         let t = pal();
         self.panel_top(ui, w);
+        if self.panel_part && self.sel.is_some() {
+            // opened from the part's bezel: its settings alone
+            let title = self.sel_title(w);
+            card(ui, &title, |ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - LABEL_W - 8.0 - VALUE_W - 8.0).max(90.0);
+                let (c, s) = self.inspector(ui, w);
+                changed |= c;
+                structural |= s;
+            });
+            ui.add_space(48.0);
+            if changed || structural {
+                self.changed(w, structural);
+            }
+            return;
+        }
         self.theme_card(ui);
         self.worlds_card(ui);
         self.sound_card(ui, w, extra);

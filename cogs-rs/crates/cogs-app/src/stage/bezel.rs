@@ -1045,7 +1045,7 @@ impl Stage {
             // a disc behind the ring, so it reads over the machine
             p.circle_filled(self.scr((b.cx, b.cy)), (r + b.bw + 1.0) as f32, alpha(pal().bg, 0.92 * ea));
             // the hub: a button to the part's full settings (its notes, patch, shape or sample), where it has them
-            let edit = self.editor_mode(w);
+            let edit = Some(self.editor_mode(w).unwrap_or("panel"));
             let hub_r = (r - b.bw - 3.0).max(8.0) as f32;
             let pressed = matches!(&self.gesture, Some(Active { g: super::gesture::Gesture::Hub, .. }));
             if edit.is_some() {
@@ -1055,7 +1055,7 @@ impl Stage {
             if let Some((who, what)) = &b.hub {
                 let dy = if edit.is_some() { 6.0 } else { 0.0 };
                 if let Some(m) = edit {
-                    let icon = if m == "notes" { "Piano" } else { "MixerVertical" };
+                    let icon = match m { "notes" => "Piano", "panel" => "MixerHorizontal", _ => "MixerVertical" };
                     self.icons.paint(p, icon, false, Rect::from_center_size(self.scr((b.cx, b.cy - 15.0)), vec2(14.0, 14.0)), alpha(pal().hot, ea));
                 }
                 p.text(self.scr((b.cx, b.cy - 7.0 + dy)), Align2::CENTER_CENTER, who, FontId::proportional(11.0), alpha(pal().dim, ea));

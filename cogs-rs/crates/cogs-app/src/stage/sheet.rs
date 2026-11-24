@@ -157,10 +157,16 @@ impl Stage {
         }
     }
     pub fn toggle_panel(&mut self) {
+        self.panel_part = false;
         self.sheet = match &self.sheet {
             Some(s) if s.kind == SheetKind::Panel => None,
             _ => Some(Sheet { kind: SheetKind::Panel, min: false, tall: false, drag: None }),
         };
+    }
+    /// The panel with only the selected part's settings (a bezel's middle, for a part with no editor of its own).
+    pub(super) fn open_part_panel(&mut self) {
+        self.panel_part = true;
+        self.sheet = Some(Sheet { kind: SheetKind::Panel, min: false, tall: false, drag: None });
     }
     pub fn close_sheet(&mut self) {
         self.sheet = None;

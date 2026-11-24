@@ -1281,7 +1281,9 @@ impl Stage {
                 if self.editor_mode(w).is_some() {
                     self.press(w, Btn::Edit)
                 } else {
-                    self.select(None)
+                    // no editor of its own: its settings in the panel
+                    self.buzz(10);
+                    self.open_part_panel()
                 }
             }
             Gesture::Marquee { .. } => {
