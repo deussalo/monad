@@ -1,13 +1,19 @@
 //! The stage's background glow: every sounding part breathes a cloud of light into the ground behind the machine,
 //! shaped and coloured by its own spectrum (a plain analyser per part, cogs_dsp::tap).
 //!
-//! How it is drawn (cheap: the state at a quarter of the screen's resolution, under everything else on the stage):
+//! The light lives on the machine, not on the screen: its state is kept over a field of the world (the machine's
+//! extent and a margin round it, at a fixed density whatever the camera does), so a zoom or a pan never crops it and
+//! parts off screen keep breathing. Each frame the field is drawn onto the screen through the camera.
+//!
+//! How it is drawn (cheap: the state about as fine as a quarter of the screen's resolution, under everything else):
 //! 1. **Emit + trail** (one pass, ping-ponged, RGBA16F): a ripple tank (r height, g velocity: hits launch rings at
-//!    each part's rim, held tones keep them breathing, parts damp them inside, the screen's edge absorbs), a metaball
+//!    each part's rim, held tones keep them breathing, parts damp them inside, the field's edge absorbs), a metaball
 //!    potential (b: each part's blob, merging with its neighbours) and which palette colour a place is lit with (a,
 //!    from each part's spectrum, mids and highs lifted).
 //! 2. **Blur**: a separable gaussian.
-//! 3. **Composite**, at full resolution: the waves lit at their crests, the merged blobs' neon contour, and each
+//! 3. **To the screen**: the field's light and trail read through the camera (a smooth cubic, so zoomed in past the
+//!    field's own pixels the light stays smooth), into buffers at a quarter of the screen's resolution.
+//! 4. **Composite**, at full resolution: the waves lit at their crests, the merged blobs' neon contour, and each
 //!    part's analyser drawn fresh as a sharp radial trace round its rim; tone-mapped by the peak channel, added over
 //!    the ground. Colours come only from the theme's three (`low`, `mid`, `high`; two when mid = high).
 //!
@@ -153,6 +159,9 @@ pub struct GlowLayer {
     seq: u32,
     last_t: Option<f64>,
     gl: Arc<Mutex<Option<GlowGl>>>,
+    /// The stretch of the world the light is kept over (x0, y0, x1, y1, world units): the machine and a margin. It
+    /// follows the machine (grown when a part leaves it, shrunk when it is far too big), never the camera.
+    field: Option<[f64; 4]>,
     shaders: Arc<Shaders>,
     /// Why the glow is not drawing (a shader that would not compile, no framebuffer), once it has tried.
     pub error: Arc<Mutex<Option<String>>>,
@@ -160,7 +169,7 @@ pub struct GlowLayer {
 impl Default for GlowLayer { fn default() -> Self { GlowLayer::new() } }
 
 impl GlowLayer {
-    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), follow_theme: true, delay: 0., held: Default::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
+    pub fn new() -> Self { GlowLayer { params: GlowParams::default(), follow_theme: true, delay: 0., held: Default::default(), smooth: HashMap::new(), seq: u32::MAX, last_t: None, gl: Arc::new(Mutex::new(None)), field: None, shaders: Arc::new(Shaders::default()), error: Arc::new(Mutex::new(None)) } }
     pub fn shaders(&self) -> &Shaders { &self.shaders }
     /// New shaders: compiled on the next paint.
     pub fn set_shaders(&mut self, s: Shaders) { self.shaders = Arc::new(s) }
@@ -222,6 +231,22 @@ impl GlowLayer {
         None
     }
 
+    /// The field for this frame: the machine with a margin, kept while the machine stays well inside it and it is not
+    /// far bigger than needed (so it seldom changes: each change carries the light over). No machine: what is shown.
+    fn field_for(&mut self, w: &World, rect: egui::Rect, s: f64, ox: f64, oy: f64) -> [f64; 4] {
+        let Some((cx, cy, bw, bh)) = super::bounds(w) else {
+            let f = [(rect.left() as f64 - ox) / s, (rect.top() as f64 - oy) / s, (rect.right() as f64 - ox) / s, (rect.bottom() as f64 - oy) / s];
+            return *self.field.get_or_insert(f);
+        };
+        let span = bw.max(bh);
+        let around = |m: f64| [cx - bw / 2. - m, cy - bh / 2. - m, cx + bw / 2. + m, cy + bh / 2. + m];
+        let area = |f: &[f64; 4]| (f[2] - f[0]) * (f[3] - f[1]);
+        let (inner, outer) = (around(0.1 * span + 40.), around(0.3 * span + 100.));
+        let keep = self.field.map_or(false, |f| f[0] <= inner[0] && f[1] <= inner[1] && f[2] >= inner[2] && f[3] >= inner[3] && area(&f) <= 4. * area(&outer));
+        if !keep { self.field = Some(outer) }
+        self.field.unwrap()
+    }
+
     /// Paint the layer into `rect` (call right after the ground, before the parts). `s`, `ox`, `oy`: the stage's
     /// world-to-screen transform (screen = world × s + o, in points); `now` the egui time, seconds.
     pub fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect, w: &World, s: f64, ox: f64, oy: f64, now: f64) {
@@ -233,7 +258,8 @@ impl GlowLayer {
         }).collect();
         srcs.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         srcs.truncate(MAX_SRC);
-        let frame = Frame { srcs, p: self.params, t: now as f32, origin: rect.min, view: (s as f32, ox as f32, oy as f32) };
+        let field = self.field_for(w, rect, s, ox, oy);
+        let frame = Frame { srcs, p: self.params, t: now as f32, origin: rect.min, view: (s as f32, ox as f32, oy as f32), field };
         let (gl, shaders, err) = (self.gl.clone(), self.shaders.clone(), self.error.clone());
         let cb = egui_glow::CallbackFn::new(move |info, painter| {
             let Ok(mut g) = gl.lock() else { return };
@@ -254,8 +280,10 @@ impl GlowLayer {
 }
 
 struct Frame { srcs: Vec<Src>, p: GlowParams, t: f32, origin: egui::Pos2,
-    /// the stage's world-to-screen transform (scale, offset x, y), so the trail can follow the camera
-    view: (f32, f32, f32) }
+    /// the stage's world-to-screen transform (scale, offset x, y): where the field is on the screen
+    view: (f32, f32, f32),
+    /// the world the light is kept over (x0, y0, x1, y1)
+    field: [f64; 4] }
 
 const VS: &str = r#"
 out vec2 v_uv;
@@ -270,8 +298,9 @@ void main() {
 ///
 /// What every pass is given (declare what you use; unused uniforms are fine):
 /// - `v_uv` 0..1 over the buffer (y up); `u_size` the buffer in pixels; `u_t` seconds, `u_dt` this frame's seconds;
-///   `u_scale` buffer pixels per world unit (the camera's zoom: multiply speeds and sizes by it to keep them to the
-///   machine as the view zooms). The trail is carried along when the camera pans or zooms (a reprojection before emit).
+///   `u_scale` buffer pixels per world unit (multiply speeds and sizes by it to keep them to the machine). Emit and
+///   blur run over the field (the machine's stretch of the world, whatever the camera shows: `u_scale` is the
+///   field's density, steady); comp runs over the screen (`u_scale` there is the camera's zoom).
 /// - emit only: `u_prev` (last frame's trail), `u_bands` (BANDS × 32 texture: row i = source i, x = band low..high,
 ///   `.r` smoothed level, `.g` the raw latest analysis, both 0..1, dB-scaled), `u_n` sources, `u_src[i]` =
 ///   (x, y, radius in buffer pixels, overall level 0..1), and the knobs: `u_fade` (this frame's trail multiplier from
@@ -344,16 +373,44 @@ void main() {
 }
 "#;
 
-/// The trail carried to the camera's new view (a pan or a zoom): each pixel reads where its world point was last frame.
-const FS_REPROJECT: &str = r#"
+/// One buffer read through another's place: each pixel takes the source at `v_uv * u_a + u_b` (the source's uv),
+/// nothing outside it. `u_cubic` reads it through a cubic B-spline (smooth to its second derivative, so comp's
+/// ripple relief and crests stay smooth when the field's pixels are bigger than the screen's); else bilinear.
+/// `u_edge`: the source's last pixels fade out (the field's edge onto the screen), none when 0.
+/// Carries the trail to a new field, and puts the field on the screen.
+const FS_MAP: &str = r#"
 in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_src;
-uniform vec2 u_size;
-uniform vec3 u_map;
+uniform vec2 u_a, u_b;
+uniform int u_cubic;
+uniform float u_edge;
+vec4 w3(float v) {
+    vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v;
+    vec4 s = n * n * n;
+    float x = s.x, y = s.y - 4.0 * s.x, z = s.z - 4.0 * s.y + 6.0 * s.x;
+    return vec4(x, y, z, 6.0 - x - y - z) * (1.0 / 6.0);
+}
+vec4 cubic(vec2 uv) {
+    vec2 ts = vec2(textureSize(u_src, 0));
+    vec2 p = uv * ts - 0.5;
+    vec2 f = fract(p);
+    p -= f;
+    vec4 xc = w3(f.x), yc = w3(f.y);
+    vec4 c = p.xxyy + vec2(-0.5, 1.5).xyxy;
+    vec4 s = vec4(xc.xz + xc.yw, yc.xz + yc.yw);
+    vec4 off = (c + vec4(xc.yw, yc.yw) / s) / ts.xxyy;
+    vec4 a = texture(u_src, off.xz), b = texture(u_src, off.yz), d = texture(u_src, off.xw), e = texture(u_src, off.yw);
+    float sx = s.x / (s.x + s.y), sy = s.z / (s.z + s.w);
+    return mix(mix(e, d, sx), mix(b, a, sx), sy);
+}
 void main() {
-    vec2 q = (v_uv * u_size * u_map.x + u_map.yz) / u_size;
-    o = (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) ? vec4(0.0) : texture(u_src, q);
+    vec2 q = v_uv * u_a + u_b;
+    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) { o = vec4(0.0); return; }
+    o = u_cubic != 0 ? cubic(q) : texture(u_src, q);
+    // faded out over the source's last u_edge pixels, so its edge is never a line (comp lights a sudden step)
+    vec2 e = min(q, 1.0 - q) * vec2(textureSize(u_src, 0));
+    o *= smoothstep(0.0, max(u_edge, 1e-3), min(e.x, e.y));
 }
 "#;
 
@@ -403,14 +460,17 @@ struct GlowGl {
     emit: Option<glow::Program>,
     blur: Option<glow::Program>,
     comp: Option<glow::Program>,
-    reproject: Option<glow::Program>,
+    map: Option<glow::Program>,
     /// the plain look stands in (no half floats)
     plain: bool,
-    last_view: Option<(f32, f32, f32)>,
     bands: Option<glow::Texture>,
-    /// trail ping-pong, then two blur targets
+    /// over the field: trail ping-pong, then two blur targets
     tg: Vec<Target>,
     cur: usize,
+    /// the field's buffers: its corner (x0, and y1: buffers are y up), density (pixels per world unit), size
+    geo: Option<(f64, f64, f64, i32, i32)>,
+    /// over the screen: the light and the trail as the camera sees them
+    sc: Vec<Target>,
     size: (i32, i32),
     half: bool,
     last_t: Option<f32>,
@@ -440,18 +500,18 @@ unsafe fn program(gl: &glow::Context, fs: &str) -> Result<glow::Program, String>
 
 impl GlowGl {
     unsafe fn destroy(self, gl: &glow::Context) {
-        for p in [self.emit, self.blur, self.comp, self.reproject].into_iter().flatten() { gl.delete_program(p) }
+        for p in [self.emit, self.blur, self.comp, self.map].into_iter().flatten() { gl.delete_program(p) }
         if let Some(v) = self.vao { gl.delete_vertex_array(v) }
         if let Some(t) = self.bands { gl.delete_texture(t) }
-        for t in self.tg { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+        for t in self.tg.into_iter().chain(self.sc) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
-        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, reproject: None, plain: false, last_view: None, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None };
+        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, map: None, plain: false, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, geo: None, sc: Vec::new(), size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None };
         let r = (|| -> Result<(), String> {
             g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
             g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
             g.comp = Some(program(gl, &shaders.comp).map_err(|e| format!("comp: {e}"))?);
-            g.reproject = Some(program(gl, FS_REPROJECT).map_err(|e| format!("reproject: {e}"))?);
+            g.map = Some(program(gl, FS_MAP).map_err(|e| format!("map: {e}"))?);
             g.vao = Some(gl.create_vertex_array()?);
             let t = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
@@ -465,13 +525,13 @@ impl GlowGl {
         g
     }
 
-    unsafe fn resize(&mut self, gl: &glow::Context, w: i32, h: i32) {
-        for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
-        self.size = (w, h);
-        // half floats where they can be drawn to (smooth, long trails); bytes otherwise
+    /// n cleared buffers of w × h: half floats where they can be drawn to (smooth, long trails), else bytes (and from
+    /// then on bytes). None: no framebuffer at all, the glow goes off.
+    unsafe fn targets(&mut self, gl: &glow::Context, w: i32, h: i32, n: usize) -> Option<Vec<Target>> {
         for half in [self.half, false] {
+            let mut out = Vec::new();
             let mut good = true;
-            for _ in 0..4 {
+            for _ in 0..n {
                 let (Ok(tex), Ok(fbo)) = (gl.create_texture(), gl.create_framebuffer()) else { good = false; break };
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
@@ -483,16 +543,32 @@ impl GlowGl {
                 gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
                 let st = gl.check_framebuffer_status(glow::FRAMEBUFFER);
                 gl.clear_color(0., 0., 0., 1.); gl.clear(glow::COLOR_BUFFER_BIT);
-                self.tg.push(Target { tex, fbo });
+                out.push(Target { tex, fbo });
                 if st != glow::FRAMEBUFFER_COMPLETE { good = false; break }
             }
-            if good { self.half = half; return }
-            for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+            if good { self.half = half; return Some(out) }
+            for t in out { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
             if !half { break }
         }
         self.ok = false;
         self.error = Some("no framebuffer".into());
         log::warn!("glow off: no framebuffer");
+        None
+    }
+
+    /// Read `src` into `to` (w × h) through the map: `to`'s uv × a + b is `src`'s uv.
+    unsafe fn map_into(&self, gl: &glow::Context, src: glow::Texture, to: glow::Framebuffer, w: i32, h: i32, a: [f32; 2], b: [f32; 2], cubic: bool, edge: f32) {
+        let pm = self.map.unwrap();
+        gl.viewport(0, 0, w, h);
+        gl.use_program(Some(pm));
+        gl.uniform_1_i32(gl.get_uniform_location(pm, "u_src").as_ref(), 0);
+        gl.uniform_2_f32(gl.get_uniform_location(pm, "u_a").as_ref(), a[0], a[1]);
+        gl.uniform_2_f32(gl.get_uniform_location(pm, "u_b").as_ref(), b[0], b[1]);
+        gl.uniform_1_i32(gl.get_uniform_location(pm, "u_cubic").as_ref(), cubic as i32);
+        gl.uniform_1_f32(gl.get_uniform_location(pm, "u_edge").as_ref(), edge);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(src));
+        self.pass(gl, pm, Some(to));
     }
 
     unsafe fn pass(&self, gl: &glow::Context, prog: glow::Program, to: Option<glow::Framebuffer>) {
@@ -508,7 +584,38 @@ impl GlowGl {
         let ppp = info.pixels_per_point;
         let p = &f.p;
         let (w, h) = (((vp.width_px as f32) / p.downscale).ceil().max(1.) as i32, ((vp.height_px as f32) / p.downscale).ceil().max(1.) as i32);
-        if self.size != (w, h) || self.tg.is_empty() { self.resize(gl, w, h); if !self.ok { return } }
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::BLEND);
+        // the screen's buffers
+        if self.size != (w, h) || self.sc.is_empty() {
+            for t in self.sc.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+            let Some(sc) = self.targets(gl, w, h, 2) else { return };
+            self.sc = sc;
+            self.size = (w, h);
+        }
+        let k = ppp / p.downscale;
+        // the field's buffers: about twice the screen's pixels over it (as fine as the screen's own when the machine
+        // fills it), stepped by quarter octaves so a part moved a little changes nothing, and never finer than the
+        // screen's at twice the zoom
+        let fd = f.field;
+        let budget = (2. * (w as f64) * (h as f64)).clamp(60_000., 500_000.);
+        let dens = (budget / ((fd[2] - fd[0]) * (fd[3] - fd[1])).max(1.)).sqrt().min(2. * k as f64);
+        let dens = 2f64.powf((dens.log2() * 4.).floor() / 4.);
+        let (fw, fh) = ((((fd[2] - fd[0]) * dens).ceil() as i32).clamp(1, 4096), (((fd[3] - fd[1]) * dens).ceil() as i32).clamp(1, 4096));
+        let geo = (fd[0], fd[3], dens, fw, fh);
+        if self.geo != Some(geo) || self.tg.is_empty() {
+            let Some(nt) = self.targets(gl, fw, fh, 4) else { return };
+            // the light so far carried to the new field (a part moved out of it, or the machine much smaller)
+            if let (Some((x0, y1, d0, w0, h0)), false) = (self.geo, self.tg.is_empty()) {
+                let a = [((fw as f64 / dens) * d0 / w0 as f64) as f32, ((fh as f64 / dens) * d0 / h0 as f64) as f32];
+                let b = [((fd[0] - x0) * d0 / w0 as f64) as f32, ((y1 - fd[3]) * d0 / h0 as f64) as f32];
+                self.map_into(gl, self.tg[self.cur].tex, nt[0].fbo, fw, fh, a, b, false, 0.);
+            }
+            for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
+            self.tg = nt;
+            self.cur = 0;
+            self.geo = Some(geo);
+        }
         // no half floats: the shipped look keeps signed state (waves) that bytes can't hold; the plain look stands in
         if !self.half && !self.plain && *self.shaders != Shaders::plain() {
             self.plain = true;
@@ -530,56 +637,44 @@ impl GlowGl {
         let s = self.dt_smooth.map_or(raw, |s| s + (raw - s) * 0.05);
         self.dt_smooth = Some(s);
         let dt = if raw > 0. { s } else { 0. };
-        // sources in buffer pixels, y up (GL), and their bands as a texture: one row each
-        let k = ppp / p.downscale;
+        // sources in buffer pixels, y up (GL): on the screen's buffers (su, for comp) and on the field's (fu, for
+        // emit); and their bands as a texture, one row each
+        let (sc, ox, oy) = f.view;
         let n = f.srcs.len().min(MAX_SRC);
         let mut su = [0f32; 4 * MAX_SRC];
+        let mut fu = [0f32; 4 * MAX_SRC];
         let mut tex = [0u8; 2 * BANDS * MAX_SRC];
         for (i, s) in f.srcs.iter().take(n).enumerate() {
             su[4 * i] = (s.x - f.origin.x) * k;
             su[4 * i + 1] = h as f32 - (s.y - f.origin.y) * k;
             su[4 * i + 2] = s.r * k;
             su[4 * i + 3] = s.level;
+            let (wx, wy) = (((s.x - ox) / sc) as f64, ((s.y - oy) / sc) as f64);
+            fu[4 * i] = ((wx - fd[0]) * dens) as f32;
+            fu[4 * i + 1] = ((fd[3] - wy) * dens) as f32;
+            fu[4 * i + 2] = (s.r as f64 / sc as f64 * dens) as f32;
+            fu[4 * i + 3] = s.level;
             for (b, v) in s.bands.iter().enumerate() { tex[2 * (i * BANDS + b)] = (v.clamp(0., 1.) * 255.) as u8 }
             for (b, v) in s.raw.iter().enumerate() { tex[2 * (i * BANDS + b) + 1] = (v.clamp(0., 1.) * 255.) as u8 }
         }
-        gl.disable(glow::SCISSOR_TEST);
-        gl.disable(glow::BLEND);
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, self.bands);
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RG8 as i32, BANDS as i32, MAX_SRC as i32, 0, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex)));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         gl.active_texture(glow::TEXTURE0);
-        gl.viewport(0, 0, w, h);
+        gl.viewport(0, 0, fw, fh);
 
         let (prev, next) = (self.cur, 1 - self.cur);
-        // the camera moved: carry the trail to the new view first (into 2, which emit then reads as last frame)
-        let mut prev_tex = self.tg[prev].tex;
-        let (s1, ox1, oy1) = f.view;
-        if let Some((s0, ox0, oy0)) = self.last_view.filter(|v| (v.0 - s1).abs() > 1e-6 * s1 || (v.1 - ox1).abs() > 1e-3 || (v.2 - oy1).abs() > 1e-3) {
-            let r = s0 / s1;
-            let (gx, gy) = (f.origin.x, f.origin.y);
-            let bx0 = ((gx - ox1) * r + ox0 - gx) * k;
-            let by0 = h as f32 * (1. - r) - ((gy - oy1) * r + oy0 - gy) * k;
-            let pr = self.reproject.unwrap();
-            gl.use_program(Some(pr));
-            gl.uniform_1_i32(gl.get_uniform_location(pr, "u_src").as_ref(), 0);
-            gl.uniform_2_f32(gl.get_uniform_location(pr, "u_size").as_ref(), w as f32, h as f32);
-            gl.uniform_3_f32(gl.get_uniform_location(pr, "u_map").as_ref(), r, bx0, by0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex));
-            self.pass(gl, pr, Some(self.tg[2].fbo));
-            prev_tex = self.tg[2].tex;
-        }
-        self.last_view = Some(f.view);
+        let prev_tex = self.tg[prev].tex;
         let pe = self.emit.unwrap();
         gl.use_program(Some(pe));
         let u = |n: &str| gl.get_uniform_location(pe, n);
         gl.uniform_1_i32(u("u_prev").as_ref(), 0);
         gl.uniform_1_i32(u("u_bands").as_ref(), 1);
-        gl.uniform_2_f32(u("u_size").as_ref(), w as f32, h as f32);
+        gl.uniform_2_f32(u("u_size").as_ref(), fw as f32, fh as f32);
         gl.uniform_1_i32(u("u_n").as_ref(), n as i32);
-        gl.uniform_4_f32_slice(u("u_src").as_ref(), &su);
+        gl.uniform_4_f32_slice(u("u_src").as_ref(), &fu);
         gl.uniform_1_f32(u("u_t").as_ref(), f.t);
         gl.uniform_1_f32(u("u_dt").as_ref(), dt);
         gl.uniform_1_f32(u("u_fade").as_ref(), 0.5f32.powf(dt / p.half_life.max(1e-3)));
@@ -596,7 +691,7 @@ impl GlowGl {
         gl.uniform_3_f32_slice(u("u_mid").as_ref(), &p.mid);
         gl.uniform_3_f32_slice(u("u_high").as_ref(), &p.high);
         gl.uniform_1_f32_slice(u("u_x").as_ref(), &p.x);
-        gl.uniform_1_f32(u("u_scale").as_ref(), f.view.0 * k);
+        gl.uniform_1_f32(u("u_scale").as_ref(), dens as f32);
         gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex));
         self.pass(gl, pe, Some(self.tg[next].fbo));
         self.cur = next;
@@ -605,7 +700,7 @@ impl GlowGl {
         gl.use_program(Some(pb));
         gl.uniform_1_i32(gl.get_uniform_location(pb, "u_src").as_ref(), 0);
         gl.uniform_1_f32_slice(gl.get_uniform_location(pb, "u_x").as_ref(), &p.x);
-        set_common(gl, pb, w, h, f.t, dt, f.view.0 * k);
+        set_common(gl, pb, fw, fh, f.t, dt, dens as f32);
         let step = gl.get_uniform_location(pb, "u_step");
         let upass = gl.get_uniform_location(pb, "u_pass");
         // the trail into 3 (no blur), or blurred through 2 and 3, each pass twice as wide as the one before
@@ -613,19 +708,28 @@ impl GlowGl {
         if p.blur_passes == 0 {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.tg[next].fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.tg[3].fbo));
-            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.blit_framebuffer(0, 0, fw, fh, 0, 0, fw, fh, glow::COLOR_BUFFER_BIT, glow::NEAREST);
         }
         for i in 0..p.blur_passes {
             let r = p.blur * (1u32 << i) as f32 / 3.23;
             gl.uniform_1_i32(upass.as_ref(), i as i32);
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
-            gl.uniform_2_f32(step.as_ref(), r / w as f32, 0.);
+            gl.uniform_2_f32(step.as_ref(), r / fw as f32, 0.);
             self.pass(gl, pb, Some(self.tg[2].fbo));
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[2].tex));
-            gl.uniform_2_f32(step.as_ref(), 0., r / h as f32);
+            gl.uniform_2_f32(step.as_ref(), 0., r / fh as f32);
             self.pass(gl, pb, Some(self.tg[3].fbo));
             src = self.tg[3].tex;
         }
+
+        // the field through the camera, onto the screen's buffers: a screen buffer pixel's uv × a + b is the field's
+        // uv there (the screen buffer's w × h pixels are w / k × h / k points from the stage's corner, y up)
+        let (sx, sy) = (sc as f64, dens);
+        let a = [((w as f64 / k as f64) / sx * sy / fw as f64) as f32, ((h as f64 / k as f64) / sx * sy / fh as f64) as f32];
+        let b = [(((f.origin.x - ox) as f64 / sx - fd[0]) * sy / fw as f64) as f32,
+            ((fd[3] - ((f.origin.y as f64 + h as f64 / k as f64) - oy as f64) / sx) * sy / fh as f64) as f32];
+        self.map_into(gl, self.tg[3].tex, self.sc[0].fbo, w, h, a, b, true, 24.);
+        self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, true, 24.);
 
         // onto the stage, added to its ground
         gl.bind_framebuffer(glow::FRAMEBUFFER, screen_fbo);
@@ -657,9 +761,9 @@ impl GlowGl {
         gl.active_texture(glow::TEXTURE2);
         gl.bind_texture(glow::TEXTURE_2D, self.bands);
         gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[self.cur].tex));
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[1].tex));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[3].tex));
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[0].tex));
         self.pass(gl, pc, screen_fbo);
         gl.bind_vertex_array(None);
     }
