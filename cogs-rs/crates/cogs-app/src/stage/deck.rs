@@ -699,8 +699,8 @@ impl Stage {
             ui.add_space(2.0);
         }
         // the nudges, under the close-up, as its handles move: the handle last taken there (the start, the end, or
-        // the loop's body) is the one nudged; |< >| to the transient before or after. First in the row, the pitch a
-        // semitone down or up: the knob's fine steps, at hand
+        // the loop's body) is the one nudged; |< >| to the transient before or after. At the row's far ends the whole
+        // loop back or on by its own length (only where a whole loop fits, so it keeps its phase)
         {
             let hi_s = if secs > 0.0 { secs } else { 1e6 };
             let what = self.deck_end.min(2);
@@ -711,25 +711,15 @@ impl Stage {
                 match what { 0 => { let e = d.start + d.len; d.start = t; d.len = e - t } 1 => d.len = t - d.start, _ => d.start = t }
             };
             let mut go = None;
+            let mut shift = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                // setting a cue: its own offset
-                let semis = if ek.is_some() { m.semi.unwrap_or(0.0) } else { d.oct * 12.0 + d.semi };
-                let mut step = 0.0;
-                if repeat_btn(ui, "−1 st", vec2(64.0, 36.0), semis > -36.0).is_some() { step = -1.0 }
-                if repeat_btn(ui, "+1 st", vec2(64.0, 36.0), semis < 36.0).is_some() { step = 1.0 }
-                if step != 0.0 && ek.is_some() {
-                    m.semi = Some((semis + step).clamp(-36.0, 36.0));
-                    self.buzz(3);
-                } else if step != 0.0 {
-                    let s = (semis + step).clamp(-36.0, 36.0);
-                    d.oct = (s / 12.0).trunc();
-                    d.semi = s - d.oct * 12.0;
-                    self.buzz(3);
+                let end = if secs > 0.0 { secs } else { f64::INFINITY };
+                let (vw, mw) = (78.0, 44.0);
+                let bw = ((ui.available_width() - vw - 2.0 * mw - 6.0 * 4.0) / 4.0).floor().max(30.0);
+                if glyph_btn(ui, vec2(mw, 36.0), d.start - d.len >= -1e-9, |p, c, col| move_glyph(p, c, col, -1.0)).clicked() {
+                    shift = Some(((d.start - d.len).max(0.0), "back"));
                 }
-                ui.add_space(4.0);
-                let vw = 78.0;
-                let bw = ((ui.available_width() - vw - 4.0 * 4.0) / 4.0).floor().max(30.0);
                 let ons = pk.as_ref().filter(|p| !p.onsets.is_empty());
                 if glyph_btn(ui, vec2(bw, 36.0), ons.and_then(|p| p.onset_before(v)).is_some(), |p, c, col| jump_glyph(p, c, col, -1.0)).clicked() {
                     go = ons.and_then(|p| p.onset_before(v));
@@ -741,14 +731,23 @@ impl Stage {
                 if glyph_btn(ui, vec2(bw, 36.0), ons.and_then(|p| p.onset_after(v)).is_some(), |p, c, col| jump_glyph(p, c, col, 1.0)).clicked() {
                     go = ons.and_then(|p| p.onset_after(v));
                 }
+                if glyph_btn(ui, vec2(mw, 36.0), d.start + 2.0 * d.len <= end + 1e-9, |p, c, col| move_glyph(p, c, col, 1.0)).clicked() {
+                    shift = Some(((d.start + d.len).min((end - d.len).max(0.0)), "on"));
+                }
             });
             if let Some(t) = go { set(&mut d, t); self.buzz(3) }
+            if let Some((t, way)) = shift {
+                d.start = t;
+                say = Some(format!("Loop moved {way} · at {}", fmt_t3(t)));
+                self.buzz(3);
+            }
         }
 
         // ---------- play: the controls a set needs at hand ----------
         let mut cue_tap = None;
         card(ui, "", |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
+            let mut pitch_col: Option<Rect> = None;
             let gap = 4.0;
             let kw = ((ui.available_width() - 3.0 * gap) / 4.0).floor().max(KNOB_W);
             ui.horizontal(|ui| {
@@ -780,6 +779,7 @@ impl Stage {
                 }
                 if k.reset { if ek.is_some() { m.semi = None } else { d.oct = 0.0; d.semi = 0.0 } }
                 cue_mark(ui, k.rect, ek.map(|_| m.semi.is_some()), live.semi.is_some());
+                pitch_col = Some(k.rect);
                 // the pitch heard, when the disc's speed moves it off the setting: under the value, in the dot's blue
                 if ek.is_some() {
                     // setting a cue: its offset is on top of the deck's pitch, said under it
@@ -807,6 +807,29 @@ impl Stage {
             });
             // room under the knobs for the pitch's 'hears' line
             ui.add_space(8.0);
+            // under the pitch: a semitone down or up, the knob's fine steps at hand (setting a cue: its own offset)
+            if let Some(pr) = pitch_col {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::hover());
+                let r = Rect::from_min_size(pos2(pr.left(), row.top()), vec2(pr.width(), row.height()));
+                let semis = if ek.is_some() { m.semi.unwrap_or(0.0) } else { d.oct * 12.0 + d.semi };
+                let mut step = 0.0;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let hw = ((r.width() - 2.0) / 2.0).floor();
+                    if repeat_btn(ui, "−1", vec2(hw, 30.0), semis > -36.0).is_some() { step = -1.0 }
+                    if repeat_btn(ui, "+1", vec2(r.width() - 2.0 - hw, 30.0), semis < 36.0).is_some() { step = 1.0 }
+                });
+                if step != 0.0 && ek.is_some() {
+                    m.semi = Some((semis + step).clamp(-36.0, 36.0));
+                    self.buzz(3);
+                } else if step != 0.0 {
+                    let s = (semis + step).clamp(-36.0, 36.0);
+                    d.oct = (s / 12.0).trunc();
+                    d.semi = s - d.oct * 12.0;
+                    self.buzz(3);
+                }
+                ui.add_space(2.0);
+            }
             // the switches, each under the knob it goes with: how it stops under the level, keylock under the
             // pitch, snap, the way it turns under the speed
             ui.horizontal(|ui| {
@@ -932,29 +955,6 @@ impl Stage {
                         if ui.add_enabled(d.len * 2.0 <= max + 1e-9, egui::Button::new("×2").min_size(vec2(48.0, 36.0))).clicked() { d.len = (d.len * 2.0).min(max) }
                         if ui.add_enabled(turn > 0.0, egui::Button::new("1 turn").min_size(vec2(0.0, 36.0))).clicked() {
                             d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
-                        }
-                    });
-                    // move: the whole loop back or on by its own length, the next bar's worth heard in time (only
-                    // where a whole loop fits, so it keeps its phase)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.add_sized([44.0, 36.0], egui::Label::new(RichText::new("move").size(11.0).color(pal().caption)));
-                        let end = if secs > 0.0 { secs } else { f64::INFINITY };
-                        let bw = ((ui.available_width() - 4.0) / 2.0).floor().max(48.0);
-                        let back = d.start - d.len >= -1e-9;
-                        let fwd = d.start + 2.0 * d.len <= end + 1e-9;
-                        let mut to = None;
-                        let span = fmt_span(d.len);
-                        if glyph_btn(ui, vec2(bw, 36.0), back, |p, c, col| move_glyph(p, c, col, -1.0, &span)).clicked() {
-                            to = Some(((d.start - d.len).max(0.0), "back"));
-                        }
-                        if glyph_btn(ui, vec2(bw, 36.0), fwd, |p, c, col| move_glyph(p, c, col, 1.0, &span)).clicked() {
-                            to = Some(((d.start + d.len).min((end - d.len).max(0.0)), "on"));
-                        }
-                        if let Some((t, way)) = to {
-                            d.start = t;
-                            say = Some(format!("Loop moved {way} · at {}", fmt_t3(t)));
-                            self.buzz(3);
                         }
                     });
                     if turn > 0.0 { ui.label(RichText::new(format!("one turn of the disc takes {}", fmt_span(turn))).size(10.5).color(pal().dim)); }
@@ -1533,22 +1533,15 @@ fn jump_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
     p.line_segment([pos2(x, c.y - 6.0), pos2(x, c.y + 6.0)], Stroke::new(2.0, col));
     p.add(egui::Shape::convex_polygon(vec![pos2(x - 1.5 * dir, c.y), pos2(x - 10.0 * dir, c.y - 6.0), pos2(x - 10.0 * dir, c.y + 6.0)], col, Stroke::NONE));
 }
-/// A loop moved by its length: a bracketed span and an arrow its way (dir −1 back, +1 on), the length beside it.
-fn move_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32, span: &str) {
-    let g = p.layout_no_wrap(span.to_string(), FontId::proportional(12.0), col);
-    let (gw, aw, gap) = (g.size().x, 26.0, 12.0);
-    let x0 = c.x - (gw + gap + aw) / 2.0;
-    // the arrow first going back, after the length going on
-    let (ax, tx) = if dir < 0.0 { (x0, x0 + aw + gap) } else { (x0 + gw + gap, x0) };
+/// A loop moved by its length: an arrow leaving a bracket (the loop) its way, dir −1 back, +1 on.
+fn move_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
     let st = Stroke::new(1.5, col);
-    // the loop the arrow leaves: a bracket |__| at its tail
-    let (tail, head) = if dir < 0.0 { (ax + aw, ax) } else { (ax, ax + aw) };
-    let b = tail + 6.0 * dir;
-    p.line_segment([pos2(tail, c.y - 5.0), pos2(tail, c.y + 5.0)], st);
-    p.line_segment([pos2(b, c.y - 5.0), pos2(b, c.y + 5.0)], st);
+    let (tail, head) = (c.x - 11.0 * dir, c.x + 11.0 * dir);
+    let b = tail + 5.0 * dir;
+    p.line_segment([pos2(tail, c.y - 6.0), pos2(tail, c.y + 6.0)], st);
+    p.line_segment([pos2(b, c.y - 6.0), pos2(b, c.y + 6.0)], st);
     p.line_segment([pos2(b, c.y), pos2(head - 4.0 * dir, c.y)], Stroke::new(2.0, col));
     p.add(egui::Shape::convex_polygon(vec![pos2(head, c.y), pos2(head - 8.0 * dir, c.y - 5.0), pos2(head - 8.0 * dir, c.y + 5.0)], col, Stroke::NONE));
-    p.galley(pos2(tx, c.y - g.size().y / 2.0), g, col);
 }
 /// The filter's name and corner.
 pub(super) fn filter_text(f: f64) -> String {
