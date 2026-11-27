@@ -934,6 +934,29 @@ impl Stage {
                             d.len = if secs > 0.0 { turn.min(secs - d.start).max(0.02) } else { turn };
                         }
                     });
+                    // move: the whole loop back or on by its own length, the next bar's worth heard in time (only
+                    // where a whole loop fits, so it keeps its phase)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_sized([44.0, 36.0], egui::Label::new(RichText::new("move").size(11.0).color(pal().caption)));
+                        let end = if secs > 0.0 { secs } else { f64::INFINITY };
+                        let bw = ((ui.available_width() - 4.0) / 2.0).floor().max(48.0);
+                        let back = d.start - d.len >= -1e-9;
+                        let fwd = d.start + 2.0 * d.len <= end + 1e-9;
+                        let mut to = None;
+                        let span = fmt_span(d.len);
+                        if glyph_btn(ui, vec2(bw, 36.0), back, |p, c, col| move_glyph(p, c, col, -1.0, &span)).clicked() {
+                            to = Some(((d.start - d.len).max(0.0), "back"));
+                        }
+                        if glyph_btn(ui, vec2(bw, 36.0), fwd, |p, c, col| move_glyph(p, c, col, 1.0, &span)).clicked() {
+                            to = Some(((d.start + d.len).min((end - d.len).max(0.0)), "on"));
+                        }
+                        if let Some((t, way)) = to {
+                            d.start = t;
+                            say = Some(format!("Loop moved {way} · at {}", fmt_t3(t)));
+                            self.buzz(3);
+                        }
+                    });
                     if turn > 0.0 { ui.label(RichText::new(format!("one turn of the disc takes {}", fmt_span(turn))).size(10.5).color(pal().dim)); }
                 }),
                 1 => card(ui, "", |ui| {
@@ -1509,6 +1532,23 @@ fn jump_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
     let x = c.x + 5.0 * dir;
     p.line_segment([pos2(x, c.y - 6.0), pos2(x, c.y + 6.0)], Stroke::new(2.0, col));
     p.add(egui::Shape::convex_polygon(vec![pos2(x - 1.5 * dir, c.y), pos2(x - 10.0 * dir, c.y - 6.0), pos2(x - 10.0 * dir, c.y + 6.0)], col, Stroke::NONE));
+}
+/// A loop moved by its length: a bracketed span and an arrow its way (dir −1 back, +1 on), the length beside it.
+fn move_glyph(p: &egui::Painter, c: Pos2, col: Color32, dir: f32, span: &str) {
+    let g = p.layout_no_wrap(span.to_string(), FontId::proportional(12.0), col);
+    let (gw, aw, gap) = (g.size().x, 26.0, 12.0);
+    let x0 = c.x - (gw + gap + aw) / 2.0;
+    // the arrow first going back, after the length going on
+    let (ax, tx) = if dir < 0.0 { (x0, x0 + aw + gap) } else { (x0 + gw + gap, x0) };
+    let st = Stroke::new(1.5, col);
+    // the loop the arrow leaves: a bracket |__| at its tail
+    let (tail, head) = if dir < 0.0 { (ax + aw, ax) } else { (ax, ax + aw) };
+    let b = tail + 6.0 * dir;
+    p.line_segment([pos2(tail, c.y - 5.0), pos2(tail, c.y + 5.0)], st);
+    p.line_segment([pos2(b, c.y - 5.0), pos2(b, c.y + 5.0)], st);
+    p.line_segment([pos2(b, c.y), pos2(head - 4.0 * dir, c.y)], Stroke::new(2.0, col));
+    p.add(egui::Shape::convex_polygon(vec![pos2(head, c.y), pos2(head - 8.0 * dir, c.y - 5.0), pos2(head - 8.0 * dir, c.y + 5.0)], col, Stroke::NONE));
+    p.galley(pos2(tx, c.y - g.size().y / 2.0), g, col);
 }
 /// The filter's name and corner.
 pub(super) fn filter_text(f: f64) -> String {
