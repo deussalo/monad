@@ -50,6 +50,14 @@ pub(crate) fn fmadd(a: f64, b: f64, c: f64) -> f64 {
     { a * b + c }
 }
 
+#[inline(always)]
+pub(crate) fn fmadd32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    { a.mul_add(b, c) }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    { a * b + c }
+}
+
 /// Zero-LUT, zero-libm `2^x` (<3e-10 relative error across [-1020, 1020]).
 #[inline(always)]
 pub(crate) fn fast_exp2(x: f64) -> f64 {

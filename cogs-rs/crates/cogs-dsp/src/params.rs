@@ -172,7 +172,12 @@ pub fn wave_denorm(p: &ParamDef, n: f64) -> f64 {
 /// A route's source through its curve (-1 bends toward the bottom, +1 toward the top).
 #[inline]
 pub fn mod_curve(x: f64, c: f64) -> f64 {
-    if c == 0. { x } else if c > 0. { 1. - (1. - x).powf(1. + 3. * c) } else { x.powf(1. - 3. * c) }
+    if c == 0. { x } else if c > 0. {
+        let u = 1. - x;
+        if u <= 0. { 1. } else { 1. - crate::fast_exp2((1. + 3. * c) * crate::fast_log2(u)) }
+    } else if x <= 0. { 0. } else {
+        crate::fast_exp2((1. - 3. * c) * crate::fast_log2(x))
+    }
 }
 /// JavaScript's Math.round: halves round up.
 #[inline]

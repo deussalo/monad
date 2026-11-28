@@ -5,9 +5,9 @@
 use crate::{Aux, Sends, FIELD_SLOTS};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::f64::consts::{PI, TAU};
 
 pub const MAXM: usize = 12;
+const GROUPS: usize = 3; // 3 × 4 SIMD lanes = 12 modes
 const LN1000: f64 = 6.907755278982137;
 pub const PARTIALS_MAX: usize = 12;
 
@@ -79,101 +79,473 @@ impl ModalVoice {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(align(16))]
+struct ModeGroup {
+    zr: [f32; 4],
+    zi: [f32; 4],
+    kr: [f32; 4],
+    ki: [f32; 4],
+    xg: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    on: bool,
+    key: u32,
+    ng: usize, // active groups 0..=3
+    groups: [ModeGroup; GROUPS],
+    c_n: usize,
+    c_len: usize,
+    dl: usize,
+    env: f32,
+    env_step: f32,
+    fade: f32,
+    fade_step: f32,
+    pend: Option<Strike>,
+    pl: f32,
+    pr: f32,
+    pl_t: f32,
+    pr_t: f32,
+    e: f32,
+    snd: Sends,
+}
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            on: false, key: 0, ng: 0, groups: [ModeGroup::default(); GROUPS],
+            c_n: 0, c_len: 0, dl: 0, env: 0., env_step: 0., fade: 0., fade_step: 0., pend: None,
+            pl: 0., pr: 0., pl_t: 0., pr_t: 0., e: 0., snd: Sends::default(),
+        }
+    }
+}
+
+/// Step 4 complex modes in parallel: (nr, ni) = (kr*r - ki*i + exc*xg, kr*i + ki*r), returning sum of nr lanes.
+#[inline(always)]
+fn step_modes_steady(
+    groups: &mut [ModeGroup; GROUPS],
+    mask: u8,
+    vb: &mut [f32],
+) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let mut r0 = vld1q_f32(groups[0].zr.as_ptr());
+        let mut i0 = vld1q_f32(groups[0].zi.as_ptr());
+        let kr0 = vld1q_f32(groups[0].kr.as_ptr());
+        let ki0 = vld1q_f32(groups[0].ki.as_ptr());
+        let mut r1 = vld1q_f32(groups[1].zr.as_ptr());
+        let mut i1 = vld1q_f32(groups[1].zi.as_ptr());
+        let kr1 = vld1q_f32(groups[1].kr.as_ptr());
+        let ki1 = vld1q_f32(groups[1].ki.as_ptr());
+        let mut r2 = vld1q_f32(groups[2].zr.as_ptr());
+        let mut i2 = vld1q_f32(groups[2].zi.as_ptr());
+        let kr2 = vld1q_f32(groups[2].kr.as_ptr());
+        let ki2 = vld1q_f32(groups[2].ki.as_ptr());
+        let m0 = (mask & 1) != 0;
+        let m1 = (mask & 2) != 0;
+        let m2 = (mask & 4) != 0;
+        match mask {
+            7 => {
+                for out in vb.iter_mut() {
+                    let nr0 = vfmsq_f32(vmulq_f32(kr0, r0), ki0, i0);
+                    i0 = vfmaq_f32(vmulq_f32(kr0, i0), ki0, r0);
+                    r0 = nr0;
+                    let nr1 = vfmsq_f32(vmulq_f32(kr1, r1), ki1, i1);
+                    i1 = vfmaq_f32(vmulq_f32(kr1, i1), ki1, r1);
+                    r1 = nr1;
+                    let nr2 = vfmsq_f32(vmulq_f32(kr2, r2), ki2, i2);
+                    i2 = vfmaq_f32(vmulq_f32(kr2, i2), ki2, r2);
+                    r2 = nr2;
+                    *out = vaddvq_f32(vaddq_f32(vaddq_f32(nr0, nr1), nr2));
+                }
+            }
+            3 => {
+                for out in vb.iter_mut() {
+                    let nr0 = vfmsq_f32(vmulq_f32(kr0, r0), ki0, i0);
+                    i0 = vfmaq_f32(vmulq_f32(kr0, i0), ki0, r0);
+                    r0 = nr0;
+                    let nr1 = vfmsq_f32(vmulq_f32(kr1, r1), ki1, i1);
+                    i1 = vfmaq_f32(vmulq_f32(kr1, i1), ki1, r1);
+                    r1 = nr1;
+                    *out = vaddvq_f32(vaddq_f32(nr0, nr1));
+                }
+            }
+            1 => {
+                for out in vb.iter_mut() {
+                    let nr0 = vfmsq_f32(vmulq_f32(kr0, r0), ki0, i0);
+                    i0 = vfmaq_f32(vmulq_f32(kr0, i0), ki0, r0);
+                    r0 = nr0;
+                    *out = vaddvq_f32(nr0);
+                }
+            }
+            _ => {
+                for out in vb.iter_mut() {
+                    let mut acc = vdupq_n_f32(0.0);
+                    if m0 {
+                        let nr = vfmsq_f32(vmulq_f32(kr0, r0), ki0, i0);
+                        i0 = vfmaq_f32(vmulq_f32(kr0, i0), ki0, r0);
+                        r0 = nr; acc = vaddq_f32(acc, nr);
+                    }
+                    if m1 {
+                        let nr = vfmsq_f32(vmulq_f32(kr1, r1), ki1, i1);
+                        i1 = vfmaq_f32(vmulq_f32(kr1, i1), ki1, r1);
+                        r1 = nr; acc = vaddq_f32(acc, nr);
+                    }
+                    if m2 {
+                        let nr = vfmsq_f32(vmulq_f32(kr2, r2), ki2, i2);
+                        i2 = vfmaq_f32(vmulq_f32(kr2, i2), ki2, r2);
+                        r2 = nr; acc = vaddq_f32(acc, nr);
+                    }
+                    *out = vaddvq_f32(acc);
+                }
+            }
+        }
+        let mut e = 0f32;
+        if m0 { vst1q_f32(groups[0].zr.as_mut_ptr(), r0); vst1q_f32(groups[0].zi.as_mut_ptr(), i0); e += vaddvq_f32(vfmaq_f32(vmulq_f32(r0, r0), i0, i0)); }
+        if m1 { vst1q_f32(groups[1].zr.as_mut_ptr(), r1); vst1q_f32(groups[1].zi.as_mut_ptr(), i1); e += vaddvq_f32(vfmaq_f32(vmulq_f32(r1, r1), i1, i1)); }
+        if m2 { vst1q_f32(groups[2].zr.as_mut_ptr(), r2); vst1q_f32(groups[2].zi.as_mut_ptr(), i2); e += vaddvq_f32(vfmaq_f32(vmulq_f32(r2, r2), i2, i2)); }
+        return e;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn hsum4(v: __m128) -> f32 {
+            let shuf = _mm_movehl_ps(v, v);
+            let sums = _mm_add_ps(v, shuf);
+            let shuf2 = _mm_shuffle_ps(sums, sums, 1);
+            _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+        }
+        let mut r0 = _mm_loadu_ps(groups[0].zr.as_ptr());
+        let mut i0 = _mm_loadu_ps(groups[0].zi.as_ptr());
+        let kr0 = _mm_loadu_ps(groups[0].kr.as_ptr());
+        let ki0 = _mm_loadu_ps(groups[0].ki.as_ptr());
+        let mut r1 = _mm_loadu_ps(groups[1].zr.as_ptr());
+        let mut i1 = _mm_loadu_ps(groups[1].zi.as_ptr());
+        let kr1 = _mm_loadu_ps(groups[1].kr.as_ptr());
+        let ki1 = _mm_loadu_ps(groups[1].ki.as_ptr());
+        let mut r2 = _mm_loadu_ps(groups[2].zr.as_ptr());
+        let mut i2 = _mm_loadu_ps(groups[2].zi.as_ptr());
+        let kr2 = _mm_loadu_ps(groups[2].kr.as_ptr());
+        let ki2 = _mm_loadu_ps(groups[2].ki.as_ptr());
+        let m0 = (mask & 1) != 0;
+        let m1 = (mask & 2) != 0;
+        let m2 = (mask & 4) != 0;
+        match mask {
+            7 => {
+                for out in vb.iter_mut() {
+                    let nr0 = _mm_sub_ps(_mm_mul_ps(kr0, r0), _mm_mul_ps(ki0, i0));
+                    i0 = _mm_add_ps(_mm_mul_ps(kr0, i0), _mm_mul_ps(ki0, r0));
+                    r0 = nr0;
+                    let nr1 = _mm_sub_ps(_mm_mul_ps(kr1, r1), _mm_mul_ps(ki1, i1));
+                    i1 = _mm_add_ps(_mm_mul_ps(kr1, i1), _mm_mul_ps(ki1, r1));
+                    r1 = nr1;
+                    let nr2 = _mm_sub_ps(_mm_mul_ps(kr2, r2), _mm_mul_ps(ki2, i2));
+                    i2 = _mm_add_ps(_mm_mul_ps(kr2, i2), _mm_mul_ps(ki2, r2));
+                    r2 = nr2;
+                    *out = hsum4(_mm_add_ps(_mm_add_ps(nr0, nr1), nr2));
+                }
+            }
+            3 => {
+                for out in vb.iter_mut() {
+                    let nr0 = _mm_sub_ps(_mm_mul_ps(kr0, r0), _mm_mul_ps(ki0, i0));
+                    i0 = _mm_add_ps(_mm_mul_ps(kr0, i0), _mm_mul_ps(ki0, r0));
+                    r0 = nr0;
+                    let nr1 = _mm_sub_ps(_mm_mul_ps(kr1, r1), _mm_mul_ps(ki1, i1));
+                    i1 = _mm_add_ps(_mm_mul_ps(kr1, i1), _mm_mul_ps(ki1, r1));
+                    r1 = nr1;
+                    *out = hsum4(_mm_add_ps(nr0, nr1));
+                }
+            }
+            1 => {
+                for out in vb.iter_mut() {
+                    let nr0 = _mm_sub_ps(_mm_mul_ps(kr0, r0), _mm_mul_ps(ki0, i0));
+                    i0 = _mm_add_ps(_mm_mul_ps(kr0, i0), _mm_mul_ps(ki0, r0));
+                    r0 = nr0;
+                    *out = hsum4(nr0);
+                }
+            }
+            _ => {
+                for out in vb.iter_mut() {
+                    let mut acc = _mm_setzero_ps();
+                    if m0 {
+                        let nr = _mm_sub_ps(_mm_mul_ps(kr0, r0), _mm_mul_ps(ki0, i0));
+                        i0 = _mm_add_ps(_mm_mul_ps(kr0, i0), _mm_mul_ps(ki0, r0));
+                        r0 = nr; acc = _mm_add_ps(acc, nr);
+                    }
+                    if m1 {
+                        let nr = _mm_sub_ps(_mm_mul_ps(kr1, r1), _mm_mul_ps(ki1, i1));
+                        i1 = _mm_add_ps(_mm_mul_ps(kr1, i1), _mm_mul_ps(ki1, r1));
+                        r1 = nr; acc = _mm_add_ps(acc, nr);
+                    }
+                    if m2 {
+                        let nr = _mm_sub_ps(_mm_mul_ps(kr2, r2), _mm_mul_ps(ki2, i2));
+                        i2 = _mm_add_ps(_mm_mul_ps(kr2, i2), _mm_mul_ps(ki2, r2));
+                        r2 = nr; acc = _mm_add_ps(acc, nr);
+                    }
+                    *out = hsum4(acc);
+                }
+            }
+        }
+        let mut e = 0f32;
+        if m0 { _mm_storeu_ps(groups[0].zr.as_mut_ptr(), r0); _mm_storeu_ps(groups[0].zi.as_mut_ptr(), i0); e += hsum4(_mm_add_ps(_mm_mul_ps(r0, r0), _mm_mul_ps(i0, i0))); }
+        if m1 { _mm_storeu_ps(groups[1].zr.as_mut_ptr(), r1); _mm_storeu_ps(groups[1].zi.as_mut_ptr(), i1); e += hsum4(_mm_add_ps(_mm_mul_ps(r1, r1), _mm_mul_ps(i1, i1))); }
+        if m2 { _mm_storeu_ps(groups[2].zr.as_mut_ptr(), r2); _mm_storeu_ps(groups[2].zi.as_mut_ptr(), i2); e += hsum4(_mm_add_ps(_mm_mul_ps(r2, r2), _mm_mul_ps(i2, i2))); }
+        return e;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        vb.fill(0.);
+        let mut e = 0f32;
+        for g in 0..GROUPS {
+            if (mask & (1u8 << g)) == 0 { continue; }
+            let mg = &mut groups[g];
+            let (mut r, mut i) = (mg.zr, mg.zi);
+            let (kr, ki) = (mg.kr, mg.ki);
+            for out in vb.iter_mut() {
+                let mut sum = 0f32;
+                for l in 0..4 {
+                    let nr = crate::fmadd32(kr[l], r[l], -ki[l] * i[l]);
+                    let ni = crate::fmadd32(kr[l], i[l], ki[l] * r[l]);
+                    r[l] = nr; i[l] = ni; sum += nr;
+                }
+                *out += sum;
+            }
+            mg.zr = r; mg.zi = i;
+            for l in 0..4 { e = crate::fmadd32(r[l], r[l], crate::fmadd32(i[l], i[l], e)); }
+        }
+        e
+    }
+}
+
+#[inline(always)]
+fn step_modes_exciting(
+    groups: &mut [ModeGroup; GROUPS],
+    ng: usize,
+    exc: &[f32],
+    vb: &mut [f32],
+) -> f32 {
+    vb.fill(0.);
+    let mut e = 0f32;
+    for mg in &mut groups[..ng.min(GROUPS)] {
+        let (mut r, mut i) = (mg.zr, mg.zi);
+        let (kr, ki, xg) = (mg.kr, mg.ki, mg.xg);
+        for (&ex, out) in exc.iter().zip(vb.iter_mut()) {
+            let mut sum = 0f32;
+            for l in 0..4 {
+                let nr = crate::fmadd32(kr[l], r[l], crate::fmadd32(-ki[l], i[l], ex * xg[l]));
+                let ni = crate::fmadd32(kr[l], i[l], ki[l] * r[l]);
+                r[l] = nr; i[l] = ni; sum += nr;
+            }
+            *out += sum;
+        }
+        mg.zr = r; mg.zi = i;
+        for l in 0..4 { e = crate::fmadd32(r[l], r[l], crate::fmadd32(i[l], i[l], e)); }
+    }
+    e
+}
+
 pub struct Modal {
-    fs: f64, nv: usize,
-    on: Vec<bool>, key: Vec<u32>, nm: Vec<usize>, zr: Vec<f64>, zi: Vec<f64>, kr: Vec<f64>, ki: Vec<f64>, xg: Vec<f64>,
-    c_n: Vec<usize>, c_len: Vec<usize>, env: Vec<f64>, env_step: Vec<f64>, fade: Vec<f64>, fade_step: Vec<f64>, pend: Vec<Option<Strike>>, dl: Vec<usize>,
-    pl: Vec<f64>, pr: Vec<f64>, pl_t: Vec<f64>, pr_t: Vec<f64>, e: Vec<f64>, snd: Vec<Sends>,
-    exc: Vec<f64>, vb: Vec<f64>, vl: Vec<f32>, vr: Vec<f32>,
-    queue: VecDeque<Strike>, damps: Vec<(u64, u32)>, wait_from: Option<u64>, max_wait: u64, max_starts: usize,
-    pub steals: u32, pub drops: u32, pub strikes: u32, frame: u64, n: usize,
+    fs: f64,
+    nv: usize,
+    voices: Vec<Voice>,
+    active_mask: u64,
+    exc: Vec<f32>,
+    vb: Vec<f32>,
+    vl: Vec<f32>,
+    vr: Vec<f32>,
+    queue: VecDeque<Strike>,
+    damps: Vec<(u64, u32)>,
+    wait_from: Option<u64>,
+    max_wait: u64,
+    max_starts: usize,
+    pub steals: u32,
+    pub drops: u32,
+    pub strikes: u32,
+    frame: u64,
+    n: usize,
 }
 impl Modal {
     pub fn new(fs: f64, voices: usize, max_block: usize) -> Self {
-        let v = voices; let vm = v * MAXM;
-        Modal { fs, nv: v, on: vec![false; v], key: vec![0; v], nm: vec![0; v], zr: vec![0.; vm], zi: vec![0.; vm], kr: vec![0.; vm], ki: vec![0.; vm], xg: vec![0.; vm],
-            c_n: vec![0; v], c_len: vec![0; v], env: vec![0.; v], env_step: vec![0.; v], fade: vec![0.; v], fade_step: vec![0.; v], pend: vec![None; v], dl: vec![0; v],
-            pl: vec![0.; v], pr: vec![0.; v], pl_t: vec![0.; v], pr_t: vec![0.; v], e: vec![0.; v], snd: vec![Sends::default(); v],
+        Modal {
+            fs, nv: voices, voices: vec![Voice::default(); voices], active_mask: 0,
             exc: vec![0.; max_block], vb: vec![0.; max_block], vl: vec![0.; max_block], vr: vec![0.; max_block],
-            queue: VecDeque::with_capacity(1024), damps: Vec::with_capacity(256), wait_from: None, max_wait: 8 * 128, max_starts: 4 * v,
-            steals: 0, drops: 0, strikes: 0, frame: 0, n: 128 }
+            queue: VecDeque::with_capacity(1024), damps: Vec::with_capacity(256), wait_from: None, max_wait: 8 * 128, max_starts: 4 * voices,
+            steals: 0, drops: 0, strikes: 0, frame: 0, n: 128,
+        }
     }
     pub fn strike(&mut self, s: Strike) { if self.queue.len() < self.queue.capacity() { self.queue.push_back(s) } else { self.drops += 1 } }
     /// A held note rings for its length, then a damper takes it off over 60 ms.
     pub fn damp(&mut self, at: u64, key: u32) { if self.damps.len() < self.damps.capacity() { self.damps.push((at, key)) } }
-    pub fn panic(&mut self) { self.queue.clear(); self.damps.clear(); for v in 0..self.nv { self.on[v] = false; self.pend[v] = None; } }
-    pub fn active(&self) -> usize { self.on.iter().filter(|x| **x).count() }
+    pub fn panic(&mut self) { self.queue.clear(); self.damps.clear(); self.active_mask = 0; for v in &mut self.voices { v.on = false; v.pend = None; } }
+    pub fn active(&self) -> usize {
+        if self.nv <= 64 { self.active_mask.count_ones() as usize } else { self.voices.iter().filter(|v| v.on).count() }
+    }
+    #[inline]
+    fn set_on(&mut self, vi: usize, on: bool) {
+        self.voices[vi].on = on;
+        if vi < 64 {
+            if on { self.active_mask |= 1u64 << vi; } else { self.active_mask &= !(1u64 << vi); }
+        }
+    }
     fn offset(&self, s: &Strike) -> usize { (s.at as i64 - self.frame as i64).clamp(0, self.n as i64 - 1) as usize }
-    fn load(&mut self, v: usize, d: &Strike, off: usize) {
-        let b = v * MAXM; let fs = self.fs; let mut k = 0;
+    fn load(&mut self, vi: usize, d: &Strike, off: usize) {
+        let fs = self.fs;
+        let inv_fs = 1. / fs;
+        let v = &mut self.voices[vi];
+        for g in &mut v.groups { g.kr = [0.; 4]; g.ki = [0.; 4]; g.xg = [0.; 4]; }
+        let mut k = 0;
         for i in 0..d.n.min(MAXM) {
             if d.f[i] >= fs * 0.45 || d.f[i] <= 0. { continue; }
-            let r = (-LN1000 / (d.t[i].max(0.01) * fs)).exp(); let w = TAU * d.f[i] / fs;
-            self.kr[b + k] = r * w.cos(); self.ki[b + k] = r * w.sin(); self.xg[b + k] = d.g[i] * d.amp; k += 1;
+            let r = crate::fast_exp(-LN1000 / (d.t[i].max(0.01) * fs));
+            let turns = d.f[i] * inv_fs;
+            let g = k >> 2;
+            let l = k & 3;
+            v.groups[g].kr[l] = (r * crate::fast_cos_turns(turns)) as f32;
+            v.groups[g].ki[l] = (r * crate::fast_sin_turns(turns)) as f32;
+            v.groups[g].xg[l] = (d.g[i] * d.amp) as f32;
+            k += 1;
         }
-        self.nm[v] = k;
-        let len = ((if d.contact != 0. { d.contact } else { 0.002 }) * fs).round().max(8.) as usize; self.c_len[v] = len; self.c_n[v] = len;
-        let p = d.pan.clamp(-1., 1.); let a = (p + 1.) * PI / 4.; self.pl_t[v] = a.cos(); self.pr_t[v] = a.sin(); self.dl[v] = off;
-        self.snd[v] = d.sends;
+        for rem in k..MAXM { v.groups[rem >> 2].zr[rem & 3] = 0.; v.groups[rem >> 2].zi[rem & 3] = 0.; }
+        v.ng = (k + 3) >> 2;
+        let len = ((if d.contact != 0. { d.contact } else { 0.002 }) * fs).round().max(8.) as usize;
+        v.c_len = len; v.c_n = len;
+        let p = d.pan.clamp(-1., 1.);
+        let turns = (p + 1.) * 0.125;
+        v.pl_t = crate::fast_cos_turns(turns) as f32;
+        v.pr_t = crate::fast_sin_turns(turns) as f32;
+        v.dl = off;
+        v.snd = d.sends;
     }
     /// false: every voice is already fading out, so the strike has to wait.
     fn start(&mut self, d: &mut Strike) -> bool {
         let off = self.offset(d);
-        for v in 0..self.nv { if self.on[v] && self.key[v] == d.key && self.fade[v] == 0. { self.strikes += 1; self.load(v, d, off); return true; } }
-        let free = (0..self.nv).find(|&v| !self.on[v]);
+        for vi in 0..self.nv {
+            let v = &self.voices[vi];
+            if v.on && v.key == d.key && v.fade == 0. { self.strikes += 1; self.load(vi, d, off); return true; }
+        }
+        let free = (0..self.nv).find(|&vi| !self.voices[vi].on);
         let poly = (8. / (8f64).max(self.active() as f64 + 1.)).sqrt();
         match free {
             None => {
-                let mut best = None; let mut be = f64::INFINITY;
-                for v in 0..self.nv { if self.fade[v] == 0. && self.e[v] < be { be = self.e[v]; best = Some(v); } }
+                let mut best = None; let mut be = f32::INFINITY;
+                for vi in 0..self.nv {
+                    let v = &self.voices[vi];
+                    if v.fade == 0. && v.e < be { be = v.e; best = Some(vi); }
+                }
                 let Some(b) = best else { return false };
-                self.strikes += 1; d.amp *= poly; self.steals += 1; self.fade[b] = 1.; self.fade_step[b] = 1. / 96.; self.pend[b] = Some(*d); true
+                self.strikes += 1; d.amp *= poly; self.steals += 1;
+                let v = &mut self.voices[b];
+                v.fade = 1.; v.fade_step = 1. / 96.; v.pend = Some(*d); true
             }
             Some(f) => { self.strikes += 1; d.amp *= poly; self.begin(f, d, off); true }
         }
     }
-    fn begin(&mut self, v: usize, d: &Strike, off: usize) {
-        let b = v * MAXM; for k in 0..MAXM { self.zr[b + k] = 0.; self.zi[b + k] = 0.; }
-        self.on[v] = true; self.key[v] = d.key; self.fade[v] = 0.; self.pend[v] = None; self.load(v, d, off); self.pl[v] = self.pl_t[v]; self.pr[v] = self.pr_t[v];
-        let a = d.attack; if a > 0.002 { self.env[v] = 0.; self.env_step[v] = 1. / (a * self.fs); } else { self.env[v] = 1.; self.env_step[v] = 0.; }
+    fn begin(&mut self, vi: usize, d: &Strike, off: usize) {
+        {
+            let v = &mut self.voices[vi];
+            for g in &mut v.groups { g.zr = [0.; 4]; g.zi = [0.; 4]; }
+            v.key = d.key; v.fade = 0.; v.pend = None;
+        }
+        self.set_on(vi, true);
+        self.load(vi, d, off);
+        let fs = self.fs;
+        let v = &mut self.voices[vi];
+        v.pl = v.pl_t; v.pr = v.pr_t;
+        let a = d.attack;
+        if a > 0.002 { v.env = 0.; v.env_step = (1. / (a * fs)) as f32; } else { v.env = 1.; v.env_step = 0.; }
     }
-    fn render_voice(&mut self, v: usize, n: usize, out_l: &mut [f32], out_r: &mut [f32]) {
-        let b = v * MAXM; let nm = self.nm[v];
-        let mut c_n = self.c_n[v]; let c_len = self.c_len[v]; let norm = 2. / c_len as f64;
+    fn render_voice(v: &mut Voice, exc: &mut [f32], vb: &mut [f32], n: usize, out_l: &mut [f32], out_r: &mut [f32]) -> Option<Strike> {
+        let exc = &mut exc[..n];
+        let vb = &mut vb[..n];
+        let out_l = &mut out_l[..n];
+        let out_r = &mut out_r[..n];
+        let ng = v.ng.min(GROUPS);
+        let mut c_n = v.c_n;
+        let c_len = v.c_len;
         let exciting = c_n > 0;
-        let mut delay = self.dl[v];
-        if exciting { for s in 0..n {
-            if delay > 0 { self.exc[s] = 0.; delay -= 1; }
-            else if c_n > 0 { let ph = (c_len - c_n) as f64 / c_len as f64 + 0.5 / c_len as f64; self.exc[s] = (1. - (TAU * ph).cos()) * 0.5 * norm; c_n -= 1; }
-            else { self.exc[s] = 0.; }
-        } }
-        self.vb[..n].fill(0.); self.c_n[v] = c_n; self.dl[v] = delay;
-        let mut e = 0.;
-        // partials ring independently; one that has decayed below -110 dB stops costing
-        for j in 0..nm {
-            let p = b + j;
-            if !(exciting || self.zr[p] * self.zr[p] + self.zi[p] * self.zi[p] > 1e-11) { continue; }
-            let (mut r, mut i) = (self.zr[p], self.zi[p]); let (a, c, g) = (self.kr[p], self.ki[p], self.xg[p]);
-            if exciting { for s in 0..n { let nr = a * r - c * i + self.exc[s] * g; i = a * i + c * r; r = nr; self.vb[s] += r; } }
-            else { for s in 0..n { let nr = a * r - c * i; i = a * i + c * r; r = nr; self.vb[s] += r; } }
-            self.zr[p] = r; self.zi[p] = i; e += r * r + i * i;
-        }
-        let (mut env, mut es, mut fl, mut pl, mut pr) = (self.env[v], self.env_step[v], self.fade[v], self.pl[v], self.pr[v]);
-        let fstep = self.fade_step[v]; let dl = (self.pl_t[v] - pl) / n as f64; let dr = (self.pr_t[v] - pr) / n as f64;
-        for s in 0..n {
-            if es > 0. { env += es; if env >= 1. { env = 1.; es = 0.; } }
-            let mut g = env;
-            if fl > 0. { fl = (fl - fstep).max(1e-9); g *= if fl <= 1e-9 { 0. } else { fl }; }
-            pl += dl; pr += dr; let x = self.vb[s] * g; out_l[s] += (x * pl) as f32; out_r[s] += (x * pr) as f32;
-        }
-        self.pl[v] = pl; self.pr[v] = pr; self.env[v] = env; self.env_step[v] = es; self.e[v] = e;
-        if fl > 0. {
-            self.fade[v] = fl;
-            if fl <= 1e-9 {
-                self.on[v] = false; self.fade[v] = 0.;
-                if let Some(d) = self.pend[v].take() { let off = self.offset(&d); self.begin(v, &d, off); self.render_voice(v, n, out_l, out_r); }
+        let mut delay = v.dl;
+        let e = if exciting {
+            let norm = (2. / c_len as f64) as f32;
+            let inv_clen = 1. / c_len as f64;
+            let (dsn, dcs) = (crate::fast_sin_turns(inv_clen), crate::fast_cos_turns(inv_clen));
+            let ph0 = (c_len - c_n) as f64 * inv_clen + 0.5 * inv_clen;
+            let (mut sn, mut cs) = (crate::fast_sin_turns(ph0), crate::fast_cos_turns(ph0));
+            for s in 0..n {
+                if delay > 0 {
+                    exc[s] = 0.; delay -= 1;
+                } else if c_n > 0 {
+                    exc[s] = ((1. - cs) * 0.5) as f32 * norm;
+                    let ncs = crate::fmadd(cs, dcs, -sn * dsn);
+                    let nsn = crate::fmadd(sn, dcs, cs * dsn);
+                    cs = ncs; sn = nsn;
+                    c_n -= 1;
+                } else {
+                    exc[s] = 0.;
+                }
             }
-        } else if !exciting && c_n == 0 && e < 1e-11 { self.on[v] = false; }
+            v.c_n = c_n; v.dl = delay;
+            step_modes_exciting(&mut v.groups, ng, exc, vb)
+        } else {
+            // Skip silent individual modes and silent 4-mode groups (below -110 dB)
+            let mut mask = 0u8;
+            for g in 0..ng {
+                let mg = &mut v.groups[g];
+                let mut ge = 0f32;
+                for l in 0..4 {
+                    let ml = crate::fmadd32(mg.zr[l], mg.zr[l], mg.zi[l] * mg.zi[l]);
+                    if ml <= 1e-11 { mg.zr[l] = 0.; mg.zi[l] = 0.; } else { ge += ml; }
+                }
+                if ge > 1e-11 { mask |= 1u8 << g; }
+            }
+            if mask == 0 {
+                v.e = 0.;
+                if v.fade > 0. {
+                    v.fade = (v.fade - v.fade_step * n as f32).max(1e-9);
+                    if v.fade <= 1e-9 { v.on = false; v.fade = 0.; return v.pend.take(); }
+                } else {
+                    v.on = false;
+                }
+                return None;
+            }
+            step_modes_steady(&mut v.groups, mask, vb)
+        };
+
+        let (mut env, mut es, mut fl, mut pl, mut pr) = (v.env, v.env_step, v.fade, v.pl, v.pr);
+        let fstep = v.fade_step;
+        let dl = (v.pl_t - pl) / n as f32;
+        let dr = (v.pr_t - pr) / n as f32;
+        if es == 0. && fl == 0. && dl == 0. && dr == 0. {
+            let gl = pl * env;
+            let gr = pr * env;
+            for s in 0..n {
+                let x = vb[s];
+                out_l[s] = crate::fmadd32(x, gl, out_l[s]);
+                out_r[s] = crate::fmadd32(x, gr, out_r[s]);
+            }
+        } else {
+            for s in 0..n {
+                if es > 0. { env += es; if env >= 1. { env = 1.; es = 0.; } }
+                let mut g = env;
+                if fl > 0. { fl = (fl - fstep).max(1e-9); g *= if fl <= 1e-9 { 0. } else { fl }; }
+                pl += dl; pr += dr;
+                let x = vb[s] * g;
+                out_l[s] = crate::fmadd32(x, pl, out_l[s]);
+                out_r[s] = crate::fmadd32(x, pr, out_r[s]);
+            }
+        }
+        v.pl = pl; v.pr = pr; v.env = env; v.env_step = es; v.e = e;
+        if fl > 0. {
+            v.fade = fl;
+            if fl <= 1e-9 {
+                v.on = false; v.fade = 0.;
+                return v.pend.take();
+            }
+        } else if !exciting && c_n == 0 && e < 1e-11 {
+            v.on = false;
+        }
+        None
     }
     /// One block: strikes due, damps, then every voice into dry (added), and into the field slots by its sends.
     pub(crate) fn process(&mut self, frame: u64, n: usize, dry_l: &mut [f32], dry_r: &mut [f32], aux: &mut Aux) -> usize {
@@ -197,25 +569,69 @@ impl Modal {
             while i < self.damps.len() {
                 let (at, key) = self.damps[i];
                 if at >= end { i += 1; continue; }
-                for v in 0..self.nv { if self.on[v] && self.key[v] == key && self.fade[v] == 0. { self.fade[v] = 1.; self.fade_step[v] = 1. / (self.fs * 0.06); self.pend[v] = None; } }
+                let fstep = (1. / (self.fs * 0.06)) as f32;
+                for v in &mut self.voices {
+                    if v.on && v.key == key && v.fade == 0. { v.fade = 1.; v.fade_step = fstep; v.pend = None; }
+                }
                 self.damps.swap_remove(i);
             }
         }
         let mut voices = 0;
-        for v in 0..self.nv {
-            if !self.on[v] { continue; }
-            voices += 1;
-            let sd = self.snd[v];
-            // a voice in a field renders on its own, then goes to the dry mix at its dry level and to each field it is in
-            if !sd.any() && sd.dry == 1. && sd.tap == crate::tap::NO_TAP { self.render_voice(v, n, dry_l, dry_r); continue; }
-            let (mut vl, mut vr) = (std::mem::take(&mut self.vl), std::mem::take(&mut self.vr));
-            vl[..n].fill(0.); vr[..n].fill(0.);
-            self.render_voice(v, n, &mut vl, &mut vr);
-            for s in 0..n { dry_l[s] += vl[s] * sd.dry; dry_r[s] += vr[s] * sd.dry; }
-            aux.taps.add(sd.tap, 0, &vl[..n], &vr[..n]);
-            for k in 0..FIELD_SLOTS { let a = sd.amt[k]; if a == 0. { continue; } let (al, ar) = aux.take(k); for s in 0..n { al[s] += vl[s] * a; ar[s] += vr[s] * a; } }
-            self.vl = vl; self.vr = vr;
+        if self.nv <= 64 {
+            let mut mask = self.active_mask;
+            while mask != 0 {
+                let vi = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                voices += 1;
+                self.render_one(vi, n, dry_l, dry_r, aux);
+            }
+        } else {
+            for vi in 0..self.nv {
+                if !self.voices[vi].on { continue; }
+                voices += 1;
+                self.render_one(vi, n, dry_l, dry_r, aux);
+            }
         }
         voices
+    }
+    #[inline]
+    fn render_one(&mut self, vi: usize, n: usize, dry_l: &mut [f32], dry_r: &mut [f32], aux: &mut Aux) {
+        let sd = self.voices[vi].snd;
+        if !sd.any() && sd.dry == 1. && sd.tap == crate::tap::NO_TAP {
+            let pend = Self::render_voice(&mut self.voices[vi], &mut self.exc, &mut self.vb, n, dry_l, dry_r);
+            if !self.voices[vi].on && vi < 64 { self.active_mask &= !(1u64 << vi); }
+            if let Some(d) = pend {
+                let off = self.offset(&d);
+                self.begin(vi, &d, off);
+                let _ = Self::render_voice(&mut self.voices[vi], &mut self.exc, &mut self.vb, n, dry_l, dry_r);
+                if !self.voices[vi].on && vi < 64 { self.active_mask &= !(1u64 << vi); }
+            }
+            return;
+        }
+        self.vl[..n].fill(0.); self.vr[..n].fill(0.);
+        let pend = Self::render_voice(&mut self.voices[vi], &mut self.exc, &mut self.vb, n, &mut self.vl, &mut self.vr);
+        if !self.voices[vi].on && vi < 64 { self.active_mask &= !(1u64 << vi); }
+        if let Some(d) = pend {
+            let off = self.offset(&d);
+            self.begin(vi, &d, off);
+            let _ = Self::render_voice(&mut self.voices[vi], &mut self.exc, &mut self.vb, n, &mut self.vl, &mut self.vr);
+            if !self.voices[vi].on && vi < 64 { self.active_mask &= !(1u64 << vi); }
+        }
+        let vl = &self.vl[..n];
+        let vr = &self.vr[..n];
+        for s in 0..n {
+            dry_l[s] = crate::fmadd32(vl[s], sd.dry, dry_l[s]);
+            dry_r[s] = crate::fmadd32(vr[s], sd.dry, dry_r[s]);
+        }
+        aux.taps.add(sd.tap, 0, vl, vr);
+        for k in 0..FIELD_SLOTS {
+            let a = sd.amt[k];
+            if a == 0. { continue; }
+            let (al, ar) = aux.take(k);
+            for s in 0..n {
+                al[s] = crate::fmadd32(vl[s], a, al[s]);
+                ar[s] = crate::fmadd32(vr[s], a, ar[s]);
+            }
+        }
     }
 }

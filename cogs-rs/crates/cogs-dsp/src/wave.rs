@@ -23,6 +23,26 @@ pub const MOTION_POINTS: usize = 128;
 #[derive(Clone, Copy, Debug)]
 struct Route { s: usize, d: usize, amt: f64, bi: bool, ax: Option<usize>, ai: bool, cv: f64 }
 
+#[derive(Clone, Copy, Debug)]
+struct ModDest { idx: u16, base: f64, min: f64, span: f64, curve: Curve }
+impl ModDest {
+    fn new(params: &[ParamDef], idx: u16, base: f64) -> Self {
+        let p = &params[idx as usize];
+        let span = if p.curve == Curve::Log { (p.max / p.min).log2() } else { p.max - p.min };
+        ModDest { idx, base, min: p.min, span, curve: p.curve }
+    }
+    #[inline(always)]
+    fn denorm(&self, n: f64) -> f64 {
+        let n = n.clamp(0., 1.);
+        match self.curve {
+            Curve::Log => self.min * crate::fast_exp2(n * self.span),
+            Curve::Time => crate::fmadd(self.span, n * n * n, self.min),
+            Curve::Int => crate::params::js_round(crate::fmadd(self.span, n, self.min)),
+            Curve::Lin => crate::fmadd(self.span, n, self.min),
+        }
+    }
+}
+
 /// A patch compiled for the voices: knob positions normalised, routes packed, a table for each oscillator.
 /// Build it off the audio thread (a harmonics table is an FFT per mip) and send it in `Cmd::Patch`.
 pub struct CompiledPatch {
@@ -30,9 +50,17 @@ pub struct CompiledPatch {
     val: [f64; NP],
     routes: Vec<Route>,
     modded: Vec<u16>,
+    voice_routes: Vec<Route>,
+    voice_dests: Vec<ModDest>,
+    all_dests: Vec<ModDest>,
     used_src: u32,
+    voice_used_src: u32,
+    voice_dyn_src: u32,
+    lfo_rate_modded: u8,
     fx_routes: Vec<Route>,
-    fx_modded: Vec<u16>,
+    fx_dests: Vec<ModDest>,
+    fx_active: [bool; 9],
+    fx_has_tail: bool,
     any_fx: bool,
     tabs: [Arc<WaveTable>; WAVE_OSCS],
     harm: [[f64; WAVE_HARMS]; WAVE_OSCS],
@@ -40,6 +68,7 @@ pub struct CompiledPatch {
     warp_mode: [u8; WAVE_OSCS],
     warp_mode2: [u8; WAVE_OSCS],
     ftype: [u8; WAVE_OSCS],
+    fenv_needed: [bool; WAVE_OSCS],
     lfo_shape: [u8; WAVE_LFOS],
     lfo_retrig: [bool; WAVE_LFOS],
     lfo_sync: [f64; WAVE_LFOS],
@@ -74,7 +103,10 @@ impl CompiledPatch {
         }
         let mut routes = Vec::new();
         let mut modded: Vec<u16> = Vec::new();
+        let mut voice_routes = Vec::new();
+        let mut voice_modded: Vec<u16> = Vec::new();
         let mut used_src: u32 = 0;
+        let mut voice_used_src: u32 = 0;
         let mut fx_routes = Vec::new();
         let mut fx_modded: Vec<u16> = Vec::new();
         for m in &p.mods {
@@ -82,14 +114,48 @@ impl CompiledPatch {
             let r = Route { s: m.src as usize, d: m.dst as usize, amt: m.amt, bi: m.bi, ax: m.aux.map(|a| a as usize), ai: m.aux_inv, cv: m.curve };
             if r.s < 32 { used_src |= 1u32 << r.s; }
             if let Some(a) = r.ax { if a < 32 { used_src |= 1u32 << a; } }
-            if r.s >= SRC_MAC0 && r.s < SRC_MAC0 + WAVE_MACROS && is_fx_param(r.d) {
-                fx_routes.push(r);
-                if !fx_modded.contains(&m.dst) { fx_modded.push(m.dst); }
+            if is_fx_param(r.d) {
+                if r.s >= SRC_MAC0 && r.s < SRC_MAC0 + WAVE_MACROS {
+                    fx_routes.push(r);
+                    if !fx_modded.contains(&m.dst) { fx_modded.push(m.dst); }
+                }
+            } else {
+                if r.s < 32 { voice_used_src |= 1u32 << r.s; }
+                if let Some(a) = r.ax { if a < 32 { voice_used_src |= 1u32 << a; } }
+                voice_routes.push(r);
+                if !voice_modded.contains(&m.dst) { voice_modded.push(m.dst); }
             }
             routes.push(r);
             if !modded.contains(&m.dst) { modded.push(m.dst); }
         }
-        let any_fx = p.fx_on.iter().any(|&x| x);
+        // Dynamic per-slice sources: ENVs (0..4) and LFOs (4..8)
+        let voice_dyn_src = voice_used_src & ((1u32 << (SRC_LFO0 + WAVE_LFOS)) - 1);
+        let mut lfo_rate_modded = 0u8;
+        for i in 0..WAVE_LFOS {
+            if voice_modded.contains(&((P_LFO0 + 2 * i) as u16)) { lfo_rate_modded |= 1u8 << i; }
+        }
+        let voice_dests: Vec<ModDest> = voice_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
+        let all_dests: Vec<ModDest> = modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
+        let fx_dests: Vec<ModDest> = fx_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
+        let is_fx_mod = |idx: usize| fx_modded.contains(&(idx as u16));
+        let mut fx_active = p.fx_on;
+        if fx_active[FX_HYPER] && val[HYPER_MIX] <= 0. && val[HYPER_DIM] <= 0. && !is_fx_mod(HYPER_MIX) && !is_fx_mod(HYPER_DIM) { fx_active[FX_HYPER] = false; }
+        if fx_active[FX_DIST] && ((val[DIST_MIX] <= 0. && !is_fx_mod(DIST_MIX)) || (p.dist_mode != 3 && val[DIST_DRIVE] <= 0. && !is_fx_mod(DIST_DRIVE))) { fx_active[FX_DIST] = false; }
+        if fx_active[FX_FLANGER] && val[FLANGER_MIX] <= 0. && !is_fx_mod(FLANGER_MIX) { fx_active[FX_FLANGER] = false; }
+        if fx_active[FX_PHASER] && val[PHASER_MIX] <= 0. && !is_fx_mod(PHASER_MIX) { fx_active[FX_PHASER] = false; }
+        if fx_active[FX_CHORUS] && val[CHORUS_MIX] <= 0. && !is_fx_mod(CHORUS_MIX) { fx_active[FX_CHORUS] = false; }
+        if fx_active[FX_DELAY] && val[DELAY_MIX] <= 0. && val[DELAY_FB] <= 0. && !is_fx_mod(DELAY_MIX) && !is_fx_mod(DELAY_FB) { fx_active[FX_DELAY] = false; }
+        if fx_active[FX_REVERB] && val[REVERB_MIX] <= 0. && !is_fx_mod(REVERB_MIX) { fx_active[FX_REVERB] = false; }
+        if fx_active[FX_COMP] && val[COMP_RATIO] <= 1.0 && val[COMP_GAIN] == 0.0 && !is_fx_mod(COMP_RATIO) && !is_fx_mod(COMP_GAIN) { fx_active[FX_COMP] = false; }
+        if fx_active[FX_EQ]
+            && val[EQ_LOW] == 0. && val[EQ_M1] == 0. && val[EQ_M2] == 0. && val[EQ_HIGH] == 0.
+            && !is_fx_mod(EQ_LOW) && !is_fx_mod(EQ_M1) && !is_fx_mod(EQ_M2) && !is_fx_mod(EQ_HIGH)
+        {
+            fx_active[FX_EQ] = false;
+        }
+        let any_fx = fx_active.iter().any(|&x| x);
+        let fx_has_tail = fx_active[FX_HYPER] || fx_active[FX_FLANGER] || fx_active[FX_PHASER] || fx_active[FX_CHORUS] || fx_active[FX_DELAY] || fx_active[FX_REVERB];
+        let fenv_needed = std::array::from_fn(|i| p.osc[i].filter != 0 && (val[i * OSC_N + O_FAMT] != 0. || modded.contains(&((i * OSC_N + O_FAMT) as u16))));
         let tabs = std::array::from_fn(|i| {
             let o = &p.osc[i];
             if o.table == 1 {
@@ -98,10 +164,11 @@ impl CompiledPatch {
             } else { builtin()[o.table as usize].clone() }
         });
         CompiledPatch {
-            base, val, routes, modded, used_src, fx_routes, fx_modded, any_fx, tabs,
+            base, val, routes, modded, voice_routes, voice_dests, all_dests, used_src, voice_used_src, voice_dyn_src, lfo_rate_modded, fx_routes, fx_dests, fx_active, fx_has_tail, any_fx, tabs,
             harm: std::array::from_fn(|i| if p.osc[i].table == 1 { p.osc[i].harm } else { [f64::NAN; WAVE_HARMS] }),
             on: std::array::from_fn(|i| p.osc[i].on), warp_mode: std::array::from_fn(|i| p.osc[i].warp_mode),
             warp_mode2: std::array::from_fn(|i| p.osc[i].warp2_mode), ftype: std::array::from_fn(|i| p.osc[i].filter),
+            fenv_needed,
             lfo_shape: std::array::from_fn(|i| p.lfo[i].shape), lfo_retrig: std::array::from_fn(|i| p.lfo[i].retrig),
             lfo_sync: std::array::from_fn(|i| LFO_SYNCS[p.lfo[i].sync as usize].1),
             mode: p.voice_mode, always: p.glide_always, glide_scale: p.glide_scale, amp_on: p.amp_on, fx_on: p.fx_on, fx_order: p.fx_order,
@@ -113,9 +180,10 @@ impl CompiledPatch {
     pub fn modded(&self) -> &[u16] { &self.modded }
     /// how long the rack rings on after its last note: the delay's echoes, the reverb's tail, or a short while
     fn fx_tail(&self, fxv: &[f64; NP]) -> f64 {
-        let d = if self.fx_on[FX_DELAY] { 2. + 12. * self.val[DELAY_FB] } else { 0. };
-        let r = if self.fx_on[FX_REVERB] { 1. + self.val[REVERB_PREDELAY] + 2.4 * self.val[REVERB_DECAY].max(fxv[REVERB_DECAY]) } else { 0. };
-        d.max(r).max(if self.fx_on.iter().any(|x| *x) { 0.3 } else { 0. })
+        if !self.fx_has_tail { return 0.; }
+        let d = if self.fx_active[FX_DELAY] { 2. + 12. * self.val[DELAY_FB] } else { 0. };
+        let r = if self.fx_active[FX_REVERB] { 1. + self.val[REVERB_PREDELAY] + 2.4 * self.val[REVERB_DECAY].max(fxv[REVERB_DECAY]) } else { 0. };
+        d.max(r).max(0.3)
     }
 }
 
@@ -151,14 +219,14 @@ pub(crate) fn motion_at(p: &MotionProg, frame: f64, fs: f64) -> f64 {
 #[derive(Clone, Copy, Default)]
 struct Env { st: u8, lv: f64 }
 #[derive(Clone, Copy)]
-struct EnvCoefs { a: f64, d: f64, r: f64, c0: f64, c1: f64, c2: f64, d_sl: f64, r_sl: f64 }
+struct EnvCoefs { a: f64, d: f64, r: f64, c0: f64, a_sl: f64, c1: f64, c2: f64, d_sl: f64, r_sl: f64 }
 impl Default for EnvCoefs {
-    fn default() -> Self { EnvCoefs { a: -1., d: -1., r: -1., c0: 0., c1: 0., c2: 0., d_sl: 0., r_sl: 0. } }
+    fn default() -> Self { EnvCoefs { a: -1., d: -1., r: -1., c0: 0., a_sl: 0., c1: 0., c2: 0., d_sl: 0., r_sl: 0. } }
 }
 #[derive(Clone, Copy)]
 struct OscState {
-    ph: [f64; 8], env: Env, fenv: Env, ec: EnvCoefs, fc: EnvCoefs, z: [f64; 8], mph: f64,
-    flt_cut: f64, flt_res: f64, flt_a1: f64, flt_a2: f64, flt_a3: f64, flt_k: f64,
+    ph: [f64; 8], env: Env, fenv: Env, ec: EnvCoefs, fc: EnvCoefs, z: [f32; 8], mph: f64,
+    flt_cut: f64, flt_res: f64, flt_a1: f32, flt_a2: f32, flt_a3: f32, flt_k: f32,
     uni_nu: usize, uni_span: f64, uni_pan: f64, uni_spread: f64, uni_blend: f64, uni_level: f64,
     uni_det: [f64; 8], uni_gl: [f64; 8], uni_gr: [f64; 8],
 }
@@ -176,13 +244,13 @@ impl Default for OscState {
 struct LfoState { ph: f64, held: f64, prev: f64 }
 
 struct Voice {
-    on: bool, slot: usize, ver: u64, vals: [f64; NP], src: [f64; NS], osc: [OscState; WAVE_OSCS], envs: [Env; WAVE_ENVS], ecs: [EnvCoefs; WAVE_ENVS],
+    on: bool, mod_dirty: bool, slot: usize, ver: u64, vals: [f64; NP], src: [f64; NS], osc: [OscState; WAVE_OSCS], envs: [Env; WAVE_ENVS], ecs: [EnvCoefs; WAVE_ENVS],
     lfo: [LfoState; WAVE_LFOS], aenv: Env, aec: EnvCoefs, sub_ph: f64, nz: f64, dl: f64, dr: f64, kill: f64, age: u64, released: bool, key: u32,
     midi: f64, from: f64, glide_t: f64, t0: f64, off_at: f64, amp: f64, pan: f64, dark: f64, pl_u: f64, pr_u: f64, dc: f64, vel: f64, rand: f64, sends: Sends,
 }
 impl Voice {
     fn new() -> Self {
-        Voice { on: false, slot: 0, ver: 0, vals: [0.; NP], src: [0.; NS], osc: [OscState::default(); 3], envs: [Env::default(); 4], ecs: [EnvCoefs::default(); 4],
+        Voice { on: false, mod_dirty: true, slot: 0, ver: 0, vals: [0.; NP], src: [0.; NS], osc: [OscState::default(); 3], envs: [Env::default(); 4], ecs: [EnvCoefs::default(); 4],
             lfo: [LfoState { ph: 0., held: 0.5, prev: 0.5 }; 4], aenv: Env::default(), aec: EnvCoefs::default(), sub_ph: 0., nz: 0., dl: 0., dr: 0., kill: 0., age: 0, released: false, key: 0,
             midi: 60., from: 60., glide_t: 0., t0: 0., off_at: 0., amp: 0., pan: 0., dark: 0., pl_u: 1., pr_u: 1., dc: 1., vel: 0., rand: 0., sends: Sends::default() }
     }
@@ -223,7 +291,7 @@ impl FxState {
 }
 
 struct PartSlot {
-    used: bool, id: u32, cp: Option<Arc<CompiledPatch>>, ver: u64, fx_ver: u64, mac: [f64; WAVE_MACROS], motions: [Option<Motion>; WAVE_MACROS],
+    used: bool, has_motions: bool, id: u32, cp: Option<Arc<CompiledPatch>>, ver: u64, fx_ver: u64, mac: [f64; WAVE_MACROS], motions: [Option<Motion>; WAVE_MACROS], lfo_rates: [f64; WAVE_LFOS],
     last: Option<f64>, bus_l: [f32; BLOCK], bus_r: [f32; BLOCK], fx: FxState, fxv: [f64; NP], quiet: f64, live: bool,
 }
 
@@ -241,12 +309,14 @@ impl Aux {
     }
 }
 
-struct Scratch { ol: [f64; WSLICE], or: [f64; WSLICE], mix_l: [f64; WSLICE], mix_r: [f64; WSLICE], bws: [f64; 8] }
+struct Scratch { ol: [f32; WSLICE], or: [f32; WSLICE], mix_l: [f32; WSLICE], mix_r: [f32; WSLICE], bws: [f64; 8] }
 
 pub struct WaveSynth {
     fs: f64,
+    inv_fs: f64,
     pub bpm: f64,
     voices: Vec<Voice>,
+    active_mask: u32,
     slots: Vec<PartSlot>,
     sc: Scratch,
     queue: Vec<NoteMsg>,
@@ -271,29 +341,52 @@ fn wrap_pos1(x: f64) -> f64 { if x >= 1. { x - (x as u64) as f64 } else { x } }
 #[inline(always)]
 fn floor_i64(x: f64) -> i64 { let i = x as i64; if x < i as f64 { i - 1 } else { i } }
 
-/* envelopes: linear attack, exponential decay and release, each reaching ~1% in its time */
-#[inline]
-fn env_coefs(c: &mut EnvCoefs, a: f64, d: f64, r: f64, fs: f64) {
-    if c.a == a && c.d == d && c.r == r { return; }
-    c.a = a; c.d = d; c.r = r;
-    c.c0 = 1. / (a.max(0.0005) * fs);
-    c.c1 = crate::fast_exp(-4.6 / (d.max(0.001) * fs));
-    c.c2 = crate::fast_exp(-4.6 / (r.max(0.001) * fs));
-    c.d_sl = c.c1.powi(WSLICE as i32);
-    c.r_sl = c.c2.powi(WSLICE as i32);
+/* envelopes: linear attack, exponential decay and release, each reaching ~1% in its time.
+ * Per-stage coefficients are cached independently and recomputed only when the active stage's time changes. */
+#[inline(always)]
+fn pow32(x: f64) -> f64 {
+    let x = x * x; let x = x * x; let x = x * x; let x = x * x; x * x
 }
-/// An envelope stepped a whole slice at once, in closed form.
+#[cold]
+#[inline(never)]
+fn env_recalc_a(c: &mut EnvCoefs, a: f64, fs: f64) {
+    c.a = a;
+    c.c0 = 1. / (a.max(0.0005) * fs);
+    c.a_sl = c.c0 * WSLICE as f64;
+}
+#[cold]
+#[inline(never)]
+fn env_recalc_d(c: &mut EnvCoefs, d: f64, fs: f64) {
+    c.d = d;
+    c.c1 = crate::fast_exp(-4.6 / (d.max(0.001) * fs));
+    c.d_sl = pow32(c.c1);
+}
+#[cold]
+#[inline(never)]
+fn env_recalc_r(c: &mut EnvCoefs, r: f64, fs: f64) {
+    c.r = r;
+    c.c2 = crate::fast_exp(-4.6 / (r.max(0.001) * fs));
+    c.r_sl = pow32(c.c2);
+}
+/// An envelope stepped a whole slice at once using cached per-stage coefficients.
 #[inline]
-fn env_skip(e: &mut Env, c: &EnvCoefs, s: f64, n: usize) -> f64 {
+fn env_step(e: &mut Env, c: &mut EnvCoefs, a: f64, d: f64, s: f64, r: f64, n: usize, fs: f64) -> f64 {
     match e.st {
-        1 => { e.lv += c.c0 * n as f64; if e.lv >= 1. { e.lv = 1.; e.st = 2; } }
+        0 => return 0.,
+        1 => {
+            if c.a != a { env_recalc_a(c, a, fs); }
+            e.lv += if n == WSLICE { c.a_sl } else { c.c0 * n as f64 };
+            if e.lv >= 1. { e.lv = 1.; e.st = 2; }
+        }
         2 => {
+            if c.d != d { env_recalc_d(c, d, fs); }
             let k = if n == WSLICE { c.d_sl } else { c.c1.powi(n as i32) };
             e.lv = crate::fmadd(e.lv - s, k, s);
             if (e.lv - s).abs() < 1e-5 { e.lv = s; e.st = if s > 0. { 3 } else { 0 }; }
         }
-        3 => e.lv = s,
+        3 => { e.lv = s; }
         4 => {
+            if c.r != r { env_recalc_r(c, r, fs); }
             let k = if n == WSLICE { c.r_sl } else { c.c2.powi(n as i32) };
             e.lv *= k;
             if e.lv < 1e-5 { e.lv = 0.; e.st = 0; }
@@ -311,7 +404,12 @@ fn warp_q(mode: u8, q: f64, w: f64, m: f64) -> f64 {
     if w == 0. { return q; }
     let a = w.abs();
     match mode {
-        1 => if w > 0. { q.powf(1. + 3. * w) } else { 1. - (1. - q).powf(1. - 3. * w) },
+        1 => if w > 0. {
+            if q <= 0. { 0. } else { crate::fast_exp2((1. + 3. * w) * crate::fast_log2(q)) }
+        } else {
+            let u = 1. - q;
+            if u <= 0. { 1. } else { 1. - crate::fast_exp2((1. - 3. * w) * crate::fast_log2(u)) }
+        },
         2 => wrap_pos1(q * (1. + a * 7.)),
         3 => { let d = 1. - 0.95 * a; if q < d { q / d } else { -1. } }
         4 => { let d = 0.5 + 0.45 * w; if q < d { q * 0.5 / d } else { 0.5 + (q - d) * 0.5 / (1. - d) } }
@@ -397,8 +495,8 @@ impl WaveSynth {
     pub fn new(fs: f64, parts: usize, delays: usize, verbs: usize) -> Self {
         builtin();
         WaveSynth {
-            fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(),
-            slots: (0..parts).map(|_| PartSlot { used: false, id: 0, cp: None, ver: 0, fx_ver: 0, mac: [0.; 8], motions: [None; 8], last: None,
+            fs, inv_fs: 1. / fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(), active_mask: 0,
+            slots: (0..parts).map(|_| PartSlot { used: false, has_motions: false, id: 0, cp: None, ver: 0, fx_ver: 0, mac: [0.; 8], motions: [None; 8], lfo_rates: [0.; WAVE_LFOS], last: None,
                 bus_l: [0.; BLOCK], bus_r: [0.; BLOCK], fx: FxState::new(), fxv: [0.; NP], quiet: 1e9, live: false }).collect(),
             sc: Scratch { ol: [0.; WSLICE], or: [0.; WSLICE], mix_l: [0.; WSLICE], mix_r: [0.; WSLICE], bws: [0.; 8] },
             queue: Vec::with_capacity(512), offs: Vec::with_capacity(512),
@@ -413,7 +511,7 @@ impl WaveSynth {
         if let Some(i) = self.slot_of(part) { return Some(i); }
         let i = self.slots.iter().position(|s| !s.used)?;
         let s = &mut self.slots[i];
-        s.used = true; s.id = part; s.cp = None; s.fx_ver = 0; s.motions = [None; 8]; s.last = None; s.quiet = 1e9; s.live = false;
+        s.used = true; s.has_motions = false; s.id = part; s.cp = None; s.fx_ver = 0; s.motions = [None; 8]; s.last = None; s.quiet = 1e9; s.live = false;
         s.fx.reset();
         Some(i)
     }
@@ -436,7 +534,7 @@ impl WaveSynth {
     #[inline(never)]
     pub fn remove_part(&mut self, part: u32) -> Option<Arc<CompiledPatch>> {
         let i = self.slot_of(part)?;
-        for v in &mut self.voices { if v.on && v.slot == i { v.on = false; } }
+        for (vi, v) in self.voices.iter_mut().enumerate() { if v.on && v.slot == i { v.on = false; self.active_mask &= !(1u32 << vi); } }
         let s = &mut self.slots[i];
         s.used = false;
         if let Some(d) = s.fx.db.take() { self.delays.push(d); }
@@ -458,11 +556,12 @@ impl WaveSynth {
                 s.motions[slot] = Some(Motion { p, g, y });
             }
         }
+        s.has_motions = s.motions.iter().any(|m| m.is_some());
     }
     pub fn note(&mut self, m: NoteMsg) { if self.queue.len() < self.queue.capacity() { self.queue.push(m) } else { self.dropped += 1 } }
     pub fn off(&mut self, at: f64, key: u32) { if self.offs.len() < self.offs.capacity() { self.offs.push((at, key)) } else { self.dropped += 1 } }
-    pub fn panic(&mut self) { for v in &mut self.voices { v.on = false; } self.queue.clear(); self.offs.clear(); }
-    pub fn voices(&self) -> usize { self.voices.iter().filter(|v| v.on).count() }
+    pub fn panic(&mut self) { for v in &mut self.voices { v.on = false; } self.active_mask = 0; self.queue.clear(); self.offs.clear(); }
+    pub fn voices(&self) -> usize { self.active_mask.count_ones() as usize }
     /// Where the watched part's newest note had each routed knob (normalised) in the last block: (knob, position)
     /// pairs into out; returns how many.
     pub fn watched_into(&self, out: &mut [(u16, f64)]) -> usize {
@@ -497,7 +596,7 @@ impl WaveSynth {
             let gt = glide_time(&cp, from, m.midi);
             let v = &mut self.voices[mi];
             v.from = from; v.midi = m.midi; v.t0 = m.at; v.sends = m.sends; v.key = m.key; v.age = frame; v.amp = m.amp;
-            v.vel = m.vel.clamp(0., 1.); v.glide_t = gt; v.off_at = m.at + m.hold.max(cp.val[P_GATE]) * fs;
+            v.vel = m.vel.clamp(0., 1.); v.glide_t = gt; v.off_at = m.at + m.hold.max(cp.val[P_GATE]) * fs; v.mod_dirty = true;
             self.slots[si].last = Some(m.midi);
             if cp.mode == 1 || !held { for o in &mut v.osc { o.env.st = 1; o.fenv.st = 1; } for e in &mut v.envs { e.st = 1; } v.aenv.st = 1; }
             v.released = false;
@@ -512,7 +611,7 @@ impl WaveSynth {
         for x in &mut r { *x = self.rng.next(); }
         let frame = self.frame;
         let v = &mut self.voices[vi];
-        v.on = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
+        v.on = true; self.active_mask |= 1u32 << vi; v.mod_dirty = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
         v.glide_t = glide_time(&cp, from, m.midi);
         v.amp = m.amp; v.pan = m.pan; v.dark = m.dark;
         let p_turns = (v.pan.clamp(-1., 1.) + 1.) * 0.125;
@@ -544,42 +643,71 @@ impl WaveSynth {
         self.streams = 0.;
         self.w_age = -1;
         self.w_slot = self.watch.and_then(|p| self.slot_of(p));
-        let mut at = 0;
-        while at < n {
-            let sl = WSLICE.min(n - at);
-            let t = (frame + (at + sl) as u64) as f64;
-            // motions
-            let fnow = (frame + at as u64) as f64;
+        let any_motions = self.slots.iter().any(|s| s.used && s.has_motions);
+        if self.active_mask != 0 || !self.queue.is_empty() || !self.offs.is_empty() || any_motions {
+            // Hoist block-constant LFO rates per used slot
+            let bpm_hz = self.bpm * (1. / 60.);
             for s in self.slots.iter_mut() {
                 if !s.used { continue; }
-                for k in 0..WAVE_MACROS { if let Some(mo) = &mut s.motions[k] { let x = motion_at(&mo.p, fnow, fs); mo.y += (x - mo.y) * mo.g; if s.cp.is_some() { s.mac[k] = mo.y; } } }
+                if let Some(cp) = &s.cp {
+                    for i in 0..WAVE_LFOS {
+                        let b = cp.lfo_sync[i];
+                        s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
+                    }
+                }
             }
-            let mut i = 0;
-            while i < self.queue.len() { if self.queue[i].at < t { let m = self.queue.remove(i); self.start(&m); } else { i += 1; } }
-            let mut i = 0;
-            while i < self.offs.len() {
-                if self.offs[i].0 < t {
-                    let key = self.offs.remove(i).1;
-                    for v in &mut self.voices { if v.on && v.key == key && !v.released { release(v); } }
-                } else { i += 1; }
+            let mut at = 0;
+            while at < n {
+                let sl = WSLICE.min(n - at);
+                let t = (frame + (at + sl) as u64) as f64;
+                if any_motions {
+                    let fnow = (frame + at as u64) as f64;
+                    for s in self.slots.iter_mut() {
+                        if !s.used || !s.has_motions { continue; }
+                        for k in 0..WAVE_MACROS { if let Some(mo) = &mut s.motions[k] { let x = motion_at(&mo.p, fnow, fs); mo.y += (x - mo.y) * mo.g; if s.cp.is_some() { s.mac[k] = mo.y; } } }
+                    }
+                }
+                if !self.queue.is_empty() {
+                    let mut i = 0;
+                    while i < self.queue.len() { if self.queue[i].at < t { let m = self.queue.remove(i); self.start(&m); } else { i += 1; } }
+                }
+                if !self.offs.is_empty() {
+                    let mut i = 0;
+                    while i < self.offs.len() {
+                        if self.offs[i].0 < t {
+                            let key = self.offs.remove(i).1;
+                            let mut om = self.active_mask;
+                            while om != 0 {
+                                let vi = om.trailing_zeros() as usize;
+                                om &= om - 1;
+                                let v = &mut self.voices[vi];
+                                if v.key == key && !v.released { release(v); }
+                            }
+                        } else { i += 1; }
+                    }
+                }
+                let mut vm = self.active_mask;
+                while vm != 0 {
+                    let vi = vm.trailing_zeros() as usize;
+                    vm &= vm - 1;
+                    let si = self.voices[vi].slot;
+                    let s = &mut self.slots[si];
+                    if !s.live { s.live = true; s.bus_l[..n].fill(0.); s.bus_r[..n].fill(0.); }
+                    self.sc.mix_l[..sl].fill(0.); self.sc.mix_r[..sl].fill(0.);
+                    self.render(vi, sl, at, aux);
+                    if !self.voices[vi].on { self.active_mask &= !(1u32 << vi); }
+                }
+                at += sl;
             }
-            for vi in 0..self.voices.len() {
-                if !self.voices[vi].on { continue; }
-                let si = self.voices[vi].slot;
-                let s = &mut self.slots[si];
-                if !s.live { s.live = true; s.bus_l.fill(0.); s.bus_r.fill(0.); }
-                self.sc.mix_l[..sl].fill(0.); self.sc.mix_r[..sl].fill(0.);
-                self.render(vi, sl, at, aux);
-            }
-            at += sl;
         }
         // each patch's voices are summed on its bus and go through its FX rack; a rack with a tail keeps running
         let bpm = self.bpm;
         for s in self.slots.iter_mut() {
+            if !s.used { continue; }
             let Some(cp) = &s.cp else { continue };
             if s.live { s.quiet = 0.; } else {
-                if !cp.any_fx || s.quiet > cp.fx_tail(&s.fxv) * fs { continue; }
-                s.quiet += n as f64; s.bus_l.fill(0.); s.bus_r.fill(0.);
+                if !cp.fx_has_tail || s.quiet > cp.fx_tail(&s.fxv) * fs { continue; }
+                s.quiet += n as f64; s.bus_l[..n].fill(0.); s.bus_r[..n].fill(0.);
             }
             if cp.any_fx {
                 run_fx(cp, s.ver, &mut s.fx_ver, &mut s.fxv, &s.mac, &mut s.fx, &mut s.bus_l[..n], &mut s.bus_r[..n], bpm, fs);
@@ -593,39 +721,74 @@ impl WaveSynth {
     /// One voice for one slice: sources, routed values, then the oscillators through their filters.
     fn render(&mut self, vi: usize, n: usize, at: usize, aux: &mut Aux) {
         let fs = self.fs;
+        let inv_fs = self.inv_fs;
         let now = (self.frame + at as u64) as f64;
-        let bpm = self.bpm;
         let v = &mut self.voices[vi];
         let s = &mut self.slots[v.slot];
         let Some(cp) = s.cp.as_deref() else { v.on = false; return };
         if !v.released && now >= v.off_at { release(v); }
-        if v.ver != s.ver { v.vals = cp.val; v.ver = s.ver; }
-        let lfo_rate = |vals: &[f64; NP], i: usize| { let b = cp.lfo_sync[i]; if b != 0. { bpm / 60. / b } else { vals[P_LFO0 + 2 * i] } };
-        let used_src = cp.used_src;
-        if !cp.routes.is_empty() {
-            for i in 0..WAVE_ENVS { v.src[SRC_ENV0 + i] = v.envs[i].lv; }
+        if cp.amp_on && v.aenv.st == 0 { v.on = false; return; }
+        if v.ver != s.ver {
+            v.vals = cp.val;
+            v.ver = s.ver;
+            v.mod_dirty = true;
+            // Refresh slot LFO rates in case set_patch ran mid-block
+            let bpm_hz = self.bpm * (1. / 60.);
             for i in 0..WAVE_LFOS {
-                if (used_src & (1u32 << (SRC_LFO0 + i))) == 0 { continue; }
-                let l = v.lfo[i];
-                let mut ph = l.ph;
-                if !cp.lfo_retrig[i] { ph = now / fs * lfo_rate(&v.vals, i); }
-                ph = wrap_pos1(ph + v.vals[P_LFO0 + 2 * i + 1]);
-                v.src[SRC_LFO0 + i] = lfo_at(cp.lfo_shape[i], ph, &l);
+                let b = cp.lfo_sync[i];
+                s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
             }
-            for i in 0..WAVE_MACROS { v.src[SRC_MAC0 + i] = s.mac[i]; }
-            v.src[SRC_VEL] = v.vel; v.src[SRC_NOTE] = ((v.midi - 24.) / 84.).clamp(0., 1.); v.src[SRC_RAND] = v.rand;
-            for &d in &cp.modded { v.vals[d as usize] = cp.base[d as usize]; }
-            for r in &cp.routes {
-                let x = mod_curve(v.src[r.s], r.cv);
-                let aux_g = match r.ax { None => 1., Some(a) => if r.ai { 1. - v.src[a] } else { v.src[a] } };
-                v.vals[r.d] += (if r.bi { x * 2. - 1. } else { x }) * r.amt * aux_g;
+        }
+        let watched = self.w_slot == Some(v.slot) && v.age as i64 >= self.w_age;
+        let used_src = if watched { cp.used_src } else { cp.voice_used_src };
+        let lfo_rate = |vals: &[f64; NP], i: usize| {
+            if (cp.lfo_rate_modded & (1u8 << i)) != 0 && cp.lfo_sync[i] == 0. { vals[P_LFO0 + 2 * i] } else { s.lfo_rates[i] }
+        };
+        let mac_moving = s.has_motions && (used_src & (((1u32 << WAVE_MACROS) - 1) << SRC_MAC0)) != 0;
+        let active_routes = if watched { &cp.routes } else { &cp.voice_routes };
+        if !active_routes.is_empty() && (cp.voice_dyn_src != 0 || mac_moving || v.mod_dirty || watched) {
+            v.mod_dirty = false;
+            let env_mask = used_src & ((1u32 << WAVE_ENVS) - 1);
+            if env_mask != 0 {
+                for i in 0..WAVE_ENVS { if (env_mask & (1u32 << i)) != 0 { v.src[SRC_ENV0 + i] = v.envs[i].lv; } }
             }
-            if self.w_slot == Some(v.slot) && v.age as i64 >= self.w_age {
+            let lfo_mask = (used_src >> SRC_LFO0) & ((1u32 << WAVE_LFOS) - 1);
+            if lfo_mask != 0 {
+                let t_sec = now * inv_fs;
+                for i in 0..WAVE_LFOS {
+                    if (lfo_mask & (1u32 << i)) == 0 { continue; }
+                    let l = v.lfo[i];
+                    let mut ph = l.ph;
+                    if !cp.lfo_retrig[i] { ph = t_sec * lfo_rate(&v.vals, i); }
+                    ph = wrap_pos1(ph + v.vals[P_LFO0 + 2 * i + 1]);
+                    v.src[SRC_LFO0 + i] = lfo_at(cp.lfo_shape[i], ph, &l);
+                }
+            }
+            let mac_mask = (used_src >> SRC_MAC0) & ((1u32 << WAVE_MACROS) - 1);
+            if mac_mask != 0 {
+                for i in 0..WAVE_MACROS { if (mac_mask & (1u32 << i)) != 0 { v.src[SRC_MAC0 + i] = s.mac[i]; } }
+            }
+            if (used_src & (1u32 << SRC_VEL)) != 0 { v.src[SRC_VEL] = v.vel; }
+            if (used_src & (1u32 << SRC_NOTE)) != 0 { v.src[SRC_NOTE] = ((v.midi - 24.) * (1. / 84.)).clamp(0., 1.); }
+            if (used_src & (1u32 << SRC_RAND)) != 0 { v.src[SRC_RAND] = v.rand; }
+
+            let dests = if watched { &cp.all_dests } else { &cp.voice_dests };
+            for d in dests { v.vals[d.idx as usize] = d.base; }
+            for r in active_routes {
+                let s_val = v.src[r.s];
+                let x = if r.cv == 0. { s_val } else { mod_curve(s_val, r.cv) };
+                let v_mod = if r.bi { crate::fmadd(x, 2., -1.) } else { x };
+                let delta = match r.ax {
+                    None => v_mod * r.amt,
+                    Some(a) => v_mod * r.amt * if r.ai { 1. - v.src[a] } else { v.src[a] },
+                };
+                v.vals[r.d] += delta;
+            }
+            if watched {
                 self.w_age = v.age as i64;
-                for &d in &cp.modded { self.w_n[d as usize] = v.vals[d as usize]; }
+                for d in dests { self.w_n[d.idx as usize] = v.vals[d.idx as usize]; }
             }
-            let params = wave_params();
-            for &d in &cp.modded { v.vals[d as usize] = wave_denorm(&params[d as usize], v.vals[d as usize]); }
+            for d in dests { v.vals[d.idx as usize] = d.denorm(v.vals[d.idx as usize]); }
         }
         // the global envelope stands in for the oscillators' own: they open at once and stay open under it
         if cp.amp_on {
@@ -636,13 +799,18 @@ impl WaveSynth {
                 if e.st >= 2 { *e = Env { st: 3, lv: 1. }; }
             }
         }
-        let inv_fs = 1. / fs;
         let nf = n as f64;
         let inv_n = 1. / nf;
+        let dt = nf * inv_fs;
         for i in 0..WAVE_LFOS {
-            let nph = v.lfo[i].ph + lfo_rate(&v.vals, i) * nf * inv_fs;
-            if nph >= 1. { v.lfo[i].prev = v.lfo[i].held; v.lfo[i].held = self.rng.next(); }
-            v.lfo[i].ph = wrap_pos1(nph);
+            let nph = v.lfo[i].ph + lfo_rate(&v.vals, i) * dt;
+            if nph >= 1. {
+                v.lfo[i].prev = v.lfo[i].held;
+                v.lfo[i].held = self.rng.next();
+                v.lfo[i].ph = wrap_pos1(nph);
+            } else {
+                v.lfo[i].ph = nph;
+            }
         }
         // the patch transposes itself: every note into it, from any part, sounds that far up or down
         let midi = pitch(v, now, fs) + 12. * v.vals[P_TOCT] + v.vals[P_TSEMI];
@@ -655,44 +823,46 @@ impl WaveSynth {
         for i in 1..WAVE_ENVS {
             if (used_src & (1u32 << (SRC_ENV0 + i))) == 0 || v.envs[i].st == 0 { continue; }
             let e = P_ENV0 + 4 * i;
-            env_coefs(&mut v.ecs[i], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let su = v.vals[e + 2]; let c = v.ecs[i];
-            env_skip(&mut v.envs[i], &c, su, n);
+            env_step(&mut v.envs[i], &mut v.ecs[i], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
         }
         let has_sub_nz = sub_l > 0. || nz_l > 0.;
         if has_sub_nz {
             let e = P_ENV0;
-            env_coefs(&mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let s1 = v.vals[P_ENV0 + 2]; let c0 = v.ecs[0];
             let (mut sp, mut nz) = (v.sub_ph, v.nz);
             let sinc = if sub_l > 0. { hz(midi + 12. * v.vals[P_SUBOCT]) * inv_fs } else { 0. };
             let ca = if nz_l > 0. { 1. - crate::fast_exp(-TAU * (0.45 * fs).min(200. * crate::fast_exp2(v.vals[P_COLOR] * 7.)) * inv_fs) } else { 0. };
-            let q0 = v.envs[0].lv; let q1 = env_skip(&mut v.envs[0], &c0, s1, n);
-            let (q0, dq) = if cp.amp_on { (1., 0.) } else { (q0, (q1 - q0) * inv_n) };
+            let q0 = v.envs[0].lv;
+            let q1 = env_step(&mut v.envs[0], &mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
+            let (mut ev, dq) = if cp.amp_on { (1., 0.) } else { (q0, (q1 - q0) * inv_n) };
             let rng = &mut self.rng;
             let nz_g = nz_l * 1.6;
             for k in 0..n {
-                let ev = crate::fmadd(dq, (k + 1) as f64, q0);
+                ev += dq;
                 let mut y = 0.;
                 if sub_l > 0. { y = crate::fmadd(crate::fast_sin_turns(sp), sub_l, y); sp += sinc; if sp >= 1. { sp -= 1.; } }
                 if nz_l > 0. { nz = crate::fmadd(rng.next() * 2. - 1. - nz, ca, nz); y = crate::fmadd(nz, nz_g, y); }
-                let ye = y * ev;
+                let ye = (y * ev) as f32;
                 self.sc.mix_l[k] += ye; self.sc.mix_r[k] += ye;
             }
             v.sub_ph = sp; v.nz = nz;
             if v.envs[0].st != 0 { alive = true; }
         } else if (used_src & (1u32 << SRC_ENV0)) != 0 && v.envs[0].st != 0 {
             let e = P_ENV0;
-            env_coefs(&mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let s1 = v.vals[P_ENV0 + 2]; let c0 = v.ecs[0];
-            env_skip(&mut v.envs[0], &c0, s1, n);
+            env_step(&mut v.envs[0], &mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
         }
         if cp.amp_on {
-            let (a, d, su, r) = (v.vals[P_AMP0], v.vals[P_AMP0 + 1], v.vals[P_AMP0 + 2], v.vals[P_AMP0 + 3]);
-            env_coefs(&mut v.aec, a, d, r, fs);
-            let c = v.aec;
-            let q0 = v.aenv.lv; let q1 = env_skip(&mut v.aenv, &c, su, n); let dq = (q1 - q0) * inv_n;
-            for k in 0..n { let e = crate::fmadd(dq, (k + 1) as f64, q0); self.sc.mix_l[k] *= e; self.sc.mix_r[k] *= e; }
+            let q0 = v.aenv.lv;
+            let q1 = env_step(&mut v.aenv, &mut v.aec, v.vals[P_AMP0], v.vals[P_AMP0 + 1], v.vals[P_AMP0 + 2], v.vals[P_AMP0 + 3], n, fs);
+            if q0 == q1 {
+                if q0 != 1. {
+                    let g = q0 as f32;
+                    for k in 0..n { self.sc.mix_l[k] *= g; self.sc.mix_r[k] *= g; }
+                }
+            } else {
+                let dq = ((q1 - q0) * inv_n) as f32;
+                let mut e = q0 as f32;
+                for k in 0..n { e += dq; self.sc.mix_l[k] *= e; self.sc.mix_r[k] *= e; }
+            }
             alive = v.aenv.st != 0;
         }
         // the voice's level, the room's distance darkening and its place in the stereo field
@@ -702,32 +872,46 @@ impl WaveSynth {
         let (mut dl, mut dr, mut kill) = (v.dl, v.dr, v.kill);
         let kstep = 1. / (0.005 * fs);
         let has_fx = v.sends.any();
-        let dg = v.sends.dry as f64;
+        let dg = v.sends.dry;
+        let (pl32, pr32) = (pl as f32, pr as f32);
         let (ml, mr) = (&mut self.sc.mix_l, &mut self.sc.mix_r);
         if dc >= 1. && kill == 0. {
-            for k in 0..n {
-                let yl = ml[k] * pl; let yr = mr[k] * pr;
-                ml[k] = yl; mr[k] = yr;
-                s.bus_l[at + k] += (yl * dg) as f32; s.bus_r[at + k] += (yr * dg) as f32;
+            if has_fx {
+                for k in 0..n {
+                    let yl = ml[k] * pl32; let yr = mr[k] * pr32;
+                    ml[k] = yl; mr[k] = yr;
+                    s.bus_l[at + k] = crate::fmadd32(yl, dg, s.bus_l[at + k]);
+                    s.bus_r[at + k] = crate::fmadd32(yr, dg, s.bus_r[at + k]);
+                }
+            } else {
+                let (gl, gr) = (pl32 * dg, pr32 * dg);
+                for k in 0..n {
+                    s.bus_l[at + k] = crate::fmadd32(ml[k], gl, s.bus_l[at + k]);
+                    s.bus_r[at + k] = crate::fmadd32(mr[k], gr, s.bus_r[at + k]);
+                }
             }
         } else {
             for k in 0..n {
-                let (mut xl, mut xr) = (ml[k], mr[k]);
+                let (mut xl, mut xr) = (ml[k] as f64, mr[k] as f64);
                 if dc < 1. { dl = crate::fmadd(xl - dl, dc, dl); dr = crate::fmadd(xr - dr, dc, dr); xl = dl; xr = dr; }
                 let mut g = 1.;
                 if kill != 0. { kill = (kill - kstep).max(0.); g = kill; }
-                let (yl, yr) = (xl * pl * g, xr * pr * g);
+                let (yl, yr) = ((xl * pl * g) as f32, (xr * pr * g) as f32);
                 ml[k] = yl; mr[k] = yr;
-                s.bus_l[at + k] += (yl * dg) as f32; s.bus_r[at + k] += (yr * dg) as f32;
+                s.bus_l[at + k] = crate::fmadd32(yl, dg, s.bus_l[at + k]);
+                s.bus_r[at + k] = crate::fmadd32(yr, dg, s.bus_r[at + k]);
             }
         }
         // in a field: the dry part to the patch's bus, and the whole of it to each field's slot by its send
         if has_fx {
             for f in 0..FIELD_SLOTS {
-                let a = v.sends.amt[f] as f64;
+                let a = v.sends.amt[f];
                 if a == 0. { continue; }
                 let (al, ar) = aux.take(f);
-                for k in 0..n { al[at + k] += (ml[k] * a) as f32; ar[at + k] += (mr[k] * a) as f32; }
+                for k in 0..n {
+                    al[at + k] = crate::fmadd32(ml[k], a, al[at + k]);
+                    ar[at + k] = crate::fmadd32(mr[k], a, ar[at + k]);
+                }
             }
         }
         v.dl = dl; v.dr = dr;
@@ -736,6 +920,8 @@ impl WaveSynth {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn release(v: &mut Voice) {
     if v.released { return; }
     v.released = true;
@@ -784,13 +970,322 @@ fn osc_warped(
                 if wm >= 7 { y = warp_y(wm, y, q, warp, m); }
                 if wm2 >= 7 { y = warp_y(wm2, y, q, w2, m); }
             }
-            ol[s] += y * wl; if !mono { or[s] += y * gr_; }
+            ol[s] += (y * wl) as f32; if !mono { or[s] += (y * gr_) as f32; }
             ph += inc; if ph >= 1. { ph -= 1.; }
             mp += minc; if mp >= 1. { mp -= 1.; }
         }
         o.ph[j] = ph;
     }
     o.mph = mp;
+}
+
+/// Vectorized 4-sample wavetable read & bilinear interpolation (same tables, same linear interp math).
+/// Uses 32-bit fixed-point phase within a slice (top 11 bits = 0..2047 index, bottom 21 bits = frac)
+/// while keeping long-term phase in f64 across slices.
+#[inline(always)]
+fn wt_read4_dual_acc<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE], s: usize,
+    p0: u32, p1: u32, p2: u32, p3: u32,
+    ff: f32, wl: f32, wr: f32,
+) {
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let i0 = (p0 >> 21) as usize;
+    let i1 = (p1 >> 21) as usize;
+    let i2 = (p2 >> 21) as usize;
+    let i3 = (p3 >> 21) as usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let pv = vld1q_u32([p0, p1, p2, p3].as_ptr());
+        let frac_u = vandq_u32(pv, vdupq_n_u32(0x1F_FFFF));
+        let xf = vmulq_n_f32(vcvtq_f32_u32(frac_u), INV_FRAC21);
+        let ap = ta.as_ptr();
+        let bp = tb.as_ptr();
+        let ap01 = vcombine_f32(vld1_f32(ap.add(i0)), vld1_f32(ap.add(i1)));
+        let ap23 = vcombine_f32(vld1_f32(ap.add(i2)), vld1_f32(ap.add(i3)));
+        let a0 = vuzp1q_f32(ap01, ap23);
+        let a1 = vuzp2q_f32(ap01, ap23);
+        let a = vfmaq_f32(a0, vsubq_f32(a1, a0), xf);
+        let bp01 = vcombine_f32(vld1_f32(bp.add(i0)), vld1_f32(bp.add(i1)));
+        let bp23 = vcombine_f32(vld1_f32(bp.add(i2)), vld1_f32(bp.add(i3)));
+        let b0 = vuzp1q_f32(bp01, bp23);
+        let b1 = vuzp2q_f32(bp01, bp23);
+        let b = vfmaq_f32(b0, vsubq_f32(b1, b0), xf);
+        let y = vfmaq_n_f32(a, vsubq_f32(b, a), ff);
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            vst1q_f32(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            if FIRST {
+                vst1q_f32(olp, vmulq_n_f32(y, wl));
+                vst1q_f32(orp, vmulq_n_f32(y, wr));
+            } else {
+                vst1q_f32(olp, vfmaq_n_f32(vld1q_f32(olp), y, wl));
+                vst1q_f32(orp, vfmaq_n_f32(vld1q_f32(orp), y, wr));
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let pv = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        let frac_i = _mm_and_si128(pv, _mm_set1_epi32(0x1F_FFFF));
+        let xf = _mm_mul_ps(_mm_cvtepi32_ps(frac_i), _mm_set1_ps(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let bp = tb.as_ptr();
+        let ap0 = _mm_castpd_ps(_mm_load_sd(ap.add(i0) as *const f64));
+        let ap1 = _mm_castpd_ps(_mm_load_sd(ap.add(i1) as *const f64));
+        let ap2 = _mm_castpd_ps(_mm_load_sd(ap.add(i2) as *const f64));
+        let ap3 = _mm_castpd_ps(_mm_load_sd(ap.add(i3) as *const f64));
+        let ap01 = _mm_movelh_ps(ap0, ap1);
+        let ap23 = _mm_movelh_ps(ap2, ap3);
+        let a0 = _mm_shuffle_ps(ap01, ap23, 0x88);
+        let a1 = _mm_shuffle_ps(ap01, ap23, 0xDD);
+        let a = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(a1, a0), xf));
+        let bp0 = _mm_castpd_ps(_mm_load_sd(bp.add(i0) as *const f64));
+        let bp1 = _mm_castpd_ps(_mm_load_sd(bp.add(i1) as *const f64));
+        let bp2 = _mm_castpd_ps(_mm_load_sd(bp.add(i2) as *const f64));
+        let bp3 = _mm_castpd_ps(_mm_load_sd(bp.add(i3) as *const f64));
+        let bp01 = _mm_movelh_ps(bp0, bp1);
+        let bp23 = _mm_movelh_ps(bp2, bp3);
+        let b0 = _mm_shuffle_ps(bp01, bp23, 0x88);
+        let b1 = _mm_shuffle_ps(bp01, bp23, 0xDD);
+        let b = _mm_add_ps(b0, _mm_mul_ps(_mm_sub_ps(b1, b0), xf));
+        let y = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(ff)));
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            _mm_storeu_ps(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            let wlv = _mm_set1_ps(wl);
+            let wrv = _mm_set1_ps(wr);
+            if FIRST {
+                _mm_storeu_ps(olp, _mm_mul_ps(y, wlv));
+                _mm_storeu_ps(orp, _mm_mul_ps(y, wrv));
+            } else {
+                _mm_storeu_ps(olp, _mm_add_ps(_mm_loadu_ps(olp), _mm_mul_ps(y, wlv)));
+                _mm_storeu_ps(orp, _mm_add_ps(_mm_loadu_ps(orp), _mm_mul_ps(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let xf = [
+            ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p1 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p2 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p3 & 0x1F_FFFF) as f32) * INV_FRAC21,
+        ];
+        let idx = [i0, i1, i2, i3];
+        for k in 0..4 {
+            let ii = idx[k];
+            let a = crate::fmadd32(ta[ii + 1] - ta[ii], xf[k], ta[ii]);
+            let b = crate::fmadd32(tb[ii + 1] - tb[ii], xf[k], tb[ii]);
+            let y = crate::fmadd32(b - a, ff, a);
+            if MONO { ol[s + k] = y; }
+            else if FIRST { ol[s + k] = y * wl; or[s + k] = y * wr; }
+            else { ol[s + k] = crate::fmadd32(y, wl, ol[s + k]); or[s + k] = crate::fmadd32(y, wr, or[s + k]); }
+        }
+    }
+}
+
+#[inline(always)]
+fn wt_read4_single_acc<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE], s: usize,
+    p0: u32, p1: u32, p2: u32, p3: u32,
+    wl: f32, wr: f32,
+) {
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let i0 = (p0 >> 21) as usize;
+    let i1 = (p1 >> 21) as usize;
+    let i2 = (p2 >> 21) as usize;
+    let i3 = (p3 >> 21) as usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let pv = vld1q_u32([p0, p1, p2, p3].as_ptr());
+        let frac_u = vandq_u32(pv, vdupq_n_u32(0x1F_FFFF));
+        let xf = vmulq_n_f32(vcvtq_f32_u32(frac_u), INV_FRAC21);
+        let ap = ta.as_ptr();
+        let ap01 = vcombine_f32(vld1_f32(ap.add(i0)), vld1_f32(ap.add(i1)));
+        let ap23 = vcombine_f32(vld1_f32(ap.add(i2)), vld1_f32(ap.add(i3)));
+        let a0 = vuzp1q_f32(ap01, ap23);
+        let a1 = vuzp2q_f32(ap01, ap23);
+        let y = vfmaq_f32(a0, vsubq_f32(a1, a0), xf);
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            vst1q_f32(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            if FIRST {
+                vst1q_f32(olp, vmulq_n_f32(y, wl));
+                vst1q_f32(orp, vmulq_n_f32(y, wr));
+            } else {
+                vst1q_f32(olp, vfmaq_n_f32(vld1q_f32(olp), y, wl));
+                vst1q_f32(orp, vfmaq_n_f32(vld1q_f32(orp), y, wr));
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let pv = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        let frac_i = _mm_and_si128(pv, _mm_set1_epi32(0x1F_FFFF));
+        let xf = _mm_mul_ps(_mm_cvtepi32_ps(frac_i), _mm_set1_ps(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let ap0 = _mm_castpd_ps(_mm_load_sd(ap.add(i0) as *const f64));
+        let ap1 = _mm_castpd_ps(_mm_load_sd(ap.add(i1) as *const f64));
+        let ap2 = _mm_castpd_ps(_mm_load_sd(ap.add(i2) as *const f64));
+        let ap3 = _mm_castpd_ps(_mm_load_sd(ap.add(i3) as *const f64));
+        let ap01 = _mm_movelh_ps(ap0, ap1);
+        let ap23 = _mm_movelh_ps(ap2, ap3);
+        let a0 = _mm_shuffle_ps(ap01, ap23, 0x88);
+        let a1 = _mm_shuffle_ps(ap01, ap23, 0xDD);
+        let y = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(a1, a0), xf));
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            _mm_storeu_ps(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            let wlv = _mm_set1_ps(wl);
+            let wrv = _mm_set1_ps(wr);
+            if FIRST {
+                _mm_storeu_ps(olp, _mm_mul_ps(y, wlv));
+                _mm_storeu_ps(orp, _mm_mul_ps(y, wrv));
+            } else {
+                _mm_storeu_ps(olp, _mm_add_ps(_mm_loadu_ps(olp), _mm_mul_ps(y, wlv)));
+                _mm_storeu_ps(orp, _mm_add_ps(_mm_loadu_ps(orp), _mm_mul_ps(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let xf = [
+            ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p1 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p2 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p3 & 0x1F_FFFF) as f32) * INV_FRAC21,
+        ];
+        let idx = [i0, i1, i2, i3];
+        for k in 0..4 {
+            let ii = idx[k];
+            let y = crate::fmadd32(ta[ii + 1] - ta[ii], xf[k], ta[ii]);
+            if MONO { ol[s + k] = y; }
+            else if FIRST { ol[s + k] = y * wl; or[s + k] = y * wr; }
+            else { ol[s + k] = crate::fmadd32(y, wl, ol[s + k]); or[s + k] = crate::fmadd32(y, wr, or[s + k]); }
+        }
+    }
+}
+
+#[inline(always)]
+fn osc_stream<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE],
+    ff: f32, ph_slot: &mut f64, inc: f64, wl: f32, wr: f32, n: usize,
+) {
+    const TURN32: f64 = 4_294_967_296.0;
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let ph0 = wrap_pos1(*ph_slot);
+    *ph_slot = wrap_pos1(ph0 + inc * n as f64);
+    let mut p = (ph0 * TURN32) as u32;
+    let dp = (inc * TURN32 + 0.5) as u64 as u32;
+    let chunks = n & !3;
+    let mut s = 0;
+    if ff == 0.0 {
+        while s < chunks {
+            let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+            p = p3.wrapping_add(dp);
+            wt_read4_single_acc::<FIRST, MONO>(ta, ol, or, s, p0, p1, p2, p3, wl, wr);
+            s += 4;
+        }
+        while s < n {
+            let i = (p >> 21) as usize;
+            let xf = ((p & 0x1F_FFFF) as f32) * INV_FRAC21;
+            let y = crate::fmadd32(ta[i + 1] - ta[i], xf, ta[i]);
+            if MONO { ol[s] = y; }
+            else if FIRST { ol[s] = y * wl; or[s] = y * wr; }
+            else { ol[s] = crate::fmadd32(y, wl, ol[s]); or[s] = crate::fmadd32(y, wr, or[s]); }
+            p = p.wrapping_add(dp);
+            s += 1;
+        }
+    } else {
+        while s < chunks {
+            let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+            p = p3.wrapping_add(dp);
+            wt_read4_dual_acc::<FIRST, MONO>(ta, tb, ol, or, s, p0, p1, p2, p3, ff, wl, wr);
+            s += 4;
+        }
+        while s < n {
+            let i = (p >> 21) as usize;
+            let xf = ((p & 0x1F_FFFF) as f32) * INV_FRAC21;
+            let a = crate::fmadd32(ta[i + 1] - ta[i], xf, ta[i]);
+            let b = crate::fmadd32(tb[i + 1] - tb[i], xf, tb[i]);
+            let y = crate::fmadd32(b - a, ff, a);
+            if MONO { ol[s] = y; }
+            else if FIRST { ol[s] = y * wl; or[s] = y * wr; }
+            else { ol[s] = crate::fmadd32(y, wl, ol[s]); or[s] = crate::fmadd32(y, wr, or[s]); }
+            p = p.wrapping_add(dp);
+            s += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn osc_plain(
+    o: &mut OscState, sc: &mut Scratch, ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ff: f32, nu: usize, mono: bool, f: f64, inv_fs: f64, n: usize,
+) {
+    let f_inv = f * inv_fs;
+    if mono {
+        osc_stream::<true, true>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], 1., 0., n);
+        return;
+    }
+    osc_stream::<true, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], o.uni_gl[0] as f32, o.uni_gr[0] as f32, n);
+    for j in 1..nu {
+        osc_stream::<false, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[j], f_inv * o.uni_det[j], o.uni_gl[j] as f32, o.uni_gr[j] as f32, n);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn update_unison(o: &mut OscState, bws: &mut [f64; 8], nu: usize, span: f64, pan0: f64, spread: f64, blend: f64, level: f64) {
+    o.uni_nu = nu; o.uni_span = span; o.uni_pan = pan0; o.uni_spread = spread; o.uni_blend = blend; o.uni_level = level;
+    let norm_lvl = level * SQRT_2 / (nu as f64).sqrt();
+    let mut sw = 0.;
+    let inv_nm1 = if nu > 1 { 1. / (nu - 1) as f64 } else { 0. };
+    for j in 0..nu {
+        bws[j] = if nu > 1 { (1. + (blend - 0.5) * 2. * ((j as f64 * inv_nm1 - 0.5).abs() * 4. - 1.)).max(0.) } else { 1. };
+        sw += bws[j] * bws[j];
+    }
+    let bn = if sw > 1e-9 { (nu as f64 / sw).sqrt() } else { 1. };
+    if sw <= 1e-9 { bws.fill(1.); }
+    for j in 0..nu {
+        let frac = j as f64 * inv_nm1;
+        let off = if nu > 1 { (frac - 0.5) * span } else { 0. };
+        o.uni_det[j] = if off != 0. { crate::fast_exp2(off * (1. / 12.)) } else { 1. };
+        let p = (pan0 + if nu > 1 { spread * (frac * 2. - 1.) } else { 0. }).clamp(-1., 1.);
+        let turns = (p + 1.) * 0.125;
+        let g = norm_lvl * bws[j] * bn;
+        o.uni_gl[j] = crate::fast_cos_turns(turns) * g;
+        o.uni_gr[j] = crate::fast_sin_turns(turns) * g;
+    }
+}
+
+#[inline(never)]
+fn update_svf(o: &mut OscState, cut: f64, res: f64, inv_fs: f64) {
+    o.flt_cut = cut; o.flt_res = res;
+    let g = crate::fast_tan_turns(0.5 * cut * inv_fs);
+    let fk = 2. - 1.96 * res;
+    let fa1 = 1. / (1. + g * (g + fk)); let fa2 = g * fa1; let fa3 = g * fa2;
+    o.flt_a1 = fa1 as f32; o.flt_a2 = fa2 as f32; o.flt_a3 = fa3 as f32; o.flt_k = fk as f32;
 }
 
 /// One oscillator of one voice for one slice, into the voice's mix; false once its envelope has finished.
@@ -802,18 +1297,17 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     let b = i * OSC_N;
     let vals = &v.vals;
     let level = vals[b + O_LEVEL];
-    env_coefs(&mut o.ec, vals[b + O_A], vals[b + O_D], vals[b + O_R], fs);
-    let sus = vals[b + O_S];
+    let (ea, ed, sus, er) = (vals[b + O_A], vals[b + O_D], vals[b + O_S], vals[b + O_R]);
     let mut ft = cp.ftype[i];
-    let fenv = o.fenv.lv;
-    if ft != 0 && o.fenv.st != 0 {
-        env_coefs(&mut o.fc, vals[b + O_FA], vals[b + O_FD], vals[b + O_FR], fs);
-        let fc = o.fc;
-        env_skip(&mut o.fenv, &fc, vals[b + O_FS], n);
-    }
-    let ec = o.ec;
+    let fenv = if cp.fenv_needed[i] {
+        let lv = o.fenv.lv;
+        if o.fenv.st != 0 {
+            env_step(&mut o.fenv, &mut o.fc, vals[b + O_FA], vals[b + O_FD], vals[b + O_FS], vals[b + O_FR], n, fs);
+        }
+        lv
+    } else { 0. };
     // a silent oscillator (level at 0, as B and C start) costs only its envelope
-    if level < 1e-4 { env_skip(&mut o.env, &ec, sus, n); return true; }
+    if level < 1e-4 { env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs); return o.env.st != 0; }
     let inv_fs = 1. / fs;
     let f = hz(midi + 12. * vals[b + O_OCT] + vals[b + O_SEMI] + vals[b + O_FINE] * 0.01);
     // unison under a budget: past WSTREAMS table reads per sample across all voices, every oscillator's unison thins
@@ -832,31 +1326,11 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     let (ta, tb) = (tab.frame(mip, f0), tab.frame(mip, f1));
     let (pan0, spread, blend) = (vals[b + O_PAN], vals[b + O_SPREAD], vals[b + O_BLEND]);
     if o.uni_nu != nu || o.uni_span != span || o.uni_pan != pan0 || o.uni_spread != spread || o.uni_blend != blend || o.uni_level != level {
-        o.uni_nu = nu; o.uni_span = span; o.uni_pan = pan0; o.uni_spread = spread; o.uni_blend = blend; o.uni_level = level;
-        let norm_lvl = level * SQRT_2 / (nu as f64).sqrt();
-        let bws = &mut sc.bws;
-        let mut sw = 0.;
-        let inv_nm1 = if nu > 1 { 1. / (nu - 1) as f64 } else { 0. };
-        for j in 0..nu {
-            bws[j] = if nu > 1 { (1. + (blend - 0.5) * 2. * ((j as f64 * inv_nm1 - 0.5).abs() * 4. - 1.)).max(0.) } else { 1. };
-            sw += bws[j] * bws[j];
-        }
-        let bn = if sw > 1e-9 { (nu as f64 / sw).sqrt() } else { 1. };
-        if sw <= 1e-9 { bws.fill(1.); }
-        for j in 0..nu {
-            let frac = j as f64 * inv_nm1;
-            let off = if nu > 1 { (frac - 0.5) * span } else { 0. };
-            o.uni_det[j] = if off != 0. { crate::fast_exp2(off * (1. / 12.)) } else { 1. };
-            let p = (pan0 + if nu > 1 { spread * (frac * 2. - 1.) } else { 0. }).clamp(-1., 1.);
-            let turns = (p + 1.) * 0.125;
-            let g = norm_lvl * bws[j] * bn;
-            o.uni_gl[j] = crate::fast_cos_turns(turns) * g;
-            o.uni_gr[j] = crate::fast_sin_turns(turns) * g;
-        }
+        update_unison(o, &mut sc.bws, nu, span, pan0, spread, blend, level);
     }
     // the filter: cutoff from the knob, the key and the filter envelope (±6 octaves), set once per slice; a low-pass
     // left wide open (above 18 kHz, little resonance) is skipped
-    let (mut a1, mut a2, mut a3, mut k) = (0., 0., 0., 0.);
+    let (mut a1, mut a2, mut a3, mut k) = (0f32, 0f32, 0f32, 0f32);
     if ft != 0 {
         let res = vals[b + O_RES];
         let cut_exp = vals[b + O_KEY] * (midi - 60.) * (1. / 12.) + vals[b + O_FAMT] * 6. * fenv;
@@ -865,11 +1339,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
             ft = 0;
         } else {
             if o.flt_cut != cut || o.flt_res != res {
-                o.flt_cut = cut; o.flt_res = res;
-                let g = crate::fast_tan_turns(0.5 * cut * inv_fs);
-                let fk = 2. - 1.96 * res;
-                let fa1 = 1. / (1. + g * (g + fk)); let fa2 = g * fa1; let fa3 = g * fa2;
-                o.flt_a1 = fa1; o.flt_a2 = fa2; o.flt_a3 = fa3; o.flt_k = fk;
+                update_svf(o, cut, res, inv_fs);
             }
             a1 = o.flt_a1; a2 = o.flt_a2; a3 = o.flt_a3; k = o.flt_k;
         }
@@ -880,26 +1350,13 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     // one voice of unison is mono: read, drive and filter one channel, pan at the end
     let mono = nu == 1;
     let plain = (wm == 0 || wm == 1 && warp == 0.) && (wm2 == 0 || wm2 == 1 && w2 == 0.);
-    sc.ol[..n].fill(0.); if !mono { sc.or[..n].fill(0.); }
     let (mgl, mgr) = (o.uni_gl[0], o.uni_gr[0]);
     if plain {
-        let (ol, or) = (&mut sc.ol, &mut sc.or);
-        let wnf = WN as f64;
-        for j in 0..nu {
-            let inc = f * o.uni_det[j] * inv_fs;
-            let wl = if mono { 1. } else { o.uni_gl[j] };
-            let gr_ = o.uni_gr[j];
-            let mut ph = o.ph[j];
-            for s in 0..n {
-                let x = ph * wnf; let xi = x as usize; let xf = x - xi as f64;
-                let a = ta[xi] as f64 + (ta[xi + 1] - ta[xi]) as f64 * xf;
-                let y = a + (tb[xi] as f64 + (tb[xi + 1] - tb[xi]) as f64 * xf - a) * ff;
-                ol[s] += y * wl; if !mono { or[s] += y * gr_; }
-                ph += inc; if ph >= 1. { ph -= 1.; }
-            }
-            o.ph[j] = ph;
-        }
+        let ta_arr: &[f32; WN + 1] = ta.try_into().unwrap();
+        let tb_arr: &[f32; WN + 1] = tb.try_into().unwrap();
+        osc_plain(o, sc, ta_arr, tb_arr, if f0 == f1 { 0. } else { ff as f32 }, nu, mono, f, inv_fs, n);
     } else {
+        sc.ol[..n].fill(0.); if !mono { sc.or[..n].fill(0.); }
         let src = if i > 0 { 0 } else { OSC_N };
         let needs_m = |m: u8| m >= 6 && m != 7 && m != 8;
         let minc = if needs_m(wm) || needs_m(wm2) { hz(midi + 12. * vals[src + O_OCT] + vals[src + O_SEMI] + vals[src + O_FINE] * 0.01) * inv_fs } else { 0. };
@@ -907,58 +1364,196 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     }
     // amp envelope, drive and filter per sample, in place, then into the voice's mix; the amp envelope is stepped per
     // slice in closed form and ramped linearly across it
-    let e0 = o.env.lv; let e1 = env_skip(&mut o.env, &ec, sus, n); let de = (e1 - e0) / n as f64;
-    if !has_drive && ft == 0 {
+    let e0 = o.env.lv;
+    let e1 = env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs);
+    let e0f = e0 as f32;
+    let def = ((e1 - e0) / n as f64) as f32;
+    let (mgl32, mgr32) = (mgl as f32, mgr as f32);
+    if has_drive {
+        let (ol, or) = (&mut sc.ol, &mut sc.or);
         if mono {
-            for s in 0..n {
-                let xe = sc.ol[s] * crate::fmadd(de, (s + 1) as f64, e0);
-                sc.mix_l[s] = crate::fmadd(xe, mgl, sc.mix_l[s]);
-                sc.mix_r[s] = crate::fmadd(xe, mgr, sc.mix_r[s]);
-            }
+            for s in 0..n { ol[s] = (crate::fast_tanh(ol[s] as f64 * drive) * dn) as f32; }
         } else {
             for s in 0..n {
-                let e = crate::fmadd(de, (s + 1) as f64, e0);
-                sc.mix_l[s] = crate::fmadd(sc.ol[s], e, sc.mix_l[s]);
-                sc.mix_r[s] = crate::fmadd(sc.or[s], e, sc.mix_r[s]);
+                ol[s] = (crate::fast_tanh(ol[s] as f64 * drive) * dn) as f32;
+                or[s] = (crate::fast_tanh(or[s] as f64 * drive) * dn) as f32;
+            }
+        }
+    }
+    if ft == 0 {
+        if def == 0. {
+            if mono {
+                let (gl, gr) = (mgl32 * e0f, mgr32 * e0f);
+                for s in 0..n {
+                    sc.mix_l[s] = crate::fmadd32(sc.ol[s], gl, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd32(sc.ol[s], gr, sc.mix_r[s]);
+                }
+            } else if e0f == 1. {
+                for s in 0..n { sc.mix_l[s] += sc.ol[s]; sc.mix_r[s] += sc.or[s]; }
+            } else {
+                for s in 0..n {
+                    sc.mix_l[s] = crate::fmadd32(sc.ol[s], e0f, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd32(sc.or[s], e0f, sc.mix_r[s]);
+                }
+            }
+        } else if mono {
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                let xe = sc.ol[s] * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl32, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr32, sc.mix_r[s]);
+            }
+        } else {
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                sc.mix_l[s] = crate::fmadd32(sc.ol[s], e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(sc.or[s], e, sc.mix_r[s]);
             }
         }
         return true;
     }
-    let chans = if mono { 1 } else { 2 };
     let z = &mut o.z;
-    let (ol, or) = (&mut sc.ol, &mut sc.or);
-    for s in 0..n {
-        let e = crate::fmadd(de, (s + 1) as f64, e0);
-        for c in 0..chans {
-            let mut x = if c == 1 { or[s] } else { ol[s] };
-            if has_drive { x = crate::fast_tanh(x * drive) * dn; }
-            if ft != 0 {
-                let zb = c * 4;
-                let mut v3 = x - z[zb + 1];
-                let v1 = crate::fmadd(a1, z[zb], a2 * v3);
-                let v2 = crate::fmadd(a2, z[zb], crate::fmadd(a3, v3, z[zb + 1]));
-                z[zb] = 2. * v1 - z[zb]; z[zb + 1] = 2. * v2 - z[zb + 1];
-                let (lp, bp, hp) = (v2, v1, x - crate::fmadd(k, v1, v2));
-                if ft == 2 || ft == 4 {
-                    let x2 = if ft == 2 { lp } else { hp };
-                    v3 = x2 - z[zb + 3];
-                    let u1 = crate::fmadd(a1, z[zb + 2], a2 * v3);
-                    let u2 = crate::fmadd(a2, z[zb + 2], crate::fmadd(a3, v3, z[zb + 3]));
-                    z[zb + 2] = 2. * u1 - z[zb + 2]; z[zb + 3] = 2. * u2 - z[zb + 3];
-                    x = if ft == 2 { u2 } else { x2 - crate::fmadd(k, u1, u2) };
-                } else {
-                    x = match ft { 1 => lp, 3 => hp, 5 => bp * k, 6 => lp + hp, _ => lp - hp };
-                }
+    if ft == 1 {
+        if mono {
+            let (mut z0, mut z1) = (z[0], z[1]);
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0);
+                z1 = crate::fmadd32(2., v2, -z1);
+                let xe = v2 * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl32, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr32, sc.mix_r[s]);
             }
-            if c == 1 { or[s] = x * e; } else { ol[s] = x * e; }
+            z[0] = z0; z[1] = z1;
+        } else {
+            let (mut z0l, mut z1l, mut z0r, mut z1r) = (z[0], z[1], z[4], z[5]);
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                let xl = sc.ol[s]; let xr = sc.or[s];
+                let v3l = xl - z1l; let v3r = xr - z1r;
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                sc.mix_l[s] = crate::fmadd32(v2l, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(v2r, e, sc.mix_r[s]);
+            }
+            z[0] = z0l; z[1] = z1l; z[4] = z0r; z[5] = z1r;
         }
+    } else {
+        svf_other(z, sc, n, ft, mono, a1, a2, a3, k, e0f, def, mgl32, mgr32);
     }
-    if mono { for s in 0..n { sc.mix_l[s] = crate::fmadd(sc.ol[s], mgl, sc.mix_l[s]); sc.mix_r[s] = crate::fmadd(sc.ol[s], mgr, sc.mix_r[s]); } }
-    else { for s in 0..n { sc.mix_l[s] += sc.ol[s]; sc.mix_r[s] += sc.or[s]; } }
     true
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn svf_other(
+    z: &mut [f32; 8], sc: &mut Scratch, n: usize, ft: u8, mono: bool,
+    a1: f32, a2: f32, a3: f32, k: f32, e0: f32, de: f32, mgl: f32, mgr: f32,
+) {
+    if mono {
+        let (mut z0, mut z1) = (z[0], z[1]);
+        let mut e = e0;
+        if ft == 2 || ft == 4 {
+            let (mut z2, mut z3) = (z[2], z[3]);
+            let lp_mode = ft == 2;
+            for s in 0..n {
+                e += de;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0); z1 = crate::fmadd32(2., v2, -z1);
+                let x2 = if lp_mode { v2 } else { x - crate::fmadd32(k, v1, v2) };
+                let u3 = x2 - z3;
+                let u1 = crate::fmadd32(a1, z2, a2 * u3);
+                let u2 = crate::fmadd32(a2, z2, crate::fmadd32(a3, u3, z3));
+                z2 = crate::fmadd32(2., u1, -z2); z3 = crate::fmadd32(2., u2, -z3);
+                let y = if lp_mode { u2 } else { x2 - crate::fmadd32(k, u1, u2) };
+                let xe = y * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr, sc.mix_r[s]);
+            }
+            z[2] = z2; z[3] = z3;
+        } else {
+            for s in 0..n {
+                e += de;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0); z1 = crate::fmadd32(2., v2, -z1);
+                let hp = x - crate::fmadd32(k, v1, v2);
+                let y = match ft { 3 => hp, 5 => v1 * k, 6 => v2 + hp, _ => v2 - hp };
+                let xe = y * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr, sc.mix_r[s]);
+            }
+        }
+        z[0] = z0; z[1] = z1;
+    } else {
+        let (mut z0l, mut z1l, mut z0r, mut z1r) = (z[0], z[1], z[4], z[5]);
+        let mut e = e0;
+        if ft == 2 || ft == 4 {
+            let (mut z2l, mut z3l, mut z2r, mut z3r) = (z[2], z[3], z[6], z[7]);
+            let lp_mode = ft == 2;
+            for s in 0..n {
+                e += de;
+                let (xl, xr) = (sc.ol[s], sc.or[s]);
+                let (v3l, v3r) = (xl - z1l, xr - z1r);
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                let (x2l, x2r) = if lp_mode { (v2l, v2r) } else { (xl - crate::fmadd32(k, v1l, v2l), xr - crate::fmadd32(k, v1r, v2r)) };
+                let (u3l, u3r) = (x2l - z3l, x2r - z3r);
+                let u1l = crate::fmadd32(a1, z2l, a2 * u3l);
+                let u1r = crate::fmadd32(a1, z2r, a2 * u3r);
+                let u2l = crate::fmadd32(a2, z2l, crate::fmadd32(a3, u3l, z3l));
+                let u2r = crate::fmadd32(a2, z2r, crate::fmadd32(a3, u3r, z3r));
+                z2l = crate::fmadd32(2., u1l, -z2l); z3l = crate::fmadd32(2., u2l, -z3l);
+                z2r = crate::fmadd32(2., u1r, -z2r); z3r = crate::fmadd32(2., u2r, -z3r);
+                let (yl, yr) = if lp_mode { (u2l, u2r) } else { (x2l - crate::fmadd32(k, u1l, u2l), x2r - crate::fmadd32(k, u1r, u2r)) };
+                sc.mix_l[s] = crate::fmadd32(yl, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(yr, e, sc.mix_r[s]);
+            }
+            z[2] = z2l; z[3] = z3l; z[6] = z2r; z[7] = z3r;
+        } else {
+            for s in 0..n {
+                e += de;
+                let (xl, xr) = (sc.ol[s], sc.or[s]);
+                let (v3l, v3r) = (xl - z1l, xr - z1r);
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                let (hpl, hpr) = (xl - crate::fmadd32(k, v1l, v2l), xr - crate::fmadd32(k, v1r, v2r));
+                let (yl, yr) = match ft { 3 => (hpl, hpr), 5 => (v1l * k, v1r * k), 6 => (v2l + hpl, v2r + hpr), _ => (v2l - hpl, v2r - hpr) };
+                sc.mix_l[s] = crate::fmadd32(yl, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(yr, e, sc.mix_r[s]);
+            }
+        }
+        z[0] = z0l; z[1] = z1l; z[4] = z0r; z[5] = z1r;
+    }
+}
+
 /* the FX rack: run in the patch's order on its summed voices */
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_fx(cp: &CompiledPatch, ver: u64, fx_ver: &mut u64, v: &mut [f64; NP], mac: &[f64; WAVE_MACROS], st: &mut FxState, l: &mut [f32], r: &mut [f32], bpm: f64, fs: f64) {
     // FX knobs take the macros' routes (a rack is shared by every voice, so per-note sources do not reach it)
@@ -967,18 +1562,18 @@ fn run_fx(cp: &CompiledPatch, ver: u64, fx_ver: &mut u64, v: &mut [f64; NP], mac
         v[P_FX0..P_FX_END].copy_from_slice(&cp.val[P_FX0..P_FX_END]);
     }
     if !cp.fx_routes.is_empty() {
-        for &d in &cp.fx_modded { v[d as usize] = cp.base[d as usize]; }
+        for d in &cp.fx_dests { v[d.idx as usize] = d.base; }
         for r in &cp.fx_routes {
-            let x = mod_curve(mac[r.s - SRC_MAC0], r.cv);
+            let s_val = mac[r.s - SRC_MAC0];
+            let x = if r.cv == 0. { s_val } else { mod_curve(s_val, r.cv) };
             let a = match r.ax { Some(ax) if ax >= SRC_MAC0 && ax < SRC_MAC0 + WAVE_MACROS => mac[ax - SRC_MAC0], _ => 1. };
-            v[r.d] += (if r.bi { x * 2. - 1. } else { x }) * r.amt * if r.ax.is_none() { 1. } else if r.ai { 1. - a } else { a };
+            v[r.d] += (if r.bi { crate::fmadd(x, 2., -1.) } else { x }) * r.amt * if r.ax.is_none() { 1. } else if r.ai { 1. - a } else { a };
         }
-        let params = wave_params();
-        for &d in &cp.fx_modded { v[d as usize] = wave_denorm(&params[d as usize], v[d as usize]); }
+        for d in &cp.fx_dests { v[d.idx as usize] = d.denorm(v[d.idx as usize]); }
     }
     for &k in &cp.fx_order {
         let k = k as usize;
-        if !cp.fx_on[k] { continue; }
+        if !cp.fx_active[k] { continue; }
         match k {
             FX_HYPER => fx_hyper(v, st, l, r, fs),
             FX_DIST => fx_dist(cp, v, st, l, r),
@@ -1044,57 +1639,107 @@ fn fx_dist(cp: &CompiledPatch, v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: 
     }
 }
 fn fx_chorus(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64) {
-    let dph = v[CHORUS_RATE] / fs; let dep = v[CHORUS_DEPTH] * 0.006 * fs; let mix = v[CHORUS_MIX]; let dry = 1. - mix * 0.5; let base = 0.012 * fs; const M: i64 = 4095;
-    for s in 0..l.len() {
-        st.cph = wrap_pos1(st.cph + dph);
-        let cw = st.cw;
-        for c in 0..2 {
-            let x = if c == 1 { r[s] } else { l[s] } as f64;
-            let b = &mut st.cb[c];
-            b[(cw & M) as usize] = x as f32;
-            let d = base + dep * (0.5 + 0.5 * crate::fast_sin_turns(st.cph + c as f64 * 0.25));
-            let p = cw as f64 - d; let i = floor_i64(p); let f = p - i as f64;
-            let b0 = b[(i & M) as usize] as f64; let b1 = b[((i + 1) & M) as usize] as f64;
-            let w = crate::fmadd(b1 - b0, f, b0);
-            let o = crate::fmadd(w, mix, x * dry) as f32;
-            if c == 1 { r[s] = o } else { l[s] = o }
-        }
-        st.cw = cw + 1;
+    let n = l.len();
+    let dph = v[CHORUS_RATE] / fs;
+    let half_dep = v[CHORUS_DEPTH] * 0.003 * fs;
+    let base_mid = 0.012 * fs + half_dep;
+    let mix = v[CHORUS_MIX] as f32;
+    let dry = 1. - mix * 0.5;
+    const M: usize = 4095;
+    let [cb_l, cb_r] = &mut st.cb;
+    let cb_l: &mut [f32; 4096] = cb_l.as_mut_slice().try_into().unwrap();
+    let cb_r: &mut [f32; 4096] = cb_r.as_mut_slice().try_into().unwrap();
+    // Quadrature oscillator: sn = sin(2*pi*cph), cs = cos(2*pi*cph) = sin(2*pi*(cph + 0.25))
+    let (dsn, dcs) = (crate::fast_sin_turns(dph), crate::fast_cos_turns(dph));
+    let (mut sn, mut cs) = (crate::fast_sin_turns(st.cph), crate::fast_cos_turns(st.cph));
+    let mut cw = st.cw;
+    for s in 0..n {
+        let nsn = crate::fmadd(sn, dcs, cs * dsn);
+        let ncs = crate::fmadd(cs, dcs, -sn * dsn);
+        sn = nsn; cs = ncs;
+        let widx = (cw as usize) & M;
+        let xl = l[s]; let xr = r[s];
+        cb_l[widx] = xl;
+        cb_r[widx] = xr;
+        let cwf = cw as f64;
+        let pl = cwf - crate::fmadd(half_dep, sn, base_mid);
+        let il = floor_i64(pl);
+        let fl = (pl - il as f64) as f32;
+        let i0l = (il as usize) & M;
+        let b0l = cb_l[i0l];
+        let wl = crate::fmadd32(cb_l[(i0l + 1) & M] - b0l, fl, b0l);
+        l[s] = crate::fmadd32(wl, mix, xl * dry);
+
+        let pr = cwf - crate::fmadd(half_dep, cs, base_mid);
+        let ir = floor_i64(pr);
+        let fr = (pr - ir as f64) as f32;
+        let i0r = (ir as usize) & M;
+        let b0r = cb_r[i0r];
+        let wr = crate::fmadd32(cb_r[(i0r + 1) & M] - b0r, fr, b0r);
+        r[s] = crate::fmadd32(wr, mix, xr * dry);
+        cw += 1;
     }
+    st.cw = cw;
+    st.cph = wrap_pos1(st.cph + dph * n as f64);
 }
 fn fx_delay(cp: &CompiledPatch, v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, bpm: f64, fs: f64) {
     let Some(db) = st.db.as_mut() else { return };
     db.dirty = true;
     let dlen = db.l.len();
-    let dlenf = dlen as f64;
     let t = ((if cp.delay_sync != 0. { 60. / bpm * cp.delay_sync } else { v[DELAY_TIME] }) * fs).max(1.).min((dlen - 2) as f64);
-    let fb = v[DELAY_FB]; let mix = v[DELAY_MIX];
+    let fb = v[DELAY_FB] as f32; let mix = v[DELAY_MIX] as f32;
     let tone = v[DELAY_TONE];
     if st.d_tone != tone {
         st.d_tone = tone;
         st.d_tc = 1. - crate::fast_exp(-TAU * (0.45 * fs).min(400. * crate::fast_exp2(tone * 5.5)) / fs);
     }
-    let tc = st.d_tc;
-    let ping = cp.ping;
+    let tc = st.d_tc as f32;
+    let ti = t.floor() as usize;
+    let tf = t - ti as f64;
+    let (r_off, f) = if tf == 0. { (ti, 0f32) } else { (ti + 1, (1. - tf) as f32) };
     let mut dw = st.dw;
-    let [mut dlp0, mut dlp1] = st.dlp;
-    for s in 0..l.len() {
-        let mut p = dw as f64 - t; if p < 0. { p += dlenf; }
-        let mut i = p as usize; let f = p - i as f64; if i >= dlen { i = 0; }
-        let j = if i + 1 == dlen { 0 } else { i + 1 };
-        let l0 = db.l[i] as f64; let r0 = db.r[i] as f64;
-        let dl = crate::fmadd(db.l[j] as f64 - l0, f, l0);
-        let dr = crate::fmadd(db.r[j] as f64 - r0, f, r0);
-        dlp0 = crate::fmadd(dl - dlp0, tc, dlp0); dlp1 = crate::fmadd(dr - dlp1, tc, dlp1);
-        let (xl, xr) = (l[s] as f64, r[s] as f64);
-        if ping { db.l[dw] = crate::fmadd(fb, dlp1, (xl + xr) * 0.5) as f32; db.r[dw] = (fb * dlp0) as f32; }
-        else { db.l[dw] = crate::fmadd(fb, dlp0, xl) as f32; db.r[dw] = crate::fmadd(fb, dlp1, xr) as f32; }
-        l[s] = crate::fmadd(dl, mix, xl) as f32; r[s] = crate::fmadd(dr, mix, xr) as f32;
-        dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+    let mut ri = if dw >= r_off { dw - r_off } else { dw + dlen - r_off };
+    let mut dlp0 = st.dlp[0] as f32;
+    let mut dlp1 = st.dlp[1] as f32;
+    let dbl = &mut db.l;
+    let dbr = &mut db.r;
+    if cp.ping {
+        for s in 0..l.len() {
+            let rj = if ri + 1 == dlen { 0 } else { ri + 1 };
+            let l0 = dbl[ri]; let r0 = dbr[ri];
+            let dl = crate::fmadd32(dbl[rj] - l0, f, l0);
+            let dr = crate::fmadd32(dbr[rj] - r0, f, r0);
+            dlp0 = crate::fmadd32(dl - dlp0, tc, dlp0);
+            dlp1 = crate::fmadd32(dr - dlp1, tc, dlp1);
+            let (xl, xr) = (l[s], r[s]);
+            dbl[dw] = crate::fmadd32(fb, dlp1, (xl + xr) * 0.5);
+            dbr[dw] = fb * dlp0;
+            l[s] = crate::fmadd32(dl, mix, xl);
+            r[s] = crate::fmadd32(dr, mix, xr);
+            dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+            ri = rj;
+        }
+    } else {
+        for s in 0..l.len() {
+            let rj = if ri + 1 == dlen { 0 } else { ri + 1 };
+            let l0 = dbl[ri]; let r0 = dbr[ri];
+            let dl = crate::fmadd32(dbl[rj] - l0, f, l0);
+            let dr = crate::fmadd32(dbr[rj] - r0, f, r0);
+            dlp0 = crate::fmadd32(dl - dlp0, tc, dlp0);
+            dlp1 = crate::fmadd32(dr - dlp1, tc, dlp1);
+            let (xl, xr) = (l[s], r[s]);
+            dbl[dw] = crate::fmadd32(fb, dlp0, xl);
+            dbr[dw] = crate::fmadd32(fb, dlp1, xr);
+            l[s] = crate::fmadd32(dl, mix, xl);
+            r[s] = crate::fmadd32(dr, mix, xr);
+            dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+            ri = rj;
+        }
     }
-    st.dw = dw; st.dlp = [dlp0, dlp1];
+    st.dw = dw; st.dlp = [dlp0 as f64, dlp1 as f64];
 }
 fn fx_eq(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64) {
+    if v[EQ_LOW] == 0. && v[EQ_M1] == 0. && v[EQ_M2] == 0. && v[EQ_HIGH] == 0. { return; }
     const GAINS: [usize; 4] = [EQ_LOW, EQ_M1, EQ_M2, EQ_HIGH];
     let q = |x: f64| (x * 100.).round() as i64;
     let key = [q(v[EQ_LOW]), q(v[EQ_M1]), q(v[EQ_M2]), q(v[EQ_HIGH]), q(v[EQ_LOWF]), q(v[EQ_M1F]), q(v[EQ_M2F]), q(v[EQ_HIGHF]), q(v[EQ_M1Q]), q(v[EQ_M2Q])];
@@ -1202,6 +1847,52 @@ fn fx_phaser(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64)
             st.pz[c] = y;
             let o = crate::fmadd(y, mix, x * dry) as f32;
             if c == 1 { r[s] = o } else { l[s] = o }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verb::V_WET;
+    use crate::{Cmd, Engine, SpaceParams};
+
+    #[test]
+    fn svf_f32_stable_at_high_res_and_extreme_cutoffs() {
+        let fs = 48_000.0f32;
+        for ft in 1..=7u8 {
+            for &cut in &[20.0f64, 150.0, 2000.0, 12_000.0, 21_600.0] {
+                let mut p = WavePatch::preset("init").unwrap();
+                p.osc[0].filter = ft;
+                p.set("osc1.pos", 0.667);
+                p.set("osc1.uni", 3.0);
+                p.set("osc1.cut", cut);
+                p.set("osc1.res", 1.0);
+                p.set("osc1.famt", if cut < 1000.0 { 0.8 } else { -0.8 });
+                p.set("osc1.fa", 0.01);
+                p.set("osc1.fd", 0.4);
+                p.set("osc1.fs", 0.1);
+                let mut e = Engine::new(fs);
+                e.set_raw(true);
+                let mut sp = SpaceParams::default();
+                sp.verb.0[V_WET] = 0.0;
+                e.command(Cmd::Space(sp));
+                e.command(Cmd::Patch { part: 1, patch: Arc::new(CompiledPatch::new(&p)) });
+                e.command(Cmd::Note {
+                    at: 0, part: 1, key: 1, midi: 48.0, amp: 0.8, vel: 1.0, pan: 0.0,
+                    hold: 1.0, dark: 0.0, sends: Sends::default(),
+                });
+                let (mut l, mut r) = ([0f32; BLOCK], [0f32; BLOCK]);
+                let mut peak = 0f32;
+                for _ in 0..750 {
+                    e.process(&mut l, &mut r);
+                    for &x in l.iter().chain(r.iter()) {
+                        assert!(x.is_finite(), "SVF ft={ft} cut={cut} res=1.0 produced non-finite {x}");
+                        peak = peak.max(x.abs());
+                    }
+                }
+                assert!(peak < 64.0, "SVF ft={ft} cut={cut} res=1.0 blew up: peak={peak}");
+            }
         }
     }
 }

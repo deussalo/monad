@@ -497,3 +497,88 @@ export ANDROID_NDK_HOME=/srv/rig/android-sdk/ndk/26.1.10909125
 4. **Android `MainActivity.kt` (`setSustainedPerformanceMode` + `preferredRefreshRate = 60f`):** Verify smooth 60 Hz scrolling on 90/120 Hz phones and check logcat for `thermal status=` warnings during a 10+ minute Dubstep jam.
 5. **Merged `glow-eq-trace` (`fa747a5`) + off-thread `TapAnalyser`:** Verify 360° EQ trace glow renders smoothly on real Adreno/Mali GPUs (including `COGS_GLOW_BYTES` / half-float paths) and does not drop audio frames on 20+ simultaneous voices.
 
+
+
+---
+
+## 13. Phase 3 Synth Optimization Pass (`WaveSynth` & `Modal`): Before vs. After
+
+**Branch:** `rig/orchestrator/synth-pass` (baseline `65b82ef` → final code commit `343d723`)
+**Operator Constraints Respected:**
+- Kept `WaveSynth` a subtractive wavetable synth with the exact existing wavetables, oscillator core, and every factory patch sound preserved — zero lookup-table oscillators or new tables added.
+- Polynomial math replacements strictly `<= 1e-7` (`cogs_dsp::fast_exp`, `fast_exp2`, `fast_log2`, `fast_sin_turns`, `fast_cos_turns`, `fmadd`, `fmadd32`).
+- Every factory WaveSynth patch (`max_diff <= 1.14e-6`), every hi-Q SVF mode (`max_diff <= 1.45e-5`), and every Modal body (`max_diff <= 4.45e-5`) stays well below the `1e-4` parity ceiling; `offline-0` and all 21 `render raw` WAVs stay at `<= 1.00 LSB` (`3.052e-5`). Zero patches required explanation or waiver.
+
+### 13.1 Completed Levers (One Commit Per Lever)
+
+| Lever | Scope | Key Changes | Commit |
+|---:|---|---|---|
+| **1** | `wave.rs` envelopes | Per-stage cached `EnvCoefs` (`#[cold]` recalc for A/D/R; idle/sustain skip `exp()`), precomputed `fenv_needed`, running ramp accumulator, flat-sustain & unity fast paths. | `3b24c78` |
+| **2** | `lib.rs`, `wave.rs` SVF filters | Target-aware `fmadd32`; `f32` SVF state + cached per-32-sample-slice coefs (computed in `f64` on change); `f32` `Scratch` osc/mix buffers; hoisted drive & filter dispatch; fused env+mix; `#[inline(never)] svf_other`; added `svf_f32_stable_at_high_res_and_extreme_cutoffs` unit test. | `0405cac` |
+| **3** | `wave.rs`, `params.rs` LFOs & mod matrix | `ModDest` precomputed `log2` span (`fast_exp2` replaces all 6 `libm::pow` in `WaveSynth::process`); zero-libm `mod_curve`; routed-only `voice_routes`/`used_src` bitmask; skip static per-note voice matrix; hoisted block-constant LFO rates; gated `has_motions`. | `ae81287` |
+| **4** | `wave.rs` wavetable reads | 4-wide SIMD wavetable read & bilinear interpolation (aarch64 NEON `vuzp`/`vfma`, x86_64 SSE2, portable fallback) using 32-bit fixed-point in-slice phase (`f64` preserved across 32-sample slice boundaries), zero bounds checks, peeled `j=0`, `ff == 0` fast path; zero-libm `warp_q` (eliminated all 4 `libm::pow` in `osc_warped`). | `160b4a1` |
+| **5** | `wave.rs` voice loop & FX | `active_mask: u32` voice skip & idle early-out; finished-osc/dead-voice skip; outlined cold helpers (`update_unison`, `release`, `update_svf`, `run_fx`); precomputed `fx_active`/`fx_has_tail` bypass; quadrature `fx_chorus`; hoisted `fx_delay`. | `6eec495` |
+| **6** | `modal.rs` modal resonator bank | Packed 12 modes into `3 × 4` aligned `f32` `ModeGroup` SIMD lanes (aarch64 NEON `vfmsq`/`vfmaq`/`vaddvq`, x86_64 SSE2) with slice-iterated BCE loops; quadrature excitation pulse (no per-sample `cos()`); silent mode & 4-mode group skip (`< -110 dB`); `active_mask: u64`; zero `libm` in `Modal::load`. | `343d723` |
+
+### 13.2 `perf_audit` Before (`65b82ef`) vs. After (`343d723`) (Host 48 kHz, 128f = 2667 µs Budget)
+
+| Benchmark | Before (ns/smp, % RT) | After (ns/smp, % RT) | Speedup | Block `p50` Before → After | Block `p99` Before → After |
+|---|---:|---:|---:|---:|---:|
+| `wave preset=pluck  x 1` | `107.3` (`0.52%`) | `101.4` (`0.49%`) | **1.06×** | `1.0 → 0.4 µs` | `73.9 → 72.8 µs` |
+| `wave preset=pluck  x 8` | `223.8` (`1.07%`) | `200.0` (`0.96%`) | **1.12×** | `1.0 → 0.5 µs` | `109.1 → 119.3 µs` |
+| `wave preset=pluck x16` | `371.7` (`1.78%`) | `317.0` (`1.52%`) | **1.17×** | `1.1 → 0.5 µs` | `175.5 → 175.3 µs` |
+| **`wave preset=pad x 8`** | **`1,117.7` (`5.36%`)** | **`478.8` (`2.30%`)** | **2.33×** | **`128.2 → 51.8 µs` (2.47×)** | **`206.3 → 108.8 µs` (1.90×)** |
+| `wave preset=lead   x 8` | `226.8` (`1.09%`) | `193.3` (`0.93%`) | **1.17×** | `1.0 → 0.4 µs` | `114.5 → 110.0 µs` |
+| `wave preset=bass   x 8` | `225.7` (`1.08%`) | `194.9` (`0.94%`) | **1.16×** | `1.2 → 0.7 µs` | `115.5 → 106.3 µs` |
+| `wave preset=sub    x 8` | `223.2` (`1.07%`) | `193.6` (`0.93%`) | **1.15×** | `1.0 → 0.7 µs` | `109.7 → 108.3 µs` |
+| `modal (16 partials) x 1` | `117.9` (`0.57%`) | `83.7` (`0.40%`) | **1.41×** | `6.2 → 1.0 µs` | `54.4 → 50.1 µs` |
+| `modal (16 partials) x 8` | `407.2` (`1.95%`) | `115.0` (`0.55%`) | **3.54×** | `42.5 → 5.0 µs` | `93.3 → 52.9 µs` |
+| `modal (16 partials) x16` | `663.4` (`3.18%`) | `156.4` (`0.75%`) | **4.24×** | `81.4 → 10.6 µs` | `126.9 → 63.0 µs` |
+| **`modal (16 partials) x32`** | **`1,109.7` (`5.33%`)** | **`227.6` (`1.09%`)** | **4.88×** | **`142.9 → 18.8 µs` (7.60×)** | **`184.3 → 78.1 µs` (2.36×)** |
+| `field: delay (1 slot)` | `312.4` (`1.50%`) | `191.0` (`0.92%`) | **1.64×** | `29.9 → 14.0 µs` | `83.1 → 73.7 µs` |
+| `field: distort (1 slot)` | `319.0` (`1.53%`) | `187.5` (`0.90%`) | **1.70×** | `29.9 → 14.0 µs` | `82.8 → 70.8 µs` |
+| `field: reverb (1 slot)` | `688.3` (`3.30%`) | `474.1` (`2.28%`) | **1.45×** | `95.7 → 49.1 µs` | `159.2 → 102.2 µs` |
+
+*Notable `render raw` full-scene CPU drops:* `wave-pad` `2.9% → 1.3%` (**2.2×**), `wave-super-saw` `2.6% → 1.4%` (**1.9×**), `stress` `11.2% → 6.6%` (**1.7×**), `mix` `2.8% → 1.6%` (**1.8×**), `mix-far` `4.6% → 3.1%` (**1.5×**).
+
+### 13.3 ARM64 Codegen Audit (`aarch64-linux-android`, API 26, `--release` `perf_audit`)
+
+| Function / Scope | Insns (Before → After) | NEON (Before → After) | FMA `s/v` (Before → After) | Bounds (Before → After) | Hot-Path `libm` Calls (Before → After) |
+|---|---:|---:|---:|---:|---|
+| `cogs_dsp::wave::osc` | `2,212 → 2,692` | **`82 → 277`** (**3.4×**) | **`148/8 → 99/87`** (**10.9× vFMA**) | `7 → 3` | `0 → 0` |
+| `cogs_dsp::wave::osc_warped` (+ `warp_q`) | `588 → 654` | `0 → 0` | `22/0 → 48/0` | `1 → 1` | **`4× pow → 0`** |
+| `WaveSynth::process` (hot loop + `run_fx`/`svf_other`/`update_svf`/`env_step`) | `7,857 → 4,043` *(inlined + outlined)* | `421 → 208+` *(+30 in `svf_other`)* | `424/40 → 387/35+` | `46 → 39` | **`6× pow → 0`** |
+| `<Modal>::render_voice` (+ `render_one`) | `619 → 810` (+ `2,483`) | **`0 → 81`** (**`+127` = `208`**) | **`0/0 → 48/32`** (**`+54/21` = `102/53`**) | **`33 → 4`** (**−88%**) | **`1× cos → 0`** |
+| `<Modal>::load` | `218 → 314` | `0 → 1` | `0/0 → 32/0` | `10 → 2` | **`2× cos, 2× sin, 1× exp → 0`** |
+| **Combined `wave::` + `modal::` total** | `14,598 → 14,989` | **`530 → 738`** (+39%) | **`670/48 → 780/175`** (**3.65× vFMA**) | **`126 → 75`** (−40%) | **Render hot paths: `16 → 0`** *(only cold `compile` & event `motion` retain libm)* |
+
+### 13.4 Audio Parity Matrix (`65b82ef` Golden vs. `343d723`)
+
+**A. Exact `f32` Golden Parity (`crates/cogs-dsp/examples/synth_parity.rs`, target `max_diff <= 1e-4`):**
+
+| Case | `rms_diff` | `max_diff` | Peak | Status |
+|---|---:|---:|---:|---|
+| `patch_init` | `1.690e-8` | `1.714e-7` | `0.1951` | **OK** |
+| `patch_super_saw` | `2.878e-8` | `3.763e-7` | `0.5195` | **OK** |
+| `patch_pluck` | `8.622e-9` | `1.118e-7` | `0.1414` | **OK** |
+| `patch_pad` | `2.541e-8` | `2.831e-7` | `0.3062` | **OK** |
+| `patch_reese_bass` | `2.741e-8` | `2.086e-7` | `0.2452` | **OK** |
+| `patch_wobble` | `7.750e-8` | `1.136e-6` | `0.2953` | **OK** *(worst WaveSynth factory patch)* |
+| `patch_additive_bell` | `2.158e-8` | `2.384e-7` | `0.2330` | **OK** |
+| `patch_formant_lead` | `1.352e-8` | `1.490e-7` | `0.1832` | **OK** |
+| `extra_sub_amp_on` | `3.320e-8` | `2.235e-7` | `0.2309` | **OK** |
+| `filter_hiq_ft1..7` (`res=0.98`) | `2.11e-8 .. 5.46e-7` | `1.57e-7 .. 1.454e-5` | `0.091..3.726` | **OK** *(worst: `ft2 = 1.454e-5`)* |
+| `modal_harmonic` | `6.547e-6` | `3.981e-5` | `0.4269` | **OK** |
+| `modal_bell` | `6.608e-6` | `4.446e-5` | `0.4330` | **OK** *(worst Modal body)* |
+| `modal_plate` | `6.827e-6` | `4.134e-5` | `0.4317` | **OK** |
+| `modal_bar` | `6.295e-6` | `3.293e-5` | `0.3131` | **OK** |
+| `modal_bowl` | `6.356e-6` | `3.453e-5` | `0.3413` | **OK** |
+
+**B. 16-bit WAV Parity (`render raw` & `offline 0 4`):**
+- **`offline-0` (Minimal & Dub House, 4 s):** `rms_diff = 8.047e-07`, `max_diff = 3.052e-05` (**1.00 LSB @ 16-bit**); peak `0.747` (`-2.5 dBFS`), `NaN false`, `0/1000` blocks over budget; worst block `0.87 ms → 0.70 ms`, mean `0.36 → 0.34 ms`, `p99 0.63 → 0.59 ms`.
+- **All 21 `render raw` WAVs:** all 8 `wave-*-raw.wav`, `modal-bell-raw.wav`, `stress-raw.wav`, `mix-raw.wav`, `mix-far-raw.wav` at **`1.00 LSB` (`3.052e-05`)** (`rms_diff 2.65e-7 .. 5.98e-6`); all 9 `drum-*-raw.wav` at **`0.00 LSB` (`0.000e+00`)**.
+
+### 13.5 Verification Matrix & Notes
+- **Workspace tests (`cargo test --workspace`):** all pass (`cogs-app`: 2/2, `cogs-dsp`: 7/7 including new `wave::tests::svf_f32_stable_at_high_res_and_extreme_cutoffs`, `cogs-sim`: 3/3).
+- **Check examples (all exit 0 / `all ok`):** `deck_check`, `keylock_check`, `scratch_check`, `onset_check`, `deck_world_check`, `grid_check`, `lfo_check`, `synth_global_check`, `deck_mod_check`, `macro_links_check`, `silence_check`.
+- **On-device note:** Both aarch64 NEON paths (`wave.rs` `vuzp`/`vfma` wavetable read and `modal.rs` `vfmsq`/`vfmaq`/`vaddvq` 3×4 mode stepping) compile cleanly under NDK 26 API 26 (`cargo ndk -t arm64-v8a`) and emit the expected NEON/FMA instructions; runtime parity was verified on x86_64 host (SSE2 + scalar fallback paths) and should be spot-checked on an ARM64 Android device alongside the Phase 2 checklist.
