@@ -48,9 +48,9 @@ impl GridReport {
     /// The report in words, for the hint strip.
     pub fn text(&self) -> String {
         let mut s = if self.scale != 1.0 && self.scale != 0.0 {
-            format!("tooth grid: every size ×{}", if self.scale >= 1.0 { format!("{}", self.scale) } else { format!("1/{}", 1.0 / self.scale) })
-        } else if self.resized.is_empty() { "tooth grid on: every cog already on it".to_string() } else {
-            format!("tooth grid on: {} cog{} resized", self.resized.len(), if self.resized.len() == 1 { "" } else { "s" })
+            format!("global ratio snap: every size ×{}", if self.scale >= 1.0 { format!("{}", self.scale) } else { format!("1/{}", 1.0 / self.scale) })
+        } else if self.resized.is_empty() { "global ratio snap on: every cog already on the ladder".to_string() } else {
+            format!("global ratio snap on: {} cog{} resized", self.resized.len(), if self.resized.len() == 1 { "" } else { "s" })
         };
         if self.scale != 1.0 && self.scale != 0.0 && !self.resized.is_empty() {
             s += &format!(", {} more resized", self.resized.len());
@@ -60,7 +60,7 @@ impl GridReport {
         }
         if !self.unplaced.is_empty() {
             let ids: Vec<String> = self.unplaced.iter().map(|u| u.0.to_string()).collect();
-            s += &format!(" · OFF THE GRID, no size fits: cog {}", ids.join(", "));
+            s += &format!(" · OFF THE LADDER, no size fits: cog {}", ids.join(", "));
         }
         s
     }
@@ -133,10 +133,19 @@ pub fn note_text(bars: f64) -> String {
 }
 
 impl World {
+    /// Global ratio snap (the tooth grid lock): every rotating part is held to the universal size ladder.
     pub fn grid_on(&self) -> bool {
         self.s.grid != 0.0
     }
-    /// The base unit as a denominator of the bar (32: the 1/32 size), one the lock offers.
+    /// Per-resize ratio snap: resizing snaps to the universal size ladder without quantising untouched cogs.
+    pub fn ratios_on(&self) -> bool {
+        self.s.ratios != 0.0
+    }
+    /// Whether either per-resize ratio snap or global ratio snap is active.
+    pub fn snap_on(&self) -> bool {
+        self.ratios_on() || self.grid_on()
+    }
+    /// The base unit as a denominator of the bar (32: the 1/32 size), one the ladder offers.
     pub fn grid_base(&self) -> f64 {
         if GRID_BASES.contains(&self.s.grid_base) { self.s.grid_base } else { 32.0 }
     }
@@ -145,9 +154,13 @@ impl World {
         let s = self.s.grid_set;
         if s >= 0.0 && (s as usize) < GRID_SETS.len() && s == s.trunc() { s as usize } else { 0 }
     }
-    /// Whether cog c keeps to the grid: the lock is on and the cog is not free of it.
+    /// Whether cog c is held by the global lock: global ratio snap is on and the cog is not free of it.
     pub fn grid_holds(&self, c: usize) -> bool {
         self.grid_on() && !self.cogs[c].free
+    }
+    /// Whether resizing cog c snaps to the universal size ladder (either ratio snap or global lock on, and not free).
+    pub fn snap_holds(&self, c: usize) -> bool {
+        self.snap_on() && !self.cogs[c].free
     }
     /// The base unit's teeth (always `BASE_TEETH`).
     pub fn grid_unit(&self) -> f64 {
@@ -157,9 +170,9 @@ impl World {
     pub fn bar_teeth(&self) -> f64 {
         BASE_TEETH * self.grid_base()
     }
-    /// The most teeth a cog may have: 240, or with the lock on the bar-sized cog when that is bigger.
+    /// The most teeth a cog may have: 240, or with ratio snap / global lock on the bar-sized cog when that is bigger.
     pub fn max_teeth(&self) -> f64 {
-        if self.grid_on() { MAX_TEETH.max(self.bar_teeth()) } else { MAX_TEETH }
+        if self.snap_on() { MAX_TEETH.max(self.bar_teeth()) } else { MAX_TEETH }
     }
     /// The fewest teeth cog c may have: a disc needs room for its rings (12), a plain cog 6 (the base).
     pub fn min_teeth(&self, c: usize) -> f64 {
@@ -505,5 +518,44 @@ mod tests {
         assert_eq!(note_text(2.0), "2 bars");
         assert_eq!(note_text(3.0 / 16.0), "1/8.");
         assert_eq!(note_text(4.0 / 3.0), "4/3 bars");
+    }
+    #[test]
+    fn ratio_snap_uses_universal_ladder_and_handles_blockers() {
+        let r = |n: f64| n * TOOTH / TAU;
+        // Anchor = 85t (off-ladder): ratio snap still reaches every ladder size 6..=192
+        let mut w = World::from_str(&format!(
+            r#"{{"S":{{"ratios":1,"grid":0}},"cogs":[
+                {{"id":1,"x":0,"y":0,"n":85,"motor":{{"rpm":30,"revs":1}},"layer":0,"th":0,"th0":0,"tooth":0,"track":null}},
+                {{"id":2,"x":{},"y":0,"n":85,"motor":null,"layer":0,"th":0,"th0":0,"tooth":0,"track":null}}
+            ]}}"#,
+            r(85.0) + r(85.0)
+        )).unwrap();
+        w.solve();
+        let mut seen = Vec::new();
+        for raw in 6..=240 {
+            let g = w.resizer(1);
+            w.set_teeth(&g, raw as f64);
+            let n = w.cogs[1].n;
+            if !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+        assert_eq!(seen, vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0]);
+
+        // Blocked resize reports the blocking cog id instead of failing silently
+        let mut w2 = World::from_str(&format!(
+            r#"{{"S":{{"ratios":1,"grid":0}},"cogs":[
+                {{"id":1,"x":0,"y":0,"n":24,"motor":{{"rpm":30,"revs":1}},"layer":0,"th":0,"th0":0,"tooth":0,"track":null}},
+                {{"id":2,"x":{},"y":0,"n":48,"motor":null,"layer":0,"th":0,"th0":0,"tooth":0,"track":null}},
+                {{"id":9,"x":{},"y":0,"n":12,"motor":null,"layer":0,"th":0,"th0":0,"tooth":0,"track":null}}
+            ]}}"#,
+            r(24.0) + r(48.0),
+            r(24.0) + 2.0 * r(48.0) + r(12.0) + 6.0
+        )).unwrap();
+        w2.solve();
+        let g = w2.resizer(1);
+        let res = w2.set_teeth_info(&g, 64.0);
+        assert_eq!(res, crate::ResizeResult::Blocked { wanted: 64.0, by: Some(9) });
+        assert_eq!(w2.cogs[1].n, 48.0);
     }
 }

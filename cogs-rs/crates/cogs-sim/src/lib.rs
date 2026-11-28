@@ -33,5 +33,5 @@ pub use grid::{note_text, GridReport, BAR_TEETH, BASE_TEETH, GRID_BASES};
 pub use model::*;
 pub use motion::{Motion, MotionFrom};
 pub use sim::{chance, Event, Send, Source};
-pub use solve::{Contact, Resizer};
+pub use solve::{Contact, ResizeResult, Resizer};
 pub use world::World;

@@ -334,84 +334,90 @@ impl Stage {
     }
 
     // ---------- the readout ----------
-    /// With ratio snap on: how the cog being resized stands to the cog it snaps against, from the speeds the solver
-    /// gave them. None when there is nothing true to say (no ratio snap, no such cog, not in one train, jammed).
-    pub(super) fn ratio_line(&self, w: &World, id: u32, anchor: Option<u32>) -> Option<RatioLine> {
-        if w.s.ratios == 0.0 {
-            return None;
-        }
-        let (ci, ai) = (w.cog_ix(id)?, w.cog_ix(anchor?)?);
-        let (c, a) = (&w.cogs[ci], &w.cogs[ai]);
-        if ci == ai || c.jam || a.jam {
-            return None;
-        }
-        let word = |c: &cogs_sim::Cog| if c.is_deck() { "deck" } else if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" };
-        let name = format!("{} {}", word(a), a.id);
-        let teeth = c.n / a.n;
-        let snapped = cogs_sim::solve::SNAP_RATIOS.iter().any(|r| (r - teeth).abs() < 1e-9);
-        let mark = if snapped { "● " } else { "" };
-        if w.contact(ci, ai) == Some(cogs_sim::Contact::Mesh) {
-            // what the machine will do: this cog's speed against the other's
-            let r = c.k? / a.k?;
-            let x = r.abs();
-            let f = frac_text(x);
-            let way = if r < 0.0 { ", reversed" } else { "" };
-            let say = if (x - 1.0).abs() < 1e-9 { format!("same speed as {name}") } else if x > 1.0 { format!("{f}× speed of {name}") } else { format!("{f} speed of {name}") };
-            let big = if x >= 1.0 { format!("{f}×") } else { f };
-            let small = format!("speed of {name}{}", if r < 0.0 { " · reversed" } else { "" });
-            return Some(RatioLine { text: format!("{mark}{say}{way} · {} teeth", c.n), big, small, snapped, other: a.id });
-        }
-        // it meshes through a cog on its axle: its teeth are measured against this one, its speed is the axle's
-        let linked = w.stack_at(c.x, c.y).any(|o| w.contact(o, ai) == Some(cogs_sim::Contact::Mesh));
-        if !linked {
-            return None;
-        }
-        let f = frac_text(teeth);
-        Some(RatioLine { text: format!("{mark}{} teeth: {f}× those of {name} (its axle sets the speed)", c.n), big: format!("{f}×"), small: format!("teeth of {name}"), snapped, other: a.id })
+    fn cog_word(c: &cogs_sim::Cog) -> &'static str {
+        if c.is_deck() { "deck" } else if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" }
     }
-    /// With the tooth grid's lock on: the cog's size as a musical value ("1/4", "1/8T", "1 bar": its share of the
-    /// bar-sized cog, what a turn lasts at the reference), its teeth, and what a turn lasts now, from its speed on the
-    /// tempo lock. `other` is the cog it hangs from, or itself when none.
-    pub(super) fn grid_line(&self, w: &World, id: u32, anchor: Option<u32>) -> Option<RatioLine> {
+    fn block_text(w: &World, blocked: Option<Option<u32>>) -> Option<String> {
+        let by = blocked?;
+        Some(match by.and_then(|id| w.cog(id)) {
+            Some(b) => format!("blocked by {} {}", Self::cog_word(b), b.id),
+            None => "blocked by overlap".into(),
+        })
+    }
+    /// With ratio snap or the global lock on: the cog's size on the universal ladder ("1/4", "1/8T", "1 bar": its
+    /// share of the bar-sized cog), its teeth, its speed ratio to the cog it hangs from (when meshed and unjammed),
+    /// and what a turn lasts on the tempo lock. `other` is the cog it hangs from, or itself when none.
+    pub(super) fn grid_line(&self, w: &World, id: u32, anchor: Option<u32>, blocked: Option<Option<u32>>) -> Option<RatioLine> {
         let ci = w.cog_ix(id)?;
-        if !w.grid_holds(ci) {
+        if !w.snap_holds(ci) {
             return None;
         }
         let c = &w.cogs[ci];
         let v = cogs_sim::note_text(w.size_bars(ci));
         let on = w.on_grid(c.n);
         let mark = if on { "● " } else { "" };
+        let rel = anchor.and_then(|aid| w.cog_ix(aid)).and_then(|ai| {
+            let a = &w.cogs[ai];
+            if ci == ai || c.jam || a.jam {
+                return None;
+            }
+            if w.contact(ci, ai) == Some(cogs_sim::Contact::Mesh) {
+                let x = match (c.k, a.k) {
+                    (Some(ck), Some(ak)) if ak != 0.0 => (ck / ak).abs(),
+                    _ => a.n / c.n,
+                };
+                let f = frac_text(x);
+                let name = format!("{} {}", Self::cog_word(a), a.id);
+                let label = if (x - 1.0).abs() < 1e-9 { format!("1× {name}") } else if x > 1.0 { format!("{f}× {name}") } else { format!("{f} {name}") };
+                return Some(label);
+            }
+            None
+        });
         let now = if w.turn_timed(ci) { format!(" · turns in {}", cogs_sim::note_text(w.turn_bars(ci))) } else { String::new() };
-        let text = format!("{mark}{v} · {} teeth{now}", c.n);
-        let small = if w.turn_timed(ci) { format!("{} teeth · turn {}", c.n, cogs_sim::note_text(w.turn_bars(ci))) } else { format!("{} teeth", c.n) };
+        let rel_part = rel.as_ref().map(|r| format!(" · {r}")).unwrap_or_default();
+        let why = Self::block_text(w, blocked);
+        let blk_part = why.as_ref().map(|s| format!(" · {s}")).unwrap_or_default();
+        let text = format!("{mark}{v} · {} teeth{rel_part}{now}{blk_part}", c.n);
+        let small = if let Some(s) = why {
+            s
+        } else if let Some(r) = rel {
+            format!("{}t · {r}", c.n)
+        } else if w.turn_timed(ci) {
+            format!("{} teeth · turn {}", c.n, cogs_sim::note_text(w.turn_bars(ci)))
+        } else {
+            format!("{} teeth", c.n)
+        };
         let other = anchor.filter(|a| *a != id && w.cog(*a).is_some()).unwrap_or(id);
-        Some(RatioLine { text, big: v, small, snapped: on, other })
+        Some(RatioLine { text, big: v, small, snapped: on && blocked.is_none(), other })
     }
-    pub(super) fn resize_text(&self, w: &World, id: u32, anchor: Option<u32>) -> String {
-        match self.grid_line(w, id, anchor).or_else(|| self.ratio_line(w, id, anchor)) {
+    pub(super) fn resize_text(&self, w: &World, id: u32, anchor: Option<u32>, blocked: Option<Option<u32>>) -> String {
+        match self.grid_line(w, id, anchor, blocked) {
             Some(l) => l.text,
             None => {
-                let jam = w.s.ratios != 0.0 && anchor.is_some() && w.cog(id).map_or(false, |c| c.jam);
-                format!("teeth: {}{}", w.cog(id).map(|c| c.n).unwrap_or(0.0), if jam { " · train jammed" } else { "" })
+                let c = w.cog(id);
+                let n = c.map(|c| c.n).unwrap_or(0.0);
+                let free = c.map_or(false, |c| c.free) && w.snap_on();
+                let why = Self::block_text(w, blocked).map(|s| format!(" · {s}")).unwrap_or_default();
+                format!("teeth: {n}{}{why}", if free { " (free)" } else { "" })
             }
         }
     }
     /// While a resize with ratio snap is reporting: on the stage, a line between the two cogs, the other one ringed,
-    /// and the ratio in a large tag.
+    /// and the ladder value in a large tag.
     pub(super) fn draw_ratio(&self, p: &egui::Painter, w: &World) {
         use super::gesture::Grip;
         let from_gesture = self.gesture.as_ref().filter(|a| a.hinted).and_then(|a| match &a.g {
-            Gesture::Rim { id, grow: Some(g) } => Some((*id, g.anchor.map(|i| w.cogs[i].id))),
+            Gesture::Rim { id, grow: Some(g), blocked } => Some((*id, g.anchor.map(|i| w.cogs[i].id), *blocked)),
             _ => None,
         });
         let from_grip = self.grip.as_ref().filter(|g| g.hinted).and_then(|g| match &g.hand {
-            Grip::Cog { id, anchor, .. } => Some((*id, *anchor)),
+            Grip::Cog { id, anchor, blocked, .. } => Some((*id, *anchor, *blocked)),
             _ => None,
         });
-        let Some((id, anchor)) = from_gesture.or(from_grip) else { return };
-        let Some(l) = self.grid_line(w, id, anchor).or_else(|| self.ratio_line(w, id, anchor)) else { return };
+        let Some((id, anchor, blocked)) = from_gesture.or(from_grip) else { return };
+        let Some(l) = self.grid_line(w, id, anchor, blocked) else { return };
         let (Some(c), Some(a)) = (w.cog(id), w.cog(l.other)) else { return };
-        let ink = if l.snapped { pal().hot } else { pal().fg };
+        let ink = if blocked.is_some() { pal().bad } else if l.snapped { pal().hot } else { pal().fg };
         if l.other != id {
             let (sc, sa) = (self.to_screen(w, c.x, c.y), self.to_screen(w, a.x, a.y));
             p.extend(egui::Shape::dashed_line(&[self.scr(sc), self.scr(sa)], Stroke::new(1.5, alpha(ink, 0.8)), 5.0, 4.0));
@@ -419,13 +425,13 @@ impl Stage {
         }
         // at the top of the stage, where fingers on a cog don't cover it and it stands still as the cogs move
         let (t, _) = self.free_area();
-        let (hw, hh) = (80.0, 27.0);
+        let (hw, hh) = (96.0, 27.0);
         let (x, y) = (self.cw / 2.0, t + hh + 10.0);
         let r = Rect::from_center_size(self.scr((x, y)), vec2(2.0 * hw as f32, 2.0 * hh as f32));
         p.rect_filled(r, 10.0, alpha(pal().bg, 0.95));
-        p.rect_stroke(r, 10.0, Stroke::new(if l.snapped { 2.0 } else { 1.0 }, ink), egui::StrokeKind::Inside);
+        p.rect_stroke(r, 10.0, Stroke::new(if l.snapped || blocked.is_some() { 2.0 } else { 1.0 }, ink), egui::StrokeKind::Inside);
         p.text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, &l.big, FontId::proportional(21.0), ink);
-        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, &l.small, FontId::proportional(11.0), pal().fg);
+        p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, &l.small, FontId::proportional(11.0), if blocked.is_some() { pal().bad } else { pal().fg });
     }
     pub(super) fn readout_of(&self, w: &World, g: &Gesture) -> Option<String> {
         let kind_label = |k: cogs_sim::VoiceKind| match k {
@@ -482,10 +488,10 @@ impl Stage {
                 let c = w.cog(*id)?;
                 format!("{} position: {}, {}", if c.track.is_some() { "disc" } else if c.motor.is_some() { "motor" } else { "cog" }, c.x.round(), c.y.round())
             }
-            Gesture::Rim { id, grow } => {
+            Gesture::Rim { id, grow, blocked } => {
                 let ci = w.cog_ix(*id)?;
                 let anchor = grow.as_ref().map_or_else(|| w.resizer(ci).anchor, |g| g.anchor).map(|a| w.cogs[a].id);
-                self.resize_text(w, *id, anchor)
+                self.resize_text(w, *id, anchor, *blocked)
             }
             Gesture::Knob { id, mode, .. } => {
                 let ci = w.cog_ix(*id)?;
@@ -551,7 +557,7 @@ impl Stage {
     pub(super) fn grip_readout(&self, w: &World, g: &super::gesture::Grip) -> String {
         use super::gesture::Grip;
         match g {
-            Grip::Cog { id, anchor, .. } => self.resize_text(w, *id, *anchor),
+            Grip::Cog { id, anchor, blocked, .. } => self.resize_text(w, *id, *anchor, *blocked),
             Grip::Field { id, .. } => format!("fx {id} radius {}", w.fields.iter().find(|f| f.id == *id).map(|f| f.r.round()).unwrap_or(0.0)),
             Grip::Pad { id, .. } => format!("pad radius: {} px", fmt3(w.pads.iter().find(|f| f.id == *id).map(|f| f.r).unwrap_or(0.0))),
             Grip::Lfo { id, .. } => format!("lfo {id} radius {}", w.lfos.iter().find(|f| f.id == *id).map(|f| f.r.round()).unwrap_or(0.0)),

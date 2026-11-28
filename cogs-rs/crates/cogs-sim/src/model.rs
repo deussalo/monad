@@ -123,12 +123,13 @@ pub struct Settings {
     pub zoom: f64,
     pub windows: f64,
     pub ids: f64,
+    /// Ratio snap: on (1) resizing snaps to the universal size ladder (crate::grid).
     pub ratios: f64,
-    /// The tooth grid's lock (crate::grid): on (1) every rotating part's tooth count stays on the grid.
+    /// Global ratio snap (the tooth grid lock, crate::grid): on (1) every rotating part stays on the universal ladder.
     pub grid: f64,
-    /// The grid's base unit, the smallest standard size, as a denominator of the bar: 32 (1/32) or 64.
+    /// The ladder's base unit, the smallest standard size, as a denominator of the bar: 16 (1/16), 32 (1/32) or 64 (1/64).
     pub grid_base: f64,
-    /// The sizes the grid allows (crate::grid::GRID_SETS): 0 straight and triplets, 1 straight only, 2 straight and
+    /// The sizes the ladder allows (crate::grid::GRID_SETS): 0 straight and triplets, 1 straight only, 2 straight and
     /// dotted.
     pub grid_set: f64,
     pub extra: Map<String, Value>,
@@ -218,7 +219,7 @@ pub struct Cog {
     /// Its teeth's offset from `th`.
     pub tooth: f64,
     pub track: Option<Track>,
-    /// Free of the tooth grid (crate::grid): sized at will, as without the lock, whether the lock is on or not.
+    /// Free of ratio snap and the global lock (crate::grid): sized at will, whether snap or lock is on or not.
     pub free: bool,
     // runtime
     pub w: f64,

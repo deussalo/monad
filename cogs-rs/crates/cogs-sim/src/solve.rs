@@ -4,8 +4,21 @@
 use crate::model::*;
 use crate::world::World;
 
-/// The tooth ratios ratio snap allows against the cog it snaps to.
-pub const SNAP_RATIOS: [f64; 11] = [1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 2.0 / 3.0, 3.0 / 4.0, 1.0, 4.0 / 3.0, 3.0 / 2.0, 2.0, 3.0, 4.0];
+/// What a resize attempt (`World::set_teeth_info`) did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResizeResult {
+    /// The cog took a new tooth count.
+    Changed(f64),
+    /// The wanted size was already the cog's current tooth count.
+    Unchanged,
+    /// Every candidate size in the pull direction overlapped another cog (`by` is the id of a blocking cog, if found).
+    Blocked { wanted: f64, by: Option<u32> },
+}
+impl ResizeResult {
+    pub fn changed(&self) -> bool {
+        matches!(self, ResizeResult::Changed(_))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Contact {
@@ -485,34 +498,123 @@ impl World {
         }
     }
 
-    /// stage.js setTeeth: size a cog within its limits and the ratio snap (with the tooth grid's lock on, the grid
-    /// instead); a size that would overlap anything is refused. Returns whether the count changed.
+    /// stage.js setTeeth: size a cog within its limits and the universal ratio ladder (when ratio snap or the global
+    /// lock is on and the cog is not free). Returns whether the count changed.
     pub fn set_teeth(&mut self, grow: &Resizer, raw: f64) -> bool {
+        self.set_teeth_info(grow, raw).changed()
+    }
+    /// Like `set_teeth`, but reports whether the resize changed, was unchanged, or was blocked by an overlapping cog.
+    /// When the nearest ladder size in the drag direction overlaps a neighbour, tries other ladder sizes in that drag
+    /// direction (nearest to the pull first, breaking ties further along the pull) before refusing and naming the
+    /// blocking cog.
+    pub fn set_teeth_info(&mut self, grow: &Resizer, raw: f64) -> ResizeResult {
         let c = grow.c;
         let min = self.min_teeth(c);
-        let max = if self.grid_holds(c) { self.max_teeth() } else { 240.0 };
-        let n = if self.grid_holds(c) { self.grid_snap_for(c, clamp(raw, min, max)) } else { self.ratio_snap(grow.anchor, clamp(raw, min, 240.0), min) };
-        if n == self.cogs[c].n {
-            return false;
-        }
+        let max = if self.snap_holds(c) { self.max_teeth() } else { crate::grid::MAX_TEETH };
+        let clamped = clamp(raw, min, max);
         let was = self.cogs[c].n;
-        let jams = self.overlaps();
-        grow.set(self, n);
-        if self.overlaps() > jams {
-            grow.set(self, was);
-            return false;
+
+        if self.snap_holds(c) {
+            let ladder = self.grid_sizes_for(c);
+            if ladder.is_empty() {
+                return ResizeResult::Unchanged;
+            }
+            let target = ladder.iter().copied().fold(ladder[0], |b, m| {
+                if (m / clamped).ln().abs() < (b / clamped).ln().abs() { m } else { b }
+            });
+            if target == was {
+                return ResizeResult::Unchanged;
+            }
+            let growing = target > was;
+            let mut cands: Vec<f64> = ladder.into_iter().filter(|&m| if growing { m > was } else { m < was }).collect();
+            cands.sort_by(|a, b| {
+                let da = (a / clamped).ln().abs();
+                let db = (b / clamped).ln().abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal).then_with(|| {
+                    if growing { b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal) } else { a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) }
+                })
+            });
+            if !cands.contains(&target) {
+                cands.insert(0, target);
+            }
+            return self.try_resize_candidates(grow, was, target, &cands);
         }
-        true
+
+        let target = clamped.round().clamp(min, max);
+        if target == was {
+            return ResizeResult::Unchanged;
+        }
+        let mut cands = Vec::new();
+        if target > was {
+            let mut m = target;
+            while m > was {
+                cands.push(m);
+                m -= 1.0;
+            }
+        } else {
+            let mut m = target;
+            while m < was {
+                cands.push(m);
+                m += 1.0;
+            }
+        }
+        self.try_resize_candidates(grow, was, target, &cands)
     }
-    /// Ratio snap (S.ratios): only tooth counts in a simple ratio to the anchor; the nearest to the pull wins.
-    pub fn ratio_snap(&self, anchor: Option<usize>, n: f64, min: f64) -> f64 {
-        let (true, Some(a)) = (self.s.ratios != 0.0, anchor) else { return n };
-        let an = self.cogs[a].n;
-        let ok: Vec<f64> = SNAP_RATIOS.iter().map(|r| an * r).filter(|m| *m == m.trunc() && *m >= min && *m <= 240.0).collect();
-        if ok.is_empty() {
+    fn overlap_pairs(&self) -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        for i in 0..self.cogs.len() {
+            for j in i + 1..self.cogs.len() {
+                if self.contact(i, j) == Some(Contact::Jam) {
+                    v.push((i, j));
+                }
+            }
+        }
+        v
+    }
+    fn find_blocker(&self, c: usize, grow: &Resizer, before: &[(usize, usize)]) -> Option<u32> {
+        let after = self.overlap_pairs();
+        let mut fallback = None;
+        for (i, j) in after {
+            if before.contains(&(i, j)) {
+                continue;
+            }
+            if i == c {
+                return Some(self.cogs[j].id);
+            }
+            if j == c {
+                return Some(self.cogs[i].id);
+            }
+            if fallback.is_none() {
+                let moved = |k: usize| grow.cogs_at.get(k).map_or(true, |p| hypot(self.cogs[k].x - p.0, self.cogs[k].y - p.1) > 1e-6);
+                let pick = if !moved(j) { j } else if !moved(i) { i } else { j };
+                fallback = Some(self.cogs[pick].id);
+            }
+        }
+        fallback
+    }
+    fn try_resize_candidates(&mut self, grow: &Resizer, was: f64, wanted: f64, cands: &[f64]) -> ResizeResult {
+        let c = grow.c;
+        let jams = self.overlaps();
+        let before_pairs = self.overlap_pairs();
+        let mut blocker = None;
+        for &m in cands {
+            grow.set(self, m);
+            if self.overlaps() <= jams {
+                return ResizeResult::Changed(m);
+            }
+            if blocker.is_none() {
+                blocker = self.find_blocker(c, grow, &before_pairs);
+            }
+        }
+        grow.set(self, was);
+        ResizeResult::Blocked { wanted, by: blocker }
+    }
+    /// Ratio snap (S.ratios): snap to the universal size ladder from `min` teeth up to the ladder maximum.
+    pub fn ratio_snap(&self, _anchor: Option<usize>, n: f64, min: f64) -> f64 {
+        if !self.snap_on() {
             return n;
         }
-        ok.iter().copied().fold(ok[0], |b, m| if (m / n).ln().abs() < (b / n).ln().abs() { m } else { b })
+        self.grid_snap(n, min)
     }
 
     /// stage.js drive: a speed given to any cog goes to its train's motor, scaled by the ratio between them.

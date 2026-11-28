@@ -72,8 +72,8 @@ impl World {
         } else {
             None
         };
-        // with the tooth grid's lock on, a size from its list: a disc a quarter, a cog a sixteenth
-        let n = if self.grid_on() { self.grid_new_size(kind == CogKind::Disc) } else if kind == CogKind::Disc { 48.0 } else { 12.0 };
+        // with ratio snap or the global lock on, start on the universal ladder: a disc a quarter, a cog a sixteenth
+        let n = if self.snap_on() { self.grid_new_size(kind == CogKind::Disc) } else if kind == CogKind::Disc { 48.0 } else { 12.0 };
         self.cogs.push(Cog {
             id, x, y, n, motor, layer: 0.0, th: 0.0, th0: 0.0, tooth: 0.0,
             track: if kind == CogKind::Disc { Some(Track::default()) } else { None }, free: false,
