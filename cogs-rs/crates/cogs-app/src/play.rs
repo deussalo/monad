@@ -171,6 +171,8 @@ pub struct Shared {
     pub running: AtomicBool,
     /// The output is parked: the machine is paused with the app out of sight.
     pub idle: AtomicBool,
+    /// Mirror of `world.clock.paused` so JNI/supervisor can query playback state without locking `world`.
+    pub paused: AtomicBool,
     /// How far ahead of the sound the machine runs, in frames (see `Render::set_lookahead`).
     pub lookahead: AtomicU64,
     /// Keys go to `rec` too, stamped with the sim time heard with them, while this is set.
@@ -203,6 +205,7 @@ pub struct Render {
     midi: Consumer<Midi>,
     ctl: Consumer<Ctl>,
     dead: Producer<Arc<CompiledPatch>>,
+    dead_decks: Producer<DeckSet>,
     parts: HashMap<u32, Prep>,
     sr: f64,
     /// The frame the world has been advanced to, and the sim time there.
@@ -248,16 +251,19 @@ pub fn parts(world: World, sr: f32) -> (Arc<Shared>, Render, Sync) {
     let (mp, mc) = RingBuffer::new(1024);
     let (cp, cc) = RingBuffer::new(4096);
     let (dp, dc) = RingBuffer::new(256);
+    let (ddp, ddc) = RingBuffer::new(64);
     let (rp, rc) = RingBuffer::new(512);
     let velcurve = world.s.vel_curve;
+    let paused = world.clock.paused;
+    let sim_t0 = world.clock.sim_t;
     let sh = Arc::new(Shared { world: Mutex::new(world), listen: Mutex::new(Listen::default()), meters: Meters::default(), midi_part: AtomicU32::new(0),
-        velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), lookahead: AtomicU64::new(0),
+        velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), paused: AtomicBool::new(paused), lookahead: AtomicU64::new(0),
         recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), onsets: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0) });
     // Room for the busiest shipped world: every field with its reverb, and plenty of synth racks.
     let engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
-    let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: 0., held: [0; 128],
+    let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, dead_decks: ddp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: sim_t0, held: [0; 128],
         sustain: false, sustained: [false; 128], listen: Listen::default(), velcurve, rec: rp, t_now: 0., watching: 0 };
-    (sh, render, Sync::new(cp, dc))
+    (sh, render, Sync::new(cp, dc, ddc))
 }
 
 /// The patch a wave voice means. A save from the HTML build carries the whole patch; a new part carries only its preset.
@@ -288,6 +294,7 @@ fn num_m(j: &serde_json::Map<String, Value>, k: &str) -> f64 { j.get(k).and_then
 pub struct Sync {
     tx: Producer<Ctl>,
     dead: Consumer<Arc<CompiledPatch>>,
+    dead_decks: Consumer<DeckSet>,
     vers: HashMap<u32, (u32, VoiceKind)>,
     compiled: HashMap<u32, Arc<CompiledPatch>>,
     space: String, climax: String, master: f64, bpm: f64, listen_e: f32,
@@ -304,8 +311,8 @@ pub struct Sync {
     backlog: std::collections::VecDeque<Ctl>,
 }
 impl Sync {
-    fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>) -> Self {
-        Sync { tx, dead, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
+    fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>, dead_decks: Consumer<DeckSet>) -> Self {
+        Sync { tx, dead, dead_decks, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
             listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), deck_sends: HashMap::new(), backlog: Default::default() }
     }
     /// Forget what was sent, so the next step sends everything again (a world replaced whole, whose voices' `ver`
@@ -315,15 +322,17 @@ impl Sync {
         self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear(); self.deck_sends.clear();
     }
     pub fn step(&mut self, sh: &Shared) {
-        let Sync { tx, dead, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, deck_sends, backlog } = self;
+        let Sync { tx, dead, dead_decks, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, deck_sends, backlog } = self;
         let (vers, compiled, space, climax, master, bpm, listen_e, fields, motions) = (vers, compiled, space, climax, master, bpm, listen_e, fields, motions);
         {
         while dead.pop().is_ok() {}
+        while dead_decks.pop().is_ok() {}
         // Copy what changed under the lock; compile after letting go.
         let mut voices: Vec<(u32, VoiceKind, serde_json::Map<String, Value>, f64, f64, Option<(bool, f64, f64, f64)>)> = Vec::new();
         let mut cmds: Vec<Ctl> = Vec::new();
         let mut present: Vec<u32> = Vec::new();
         if let Ok(w) = sh.world.lock() {
+            sh.paused.store(w.clock.paused, Relaxed);
             let mut look = |id: u32, v: &cogs_sim::model::Voice, strs: Option<(bool, f64, f64, f64)>| {
                 present.push(id);
                 if vers.get(&id).map(|x| x.0) != Some(v.ver) || vers.get(&id).map(|x| x.1) != Some(v.kind) {
@@ -550,22 +559,22 @@ impl Render {
                 Ctl::Remove(id) => { self.parts.remove(&id); self.engine.command(Cmd::RemovePart { part: id }) }
                 Ctl::Cmd(c) => self.engine.command(c),
                 Ctl::Motion(part, slot, prog) => {
-                    // its start, in sim seconds, as a frame: the world's time now sits on the horizon
-                    let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);
+                    // its start, in sim seconds, as a frame: `sim_at_horizon` tracks `world.clock.sim_t` at `horizon`
+                    let t_h = self.sim_at_horizon;
                     let h = self.horizon.max(f0) as f64;
-                    let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
+                    let prog = prog.map(|mut p| { p.f0 = h + (p.f0 - t_h) * self.sr; p });
                     self.engine.command(Cmd::Motion { part, slot, prog })
                 }
                 Ctl::DeckMotion(part, slot, prog) => {
-                    let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);
+                    let t_h = self.sim_at_horizon;
                     let h = self.horizon.max(f0) as f64;
-                    let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
+                    let prog = prog.map(|mut p| { p.f0 = h + (p.f0 - t_h) * self.sr; p });
                     self.engine.command(Cmd::DeckMotion { part, slot, prog })
                 }
                 Ctl::DeckPos(part, prog) => {
-                    let t_now = self.sh.world.try_lock().map(|w| w.clock.sim_t).unwrap_or(f64::NAN);
+                    let t_h = self.sim_at_horizon;
                     let h = self.horizon.max(f0) as f64;
-                    let prog = prog.map(|mut p| { if t_now.is_finite() { p.f0 = h + (p.f0 - t_now) * self.sr } else { p.f0 = f0 as f64 } p });
+                    let prog = prog.map(|mut p| { p.f0 = h + (p.f0 - t_h) * self.sr; p });
                     self.engine.command(Cmd::DeckPos { part, prog })
                 }
             }
@@ -594,47 +603,55 @@ impl Render {
         let dt = n as f64 / self.sr;
         let end = f0 + n as u64;
         let want = end + self.sh.lookahead.load(Relaxed);
-        let sh = self.sh.clone();
-        let mut world = sh.world.try_lock();
-        // fingers on decks: each place as the frame it is to be heard at, the world's time now sitting on the horizon
-        if let Ok(w) = world.as_mut() {
-            let h = self.horizon.max(f0) as f64;
-            let t_h = w.clock.sim_t;
-            for p in w.touches.drain(..) {
-                self.engine.command(Cmd::DeckTouch { part: p.stylus, f: (h + (p.t - t_h) * self.sr).max(f0 as f64), ph: p.ph, release: p.release });
-            }
-        }
-        match world {
-            Ok(mut w) if !w.clock.paused => {
-                let t0 = w.clock.sim_t;
-                let frames = want.saturating_sub(self.horizon);
-                let t1 = t0 + frames as f64 / self.sr;
-                // collect into a fixed scratch to keep the borrow of `w` apart from `self.engine`
-                let mut buf = std::mem::take(&mut SCRATCH.with(|s| s.take()));
-                if frames > 0 { w.advance(t1, &mut |e: Event| buf.push(e)) }
-                self.sim_at_horizon = w.clock.sim_t;
-                let ahead = want.max(self.horizon) - end;
-                let heard = (w.clock.sim_t - ahead as f64 / self.sr - latency - dt).max(0.);
-                self.sh.meters.heard.store(heard.to_bits(), Relaxed);
-                drop(w);
-                let span = t1 - t0;
-                let h = self.horizon;
-                for e in buf.drain(..) {
-                    let frac = if span > 0. { ((e.t - t0) / span).clamp(0., 1.) } else { 0. };
-                    let at = h + (frac * (frames.max(1) - 1) as f64).round() as u64;
-                    if at < f0 { self.sh.meters.late_notes.fetch_add(1, Relaxed); }
-                    self.play(&e, at.max(f0));
-                    self.sh.meters.events.fetch_add(1, Relaxed);
+        let pending = match self.sh.world.try_lock() {
+            Ok(mut w) => {
+                // fingers on decks: each place as the frame it is to be heard at, the world's time now sitting on the horizon
+                let h_f = self.horizon.max(f0) as f64;
+                let t_h = w.clock.sim_t;
+                for p in w.touches.drain(..) {
+                    self.engine.command(Cmd::DeckTouch { part: p.stylus, f: (h_f + (p.t - t_h) * self.sr).max(f0 as f64), ph: p.ph, release: p.release });
                 }
-                SCRATCH.with(|s| s.set(buf));
-                self.horizon = self.horizon.max(want);
+                if !w.clock.paused {
+                    self.sh.paused.store(false, Relaxed);
+                    let t0 = w.clock.sim_t;
+                    let frames = want.saturating_sub(self.horizon);
+                    let t1 = t0 + frames as f64 / self.sr;
+                    // collect into a fixed scratch to keep the borrow of `w` apart from `self.engine`
+                    let mut buf = std::mem::take(&mut SCRATCH.with(|s| s.take()));
+                    if frames > 0 { w.advance(t1, &mut |e: Event| buf.push(e)) }
+                    self.sim_at_horizon = w.clock.sim_t;
+                    let ahead = want.max(self.horizon) - end;
+                    let heard = (w.clock.sim_t - ahead as f64 / self.sr - latency - dt).max(0.);
+                    self.sh.meters.heard.store(heard.to_bits(), Relaxed);
+                    Some((buf, t0, t1, frames))
+                } else {
+                    let h = w.clock.view;
+                    self.sim_at_horizon = w.clock.sim_t;
+                    self.horizon = self.horizon.max(want);
+                    self.sh.paused.store(true, Relaxed);
+                    self.sh.meters.heard.store(h.to_bits(), Relaxed);
+                    None
+                }
             }
-            Ok(w) => { let h = w.clock.view; self.sim_at_horizon = w.clock.sim_t; self.horizon = self.horizon.max(want); drop(w); self.sh.meters.heard.store(h.to_bits(), Relaxed) }
             Err(_) => {
                 let m = &self.sh.meters;
                 m.lock_misses.fetch_add(1, Relaxed);
                 m.owed_max_us.fetch_max((want.saturating_sub(self.horizon) as f64 / self.sr * 1e6) as u32, Relaxed);
+                None
             }
+        };
+        if let Some((mut buf, t0, t1, frames)) = pending {
+            let span = t1 - t0;
+            let h = self.horizon;
+            for e in buf.drain(..) {
+                let frac = if span > 0. { ((e.t - t0) / span).clamp(0., 1.) } else { 0. };
+                let at = h + (frac * (frames.max(1) - 1) as f64).round() as u64;
+                if at < f0 { self.sh.meters.late_notes.fetch_add(1, Relaxed); }
+                self.play(&e, at.max(f0));
+                self.sh.meters.events.fetch_add(1, Relaxed);
+            }
+            SCRATCH.with(|s| s.set(buf));
+            self.horizon = self.horizon.max(want);
         }
         self.engine.process(l, r);
         // a sound gone to NaN or infinity would stay silent (or worse) from then on: silence it, stop every voice, count it
@@ -644,8 +661,8 @@ impl Render {
             self.sh.meters.bad_blocks.fetch_add(1, Relaxed);
         }
         for p in self.engine.retired() { let _ = self.dead.push(p); }
-        // the registry still holds each sample, so letting go of the engine's copy frees nothing here
-        for _ in self.engine.retired_samples() {}
+        // send retired deck sets (Sample + Mips + Onsets) off the audio thread to be dropped by Sync::step
+        for d in self.engine.retired_decks() { let _ = self.dead_decks.push(d); }
         let mut seen = [(0u16, 0f64); MOD_SLOTS];
         let k = if self.watching != 0 { self.engine.watched(&mut seen) } else { 0 };
         let m = &self.sh.meters;

@@ -39,6 +39,26 @@ use std::sync::Arc;
 
 /// The engine renders in blocks of at most this many frames (a WebAudio render quantum).
 pub const BLOCK: usize = 128;
+
+/// Enable hardware flush-to-zero (FTZ) and denormals-are-zero (DAZ) on the current audio thread
+/// so decaying filter tails never trigger denormal microcode traps.
+#[inline]
+pub fn enable_ftz_daz() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut fpcr: u64;
+        core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
+        fpcr |= 1u64 << 24; // FZ: flush-to-zero
+        core::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nomem, nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut mxcsr: u32 = 0;
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack));
+        mxcsr |= 0x8040; // FTZ (bit 15) | DAZ (bit 6)
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+}
 /// FX fields that sound at once.
 pub const FIELD_SLOTS: usize = 8;
 pub(crate) use wave::Aux;
@@ -240,8 +260,8 @@ impl Engine {
     /// Replaced patches, kept so their memory is not freed on the audio thread: drain them (and drop them elsewhere)
     /// now and then. Past 64 waiting, a replaced patch is dropped where it is.
     pub fn retired(&mut self) -> std::vec::Drain<'_, Arc<CompiledPatch>> { self.retired.drain(..) }
-    /// Replaced samples, as `retired`.
-    pub fn retired_samples(&mut self) -> std::vec::Drain<'_, Arc<Sample>> { self.decks.retired.drain(..) }
+    /// Replaced deck settings (sample, anti-alias mips, onsets), as `retired`.
+    pub fn retired_decks(&mut self) -> std::vec::Drain<'_, DeckSet> { self.decks.retired.drain(..) }
     /// Turntables with a sample loaded.
     pub fn decks(&self) -> usize { self.decks.active() }
     /// A turntable's playhead (loop turns), for tests.

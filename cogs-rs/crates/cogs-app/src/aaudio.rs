@@ -51,7 +51,7 @@ use crate::out::{Handoff, Ladder, Move, Out, Source};
 use crate::play::{self, Render, Shared};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 use std::sync::Arc;
 
 type B = *mut c_void;
@@ -271,8 +271,9 @@ impl Source for Live {
                 feed.min_fill.fetch_min(left, Relaxed);
                 feed.ahead_us.store((latency * 1e6) as u32, Relaxed);
                 if left < feed.low.load(Relaxed) {
-                    feed.seq.fetch_add(1, Relaxed);
-                    if feed.sleeping.load(Relaxed) { unsafe { libc::syscall(libc::SYS_futex, feed.seq.as_ptr(), FUTEX_WAKE_PRIVATE, 1) }; }
+                    feed.seq.fetch_add(1, Release);
+                    fence(SeqCst);
+                    if feed.sleeping.load(Acquire) { unsafe { libc::syscall(libc::SYS_futex, feed.seq.as_ptr(), FUTEX_WAKE_PRIVATE, 1) }; }
                 }
             }
         }
@@ -295,14 +296,23 @@ impl Feed {
 }
 
 /// Android's hint to the scheduler that this thread has deadlines (API 33+): it then gets the cores and clocks to meet them.
-struct Hint { session: *mut c_void, report: extern "C" fn(*mut c_void, i64) -> i32 }
+struct Hint {
+    session: *mut c_void,
+    report: extern "C" fn(*mut c_void, i64) -> i32,
+    close: Option<extern "C" fn(*mut c_void)>,
+}
 impl Hint {
     fn new(target_ns: i64) -> Option<Hint> {
         unsafe {
             let h = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
             if h.is_null() { return None }
             let sym = |n: &CStr| libc::dlsym(h, n.as_ptr());
-            let (m, c, r) = (sym(c"APerformanceHint_getManager"), sym(c"APerformanceHint_createSession"), sym(c"APerformanceHint_reportActualWorkDuration"));
+            let (m, c, r, cl) = (
+                sym(c"APerformanceHint_getManager"),
+                sym(c"APerformanceHint_createSession"),
+                sym(c"APerformanceHint_reportActualWorkDuration"),
+                sym(c"APerformanceHint_closeSession"),
+            );
             if m.is_null() || c.is_null() || r.is_null() { return None }
             let get: extern "C" fn() -> *mut c_void = std::mem::transmute(m);
             let create: extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void = std::mem::transmute(c);
@@ -310,29 +320,41 @@ impl Hint {
             let mgr = get();
             if mgr.is_null() { return None }
             let session = create(mgr, &tid, 1, target_ns);
-            if session.is_null() { None } else { Some(Hint { session, report: std::mem::transmute(r) }) }
+            if session.is_null() { return None }
+            let close = if cl.is_null() { None } else { Some(std::mem::transmute(cl)) };
+            Some(Hint { session, report: std::mem::transmute(r), close })
         }
+    }
+}
+impl Drop for Hint {
+    fn drop(&mut self) {
+        if let Some(close) = self.close { close(self.session) }
     }
 }
 
 /// The render thread: keeps the ring at its target, a chunk at a time.
 fn render_thread(mut render: Render, mut tx: Producer<f32>, feed: Arc<Feed>, sh: Arc<Shared>, chunk: usize, sr: f64, hint: bool) {
+    cogs_dsp::enable_ftz_daz();
     let nice = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -19) };
     let h = if hint { Hint::new((chunk as f64 / sr * 0.5e9) as i64) } else { None };
     log::info!("audio render thread: {chunk} frames a chunk, priority {}, performance hint {}", if nice == 0 { "-19" } else { "unchanged" }, if h.is_some() { "on" } else { "off" });
     let (mut l, mut r) = (vec![0f32; chunk], vec![0f32; chunk]);
     let period = chunk as f64 / sr;
     let mut filling = true;
+    let mut n_chunks = 0u64;
     while sh.running.load(Relaxed) {
-        let seq = feed.seq.load(Relaxed);
+        let seq = feed.seq.load(Acquire);
         let queued = (tx.buffer().capacity() - tx.slots()) / 2;
         let goal = if filling { feed.target.load(Relaxed) } else { feed.low.load(Relaxed) } as usize;
         if queued >= goal || tx.slots() < chunk * 2 {
             filling = false;
-            feed.sleeping.store(true, Relaxed);
-            let ts = if feed.parked.load(Relaxed) { libc::timespec { tv_sec: 0, tv_nsec: 500_000_000 } } else { libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 } };
-            unsafe { libc::syscall(libc::SYS_futex, feed.seq.as_ptr(), FUTEX_WAIT_PRIVATE, seq, &ts as *const libc::timespec) };
-            feed.sleeping.store(false, Relaxed);
+            feed.sleeping.store(true, Release);
+            fence(SeqCst);
+            if feed.seq.load(Acquire) == seq {
+                let ts = if feed.parked.load(Relaxed) { libc::timespec { tv_sec: 0, tv_nsec: 500_000_000 } } else { libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 } };
+                unsafe { libc::syscall(libc::SYS_futex, feed.seq.as_ptr(), FUTEX_WAIT_PRIVATE, seq, &ts as *const libc::timespec) };
+            }
+            feed.sleeping.store(false, Release);
             continue;
         }
         filling = true;
@@ -346,7 +368,9 @@ fn render_thread(mut render: Render, mut tx: Producer<f32>, feed: Arc<Feed>, sh:
             c.commit_all();
         }
         let (w1, c1) = (now(libc::CLOCK_MONOTONIC), now(libc::CLOCK_THREAD_CPUTIME_ID));
-        feed.cpu_ns.fetch_add(c1 - c0, Relaxed); feed.chunks.fetch_add(1, Relaxed); feed.worst_us.fetch_max(((w1 - w0) / 1000) as u32, Relaxed); feed.cores.fetch_or(core_bit(), Relaxed);
+        n_chunks += 1;
+        feed.cpu_ns.fetch_add(c1 - c0, Relaxed); feed.chunks.fetch_add(1, Relaxed); feed.worst_us.fetch_max(((w1 - w0) / 1000) as u32, Relaxed);
+        if n_chunks & 15 == 1 { feed.cores.fetch_or(core_bit(), Relaxed); }
         if let Some(h) = &h { (h.report)(h.session, (w1 - w0) as i64); }
     }
 }
@@ -407,6 +431,7 @@ pub fn bench() {
 struct Cb {
     out: Out<Live>, stats: Arc<Stats>, gain: f32, mark: Option<i64>, written: i64, sr: f64, format: i32, channels: usize,
     burst: i32, capacity: i32, buffer: i32, xruns: i32, win_wall: u64, win_cpu: u64, win_peak: u32, win_out: f32,
+    cb_count: u64, ts_pos: i64, ts_ns: i64, ts_valid: bool, ftz_set: bool,
 }
 
 extern "C" fn on_error(_s: S, user: *mut c_void, e: i32) {
@@ -418,12 +443,23 @@ extern "C" fn on_error(_s: S, user: *mut c_void, e: i32) {
 
 extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
     let c = unsafe { &mut *(user as *mut Cb) };
+    if !c.ftz_set { cogs_dsp::enable_ftz_daz(); c.ftz_set = true; }
+    let cb_idx = c.cb_count;
+    c.cb_count = cb_idx.wrapping_add(1);
+    let slow_tick = (cb_idx & 7) == 0;
     let (wall0, cpu0) = (now(libc::CLOCK_MONOTONIC), now(libc::CLOCK_THREAD_CPUTIME_ID));
     let n = frames.max(0) as usize;
     let ch = c.channels.max(1);
-    // What is queued ahead of the speaker: the timestamp says which frame played when; carry it forward to now.
-    let (mut pos, mut ts) = (0i64, 0i64);
-    let ahead = if unsafe { AAudioStream_getTimestamp(s, CLOCK_MONOTONIC, &mut pos, &mut ts) } == 0 {
+    // What is queued ahead of the speaker: refresh AAudio timestamp every 8th callback (or during handoff mark),
+    // extrapolating linearly between refreshes to avoid per-callback Binder/HAL overhead.
+    if slow_tick || !c.ts_valid || c.mark.is_some() {
+        let (mut p, mut t) = (0i64, 0i64);
+        if unsafe { AAudioStream_getTimestamp(s, CLOCK_MONOTONIC, &mut p, &mut t) } == 0 && t > 0 {
+            c.ts_pos = p; c.ts_ns = t; c.ts_valid = true;
+        }
+    }
+    let (pos, ts) = if c.ts_valid { (c.ts_pos, c.ts_ns) } else { (0, 0) };
+    let ahead = if c.ts_valid {
         let played = pos as f64 + (wall0 as f64 - ts as f64) * 1e-9 * c.sr;
         ((c.written as f64 - played) / c.sr).max(0.)
     } else { c.buffer as f64 / c.sr };
@@ -450,8 +486,8 @@ extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -
     c.out.latency = ahead + n as f64 / c.sr;
     let st = &c.stats;
     st.ahead_us.store((c.out.latency * 1e6) as u32, Relaxed);
-    // A glitch in normal running: one more burst of buffer, up to what the stream has.
-    let x = unsafe { AAudioStream_getXRunCount(s) };
+    // A glitch in normal running: one more burst of buffer, up to what the stream has (checked every 8th callback).
+    let x = if slow_tick { unsafe { AAudioStream_getXRunCount(s) } } else { c.xruns };
     let mut want = st.want.load(Relaxed);
     if x > c.xruns && !st.hold.load(Relaxed) && want + c.burst <= c.capacity { want += c.burst; st.want.store(want, Relaxed) }
     if want > 0 && want != c.buffer { let got = unsafe { AAudioStream_setBufferSizeInFrames(s, want) }; if got > 0 { c.buffer = got } }
@@ -459,7 +495,8 @@ extern "C" fn on_data(s: S, user: *mut c_void, data: *mut c_void, frames: i32) -
     let (wall1, cpu1) = (now(libc::CLOCK_MONOTONIC), now(libc::CLOCK_THREAD_CPUTIME_ID));
     st.callbacks.fetch_add(1, Relaxed); st.frames.fetch_add(n as u64, Relaxed); st.in_cpu_ns.fetch_add(cpu1 - cpu0, Relaxed); st.in_wall_ns.fetch_add(wall1 - wall0, Relaxed);
     st.thread_cpu_ns.store(cpu1, Relaxed); st.xruns.store(x, Relaxed); st.buffer.store(c.buffer, Relaxed); st.pad.store(c.out.last_pad, Relaxed);
-    st.max_frames.fetch_max(n as u32, Relaxed); st.cores.fetch_or(core_bit(), Relaxed);
+    st.max_frames.fetch_max(n as u32, Relaxed);
+    if slow_tick { st.cores.fetch_or(core_bit(), Relaxed); }
     let mn = st.min_frames.load(Relaxed); if mn == 0 || (n as u32) < mn { st.min_frames.store(n as u32, Relaxed) }
     let pct = ((wall1 - wall0) as f64 / (n.max(1) as f64 / c.sr * 1e9) * 100.) as u32;
     st.worst_pct.fetch_max(pct, Relaxed);
@@ -531,7 +568,8 @@ fn open(spec: &Spec) -> Result<Stream, String> { open_at(spec, 48000.) }
 fn open_at(spec: &Spec, sr_guess: f64) -> Result<Stream, String> {
     let stats = Arc::new(Stats::default());
     let mut cb = Box::new(Cb { out: Out::new(sr_guess), stats: stats.clone(), gain: 1., mark: None, written: 0, sr: sr_guess, format: 0, channels: 2,
-        burst: 0, capacity: 0, buffer: 0, xruns: 0, win_wall: 0, win_cpu: 0, win_peak: 0, win_out: 0. });
+        burst: 0, capacity: 0, buffer: 0, xruns: 0, win_wall: 0, win_cpu: 0, win_peak: 0, win_out: 0.,
+        cb_count: 0, ts_pos: 0, ts_ns: 0, ts_valid: false, ftz_set: false });
     unsafe {
         let mut b: B = std::ptr::null_mut();
         let r = AAudio_createStreamBuilder(&mut b);
@@ -660,11 +698,13 @@ pub fn supervise(first: Option<Stream>, render: Render, sh: Arc<Shared>, o: Opti
             // the notification's buttons
             let c = CONTROL.swap(0, Relaxed);
             if c != 0 {
-                if let Ok(mut w) = sh.world.lock() { w.set_paused(c != 1); }
+                if let Ok(mut w) = sh.world.lock() { w.set_paused(c != 1); sh.paused.store(w.clock.paused, Relaxed); }
                 if c == 3 { stopping = true; sh.midi(crate::midi::Midi::Panic) } else { stopping = false }
                 log::info!("audio control at {t:.2} s: {}", ["", "play", "pause", "stop"][c as usize]);
             }
-            if let Ok(w) = sh.world.try_lock() { let p = w.clock.paused; if p && !paused { paused_at = t } paused = p }
+            let p = sh.paused.load(Relaxed);
+            if p && !paused { paused_at = t }
+            paused = p;
             let visible = VISIBLE.load(Relaxed);
             if sh.meters.peak_milli.load(Relaxed) > 0 { quiet_at = t }
             // park when out of sight and paused, once the tail has rung out (at once for Stop); wake on play or return

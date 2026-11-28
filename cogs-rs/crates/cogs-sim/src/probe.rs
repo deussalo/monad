@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 pub fn new_probe(id: u32) -> Probe {
     Probe {
         id, host: None, on: 0, ball: 0, r: 0.0, a: 0.0, axis: Axis::Y, to: None, macro_: 1, more: Vec::new(), param: None, lo: 0.0, hi: 1.0, on_ix: None,
-        tab: Vec::new(), key: [f64::NAN; 13], tbox: [0.0; 4],
+        tab: Vec::with_capacity(PROBE_N), key: [f64::NAN; 13], tbox: [0.0; 4],
     }
 }
 

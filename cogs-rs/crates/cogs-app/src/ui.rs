@@ -167,6 +167,7 @@ impl eframe::App for App {
                     };
                 }
                 outs = self.stage.show(ui, &mut w, &io);
+                self.sh.paused.store(w.clock.paused, Relaxed);
                 if let Some(p) = Self::keyboard_part(&w, self.stage.sel) { self.sh.midi_part.store(p, Relaxed) }
                 self.can_record = rec::target(&w, self.stage.sel).map_or(false, |(_, r)| r.is_some());
                 if let Some(r) = &self.rec { self.sh.midi_part.store(r.reader, Relaxed) }

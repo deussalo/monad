@@ -32,7 +32,7 @@ pub fn make_ball(note: i32, x: f64, y: f64, vx: f64, vy: f64, id: u32) -> Ball {
     Ball { id, note, r: ball_r(note), x, y, vx, vy, at: -9.0, flash: f64::NEG_INFINITY, trail: new_trail() }
 }
 pub fn new_pit(id: u32, x: f64, y: f64) -> Pit {
-    Pit { id, x, y, w: 220.0, h: 220.0, voice: Voice::reader(), notes: PIT_NOTES.to_vec(), balls: Vec::new(), nb: 1, bag: Vec::new(), hits: 0, last_v: 0.0, flash: f64::NEG_INFINITY }
+    Pit { id, x, y, w: 220.0, h: 220.0, voice: Voice::reader(), notes: PIT_NOTES.to_vec(), balls: Vec::new(), nb: 1, bag: Vec::with_capacity(PIT_NOTES.len()), hits: 0, last_v: 0.0, flash: f64::NEG_INFINITY }
 }
 
 pub fn pit_in(p: &Map<String, Value>) -> Result<Pit, String> {
@@ -52,6 +52,7 @@ pub fn pit_in(p: &Map<String, Value>) -> Result<Pit, String> {
     let mut o = new_pit(id, n0("x"), n0("y"));
     o.voice = Voice::import(p.get("voice").unwrap_or(&Value::Null), id)?;
     if !notes.is_empty() {
+        o.bag.reserve(notes.len());
         o.notes = notes;
     }
     // a sphere; a box saved before it was one becomes the sphere of its mean side
@@ -181,12 +182,16 @@ impl World {
     /// pitNote: the next note from the box's shuffled bag, so every note comes round before one repeats.
     pub fn pit_note(&mut self, pi: usize) -> i32 {
         if self.pits[pi].bag.is_empty() {
-            let mut bag = self.pits[pi].notes.clone();
-            for i in (1..bag.len()).rev() {
-                let j = (self.rand() * (i + 1) as f64).floor() as usize;
-                bag.swap(i, j);
+            let n = self.pits[pi].notes.len();
+            self.pits[pi].bag.clear();
+            for i in 0..n {
+                let note = self.pits[pi].notes[i];
+                self.pits[pi].bag.push(note);
             }
-            self.pits[pi].bag = bag;
+            for i in (1..n).rev() {
+                let j = (self.rand() * (i + 1) as f64).floor() as usize;
+                self.pits[pi].bag.swap(i, j);
+            }
         }
         self.pits[pi].bag.pop().unwrap_or(60)
     }

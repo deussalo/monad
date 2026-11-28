@@ -213,8 +213,9 @@ pub struct Decks {
     fs: f64,
     decks: Vec<Deck>,
     follow: f64,
-    /// replaced samples, kept so their memory is not freed on the audio thread
-    pub(crate) retired: Vec<Arc<Sample>>,
+    k_soft: f64, dc_a: f64, gate_a: f64, lvl_a: f64, xf_a: f64, coast: f64, gain_a: f64, flt_a: f64,
+    /// replaced deck settings (sample, mips, onsets), kept so their memory is not freed on the audio thread
+    pub(crate) retired: Vec<DeckSet>,
     /// keylock stretchers, made with the engine, lent to decks as they come
     kl_pool: Vec<Box<Keylock>>,
     /// the frame the next block starts at (a motion's glide starts from where it is now)
@@ -226,13 +227,25 @@ const KEYLOCKS: usize = 12;
 impl Decks {
     pub fn new(fs: f64, max: usize) -> Self {
         let kl_pool = (0..KEYLOCKS).map(|i| Box::new(Keylock::new(fs, i as f64 / KEYLOCKS as f64))).collect();
-        Decks { fs, decks: Vec::with_capacity(max), follow: 1. - (-1. / (0.004 * fs)).exp(), retired: Vec::with_capacity(32), kl_pool, frame: 0 }
+        Decks {
+            fs, decks: Vec::with_capacity(max),
+            follow: 1. - (-1. / (0.004 * fs)).exp(),
+            k_soft: 1. - (-1. / (SOFT_TAU * fs)).exp(),
+            dc_a: 1. - (-2. * std::f64::consts::PI * 12. / fs).exp(),
+            gate_a: 1. - (-1. / (0.006 * fs)).exp(),
+            lvl_a: 1. - (-1. / (0.001 * fs)).exp(),
+            xf_a: 1. - (-1. / (SHIFT_XF * fs)).exp(),
+            coast: (-1. / (COAST * fs)).exp(),
+            gain_a: 1. - (-1. / (0.004 * fs)).exp(),
+            flt_a: 1. - (-1. / (0.009 * fs)).exp(),
+            retired: Vec::with_capacity(32), kl_pool, frame: 0,
+        }
     }
     /// A deck's playhead (loop turns, unwrapped), for tests.
     pub fn phase(&self, part: u32) -> Option<f64> { self.decks.iter().find(|d| d.part == part).map(|d| d.ph) }
     pub fn active(&self) -> usize { self.decks.iter().filter(|d| d.set.is_some()).count() }
     fn retire(&mut self, s: Option<DeckSet>) {
-        if let Some(s) = s { if self.retired.len() < self.retired.capacity() { self.retired.push(s.sample) } }
+        if let Some(s) = s { if self.retired.len() < self.retired.capacity() { self.retired.push(s) } }
     }
     fn slot(&mut self, part: u32) -> Option<&mut Deck> {
         if let Some(i) = self.decks.iter().position(|d| d.part == part) { return self.decks.get_mut(i) }
@@ -302,18 +315,13 @@ impl Decks {
     pub fn process(&mut self, frame: u64, n: usize, out_l: &mut [f32], out_r: &mut [f32], aux: &mut Aux) {
         let n = n.min(BLOCK);
         let (fs, k) = (self.fs, self.follow);
-        let k_soft = 1. - (-1. / (SOFT_TAU * fs)).exp();
-        let dc_a = 1. - (-2. * std::f64::consts::PI * 12. / fs).exp();
-        let gate_a = 1. - (-1. / (0.006 * fs)).exp();
-        let lvl_a = 1. - (-1. / (0.001 * fs)).exp();
-        let xf_a = 1. - (-1. / (SHIFT_XF * fs)).exp();
-        let coast = (-1. / (COAST * fs)).exp();
-        let gain_a = 1. - (-1. / (0.004 * fs)).exp();
-        let flt_a = 1. - (-1. / (0.009 * fs)).exp();
+        let (k_soft, dc_a, gate_a, lvl_a, xf_a, coast, gain_a, flt_a) =
+            (self.k_soft, self.dc_a, self.gate_a, self.lvl_a, self.xf_a, self.coast, self.gain_a, self.flt_a);
         self.frame = frame + n as u64;
         for d in &mut self.decks {
-            // the settings held apart from the deck for the block (the deck's state is changed as it plays)
-            let Some(set) = d.set.clone() else { continue };
+            // take settings out for the block to split borrows without Arc refcount churn; always restored below
+            let Some(set) = d.set.take() else { continue };
+            'deck: { 
             // the macros: each motion followed (as the wave synth's are), else at rest; and the knobs they move
             let mut mac = set.md.mac.map(|x| x as f64);
             for k in 0..DECK_MACROS { if let Some(mo) = &mut d.mo[k] { let x = motion_at(&mo.p, frame as f64, fs); mo.y += (x - mo.y) * mo.g; mac[k] = mo.y } }
@@ -331,15 +339,15 @@ impl Decks {
             if d.pitch_s.is_nan() { d.pitch_s = pitch_t }
             if d.res_x.is_nan() { d.res_x = res_t }
             if d.eq_g[0].is_nan() { d.eq_g = eq_t }
-            if d.prog.is_none() && !d.touching { d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; continue }
+            if d.prog.is_none() && !d.touching { d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; break 'deck }
             let smp = &*set.sample;
             let mips = set.mips.as_deref();
-            if smp.l.is_empty() || set.len <= 0. { continue }
+            if smp.l.is_empty() || set.len <= 0. { break 'deck }
             let (len, start) = (set.len, set.start);
             // silent and still: a stopped vinyl deck, settled, costs nothing
             if !d.touching && !set.hold && d.fade == 0. && d.lvl < 1e-6 && d.started {
                 if let Some(p) = d.prog { if p.rate == 0. && ((p.ph0 - d.ph) * len).abs() < 1e-4 && d.dcx[0].abs() < 1e-6 && d.dcx[1].abs() < 1e-6 {
-                    d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; continue } }
+                    d.gain = lvl_t; d.pitch_s = pitch_t; d.res_x = res_t; d.eq_g = eq_t; break 'deck } }
             }
             // the pan's two sides; the level glides sample by sample (a macro on it never steps)
             let (gl, gr) = { let a = (set.pan.clamp(-1., 1.) as f64 + 1.) * std::f64::consts::FRAC_PI_4; (a.cos(), a.sin()) };
@@ -555,6 +563,8 @@ impl Decks {
                 for s in 0..n { let g = ramp(a.amt[k], b.amt[k], s); al[s] += bl[s] * g; ar[s] += br[s] * g; }
             }
             d.sends_was = b;
+            }
+            d.set = Some(set);
         }
     }
 }

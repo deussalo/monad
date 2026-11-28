@@ -24,7 +24,7 @@ pub extern "system" fn Java_help_techmate_cogs_Native_lifecycle(_env: JNIEnv, _c
 #[no_mangle]
 pub extern "system" fn Java_help_techmate_cogs_Native_playing(_env: JNIEnv, _c: JClass) -> jboolean {
     let sh = SHARED.lock().ok().and_then(|g| g.clone());
-    sh.and_then(|s| s.world.lock().ok().map(|w| !w.clock.paused)).unwrap_or(false) as jboolean
+    sh.map(|s| !s.paused.load(Relaxed)).unwrap_or(false) as jboolean
 }
 
 /// The media output is Bluetooth, from the activity at launch and whenever outputs come or go.
