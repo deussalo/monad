@@ -46,10 +46,10 @@ void main() {
         float dist = length(d);
         float R = max(s.z, minR);
         float row = (float(i) + 0.5) / 32.0;
-        // three band pairs (linear filtering averages two bands each); .r smoothed, .g raw
-        vec4 bl = texture(u_bands, vec2(3.0 / 24.0, row));
-        vec4 bm = texture(u_bands, vec2(12.0 / 24.0, row));
-        vec4 bh = texture(u_bands, vec2(20.0 / 24.0, row));
+        // low (~100 Hz), mid (~850 Hz) and high (~5.5 kHz) across the 20 Hz .. 20 kHz log texture; .r smoothed, .g raw
+        vec4 bl = texture(u_bands, vec2(0.233, row));
+        vec4 bm = texture(u_bands, vec2(0.543, row));
+        vec4 bh = texture(u_bands, vec2(0.813, row));
         // spectral position, pre-emphasised (real music is bass-heavy) and squared so parts pick a side
         float wl = pow(bl.r, u_gamma), wm = pow(bm.r, u_gamma) * 1.5, wh = pow(bh.r, u_gamma) * 2.8;
         wl *= wl; wm *= wm; wh *= wh;

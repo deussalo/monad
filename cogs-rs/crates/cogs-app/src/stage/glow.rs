@@ -252,10 +252,20 @@ impl GlowLayer {
     pub fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect, w: &World, s: f64, ox: f64, oy: f64, now: f64) {
         self.step(now);
         if !self.params.on { return }
-        let mut srcs: Vec<Src> = self.smooth.iter().filter_map(|(id, e)| {
-            let (x, y, r) = Self::place(w, *id)?;
-            Some(Src { x: (x * s + ox) as f32, y: (y * s + oy) as f32, r: ((r * s) as f32).max(self.params.min_r), level: e.level, bands: e.bands, raw: e.target.bands })
-        }).collect();
+        // merge taps that sound from the same physical place (e.g. several drum readers on one disc, or styluses on
+        // one deck) so the disc wears one combined waveform instead of overlapping rings
+        let mut srcs: Vec<Src> = Vec::new();
+        for (id, e) in &self.smooth {
+            let Some((x, y, r)) = Self::place(w, *id) else { continue };
+            let (sx, sy, sr) = ((x * s + ox) as f32, (y * s + oy) as f32, ((r * s) as f32).max(self.params.min_r));
+            if let Some(m) = srcs.iter_mut().find(|q| (q.x - sx).abs() < 0.5 && (q.y - sy).abs() < 0.5 && (q.r - sr).abs() < 0.5) {
+                m.level = m.level.max(e.level);
+                for (d, v) in m.bands.iter_mut().zip(e.bands) { *d = d.max(v); }
+                for (d, v) in m.raw.iter_mut().zip(e.target.bands) { *d = d.max(v); }
+            } else {
+                srcs.push(Src { x: sx, y: sy, r: sr, level: e.level, bands: e.bands, raw: e.target.bands });
+            }
+        }
         srcs.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         srcs.truncate(MAX_SRC);
         let field = self.field_for(w, rect, s, ox, oy);
