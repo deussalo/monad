@@ -1,4 +1,3 @@
-
 // Final glow, trail pass. The trail holds four fields (RGBA16F; needs half floats, the height is signed):
 //   r = wave height h, g = wave velocity v      (ripple: hits launch rings across the ground)
 //   b = metaball potential F                    (lava: each part's soft blob, merging with its neighbours)
@@ -10,11 +9,12 @@
 in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_prev;
-uniform sampler2D u_bands;
 uniform vec2 u_size;
 uniform int u_n;
 uniform vec4 u_src[32];
-uniform float u_t, u_dt, u_fade, u_diffuse, u_gain, u_gamma, u_expand, u_scale;
+// per-source spectral constants precomputed on CPU: (ts, ol, om, oh)
+uniform vec4 u_spec[32];
+uniform float u_t, u_dt, u_fade, u_diffuse, u_gain, u_expand, u_scale;
 uniform float u_x[8];
 void main() {
     vec2 tx = 1.0 / u_size;
@@ -43,20 +43,17 @@ void main() {
         if (i >= u_n) break;
         vec4 s = u_src[i];
         vec2 d = px - s.xy;
-        float dist = length(d);
+        float d2 = dot(d, d);
         float R = max(s.z, minR);
-        float row = (float(i) + 0.5) / 32.0;
-        // low (~100 Hz), mid (~850 Hz) and high (~5.5 kHz) across the 20 Hz .. 20 kHz log texture; .r smoothed, .g raw
-        vec4 bl = texture(u_bands, vec2(0.233, row));
-        vec4 bm = texture(u_bands, vec2(0.543, row));
-        vec4 bh = texture(u_bands, vec2(0.813, row));
-        // spectral position, pre-emphasised (real music is bass-heavy) and squared so parts pick a side
-        float wl = pow(bl.r, u_gamma), wm = pow(bm.r, u_gamma) * 1.5, wh = pow(bh.r, u_gamma) * 2.8;
-        wl *= wl; wm *= wm; wh *= wh;
-        float ts = (0.5 * wm + wh) / (wl + wm + wh + 1e-4);
+        float farR = R * 20.0;
+        if (d2 > farR * farR) continue;
+        float dist = sqrt(d2);
+        vec4 sp = u_spec[i];
+        float ts = sp.x;
         float w = (s.w + 0.02) * exp(-dist / (R * 2.0));
         tsum += w * ts; tw += w;
-        if (dist > max(R, 13.0) * 3.5) continue;
+        float reach = max(R, 13.0) * 3.5;
+        if (dist > reach) continue;
         float q = dist / R;
         // --- lava: a soft blob by level, wobbling slowly; merges with neighbours by plain addition
         float lvl = pow(clamp(s.w, 0.0, 1.5), 0.8);
@@ -64,10 +61,10 @@ void main() {
         float wob = 1.0 + 0.07 * sin(ang * 2.0 + u_t * 1.2 + float(i) * 1.7) + 0.05 * cos(ang * 3.0 - u_t * 0.9 + float(i) * 2.3);
         // far out a blob keeps a floor size (a beacon you can spot), near it follows the part
         float Rb = max(s.z, 13.0) * (0.55 + u_expand * lvl) * wob;
-        float u = dist * dist / max(Rb * Rb, 1.0);
+        float u = d2 / max(Rb * Rb, 1.0);
         emitF += (1.0 / (1.0 + u * 2.8)) * smoothstep(3.5, 0.2, u) * (0.25 + 1.05 * lvl) * u_gain * step(0.005, s.w);
         // --- ripple: every push is a zero-mean ring at the rim (equal positive and negative area in 2D)
-        float ol = max(bl.g - bl.r - 0.06, 0.0), om = max(bm.g - bm.r - 0.06, 0.0), oh = max(bh.g - bh.r - 0.06, 0.0);
+        float ol = sp.y, om = sp.z, oh = sp.w;
         float rr = dist - R * 0.95;
         float al = rr / (R * 0.22), am = rr / (R * 0.11), ah = rr / max(R * 0.05, 1.2);
         float wide = exp(-al * al) - 0.5 * exp(-al * al * 0.25);

@@ -1,4 +1,3 @@
-
 // Final glow, composite (full screen resolution). Three layers, one palette:
 //   lava   the merged blobs: a dim body and a neon rim along the potential's contour (threshold u_x[4])
 //   ripple the wave rings: crests and focusing lines of the height
@@ -13,11 +12,12 @@ in vec2 v_uv;
 out vec4 o;
 // the blurred light: named apart from the sources' u_src[] (an unset sampler reads texture unit 0, which is it)
 uniform sampler2D u_light;
-uniform sampler2D u_trail;
 uniform sampler2D u_bands;
 uniform vec2 u_size;
 uniform int u_n;
 uniform vec4 u_src[32];
+// per-source constants precomputed on CPU: (loPow, hiRms, hiPeak, spT)
+uniform vec4 u_cinfo[32];
 uniform vec3 u_low, u_mid, u_high;
 uniform float u_t, u_exposure, u_gamma, u_spread, u_core;
 uniform float u_x[8];
@@ -85,8 +85,13 @@ void main() {
             vec4 s = u_src[i];
             if (s.w < 0.01) continue;
             vec2 d = px - s.xy;
-            float dist = length(d);
-            if (dist < s.z * 0.85 || dist > s.z * (1.20 + u_spread * 1.95) + 4.0) continue;
+            float d2 = dot(d, d);
+            vec4 ci = u_cinfo[i];
+            float loPow = ci.x, hiRms = ci.y, hiPeak = ci.z, spT = ci.w;
+            float rMin = s.z * 0.85;
+            float rMax = s.z * (1.20 + u_spread * (hiPeak > 1e-4 ? 1.95 : 1.25)) + 4.0;
+            if (d2 < rMin * rMin || d2 > rMax * rMax) continue;
+            float dist = sqrt(d2);
 
             float row = (float(i) + 0.5) / 32.0;
             // angle once round 0..TAU (0 at the top, clockwise), u in 0..1
@@ -104,43 +109,39 @@ void main() {
             float dBaseB_du = 4.3 * (lp1 - lm1) + 5.4 * (lp2 - lm2);
             float baseM = pow(max(baseB, 0.0), u_gamma);
             float dBaseM_dth = (u_gamma * pow(max(baseB, 1e-4), u_gamma - 1.0) * dBaseB_du) / TAU;
-            // four low-end quarters give a subtle uniform breath and the part's low vs mid balance
-            float q0 = lowRaw(0.15, row), q1 = lowRaw(0.40, row), q2 = lowRaw(0.65, row), q3 = lowRaw(0.88, row);
-            float loAvg = 0.25 * (q0 + q1 + q2 + q3);
-            float loPow = pow(loAvg, u_gamma);
             float baseShape = 0.80 * baseM + 0.20 * loPow;
             float dBase_dth = 0.80 * dBaseM_dth;
 
-            // 1..20 kHz folded onto the base as periodic integer-cycle ripples; fade ripples smaller than ~4 screen px
-            float rtScr = (s.z * (1.03 + u_spread * baseShape)) / scr;
-            float det = 0.0;
-            float dDet_dth = 0.0;
-            float hiSq = 0.0;
-            float hiPeak = 0.0;
-            for (int j = 0; j < 12; j++) {
-                float fj = float(j) / 11.0;
-                float bx = mix(SPLIT + 0.015, 0.99, (float(j) + 0.5) / 12.0);
-                float h = band(bx, row, 0.80);
-                // gate out noise-floor leakage below ~-54 dB so filtered/bass-only parts stay completely smooth
-                float hg = smoothstep(0.16, 0.30, h) * h;
-                float a = pow(hg, u_gamma * 0.78);
-                hiSq += a * a;
-                hiPeak = max(hiPeak, a);
-                float k = HI_K[j];
-                float nyq = smoothstep(2.5, 6.0, TAU * rtScr / k);
-                float ampJ = a * 0.20 * mix(1.0, 0.48, fj) * nyq;
-                float dir = (j - (j / 2) * 2) == 0 ? 1.0 : -1.0;
-                float ph = float(j) * 2.39996 + float(i) * 1.73 + dir * u_t * (0.45 + 0.08 * float(j));
-                float ang = k * theta + ph;
-                det += ampJ * cos(ang);
-                dDet_dth -= ampJ * k * sin(ang);
+            // 1..20 kHz folded onto the base as periodic integer-cycle ripples; skip loop when highs are silent
+            float detC = 0.0;
+            float dDetC_dth = 0.0;
+            if (hiPeak > 1e-4) {
+                float rtScr = (s.z * (1.03 + u_spread * baseShape)) / scr;
+                float det = 0.0;
+                float dDet_dth = 0.0;
+                for (int j = 0; j < 12; j++) {
+                    float bx = mix(SPLIT + 0.015, 0.99, (float(j) + 0.5) / 12.0);
+                    float h = band(bx, row, 0.80);
+                    if (h <= 0.16) continue;
+                    float fj = float(j) / 11.0;
+                    // gate out noise-floor leakage below ~-54 dB so filtered/bass-only parts stay completely smooth
+                    float hg = smoothstep(0.16, 0.30, h) * h;
+                    float a = pow(hg, u_gamma * 0.78);
+                    float k = HI_K[j];
+                    float nyq = smoothstep(2.5, 6.0, TAU * rtScr / k);
+                    float ampJ = a * 0.20 * mix(1.0, 0.48, fj) * nyq;
+                    float dir = (j - (j / 2) * 2) == 0 ? 1.0 : -1.0;
+                    float ph = float(j) * 2.39996 + float(i) * 1.73 + dir * u_t * (0.45 + 0.08 * float(j));
+                    float ang = k * theta + ph;
+                    det += ampJ * cos(ang);
+                    dDet_dth -= ampJ * k * sin(ang);
+                }
+                // soft-bound detail excursion so loud noise stays clean and cohesive, preserving its derivative
+                const float DET_LIM = 0.52;
+                float thDet = tanh(det / DET_LIM);
+                detC = DET_LIM * thDet;
+                dDetC_dth = dDet_dth * (1.0 - thDet * thDet);
             }
-            float hiRms = sqrt(hiSq / 12.0);
-            // soft-bound detail excursion so loud noise stays clean and cohesive, preserving its derivative
-            const float DET_LIM = 0.52;
-            float thDet = tanh(det / DET_LIM);
-            float detC = DET_LIM * thDet;
-            float dDetC_dth = dDet_dth * (1.0 - thDet * thDet);
 
             // lift pure high-frequency sounds slightly off the rim so downward ripples stay outside the disc
             float rNorm = baseShape + 0.46 * hiRms + detC;
@@ -164,11 +165,6 @@ void main() {
                         * (0.04 + 0.09 * energy) * vis * u_x[6];
             // colour each part by its own low / mid / high balance (matching emit's palette weighting), so a loud
             // neighbour never washes its trace out; peaks and fine detail heat subtly toward white
-            float wl = pow(0.5 * (q0 + q1), u_gamma);
-            float wm = pow(0.5 * (q2 + q3), u_gamma) * 1.5;
-            float wh = (hiRms * 1.3 + hiPeak * 0.45) * 2.2;
-            wl *= wl; wm *= wm; wh *= wh;
-            float spT = (0.5 * wm + wh) / (wl + wm + wh + 1e-4);
             vec3 tcol = pal(spT);
             tcol = mix(tcol, vec3(1.0), clamp(energy * energy * 0.28 + abs(detC) * 0.48, 0.0, 0.50));
             c += tcol * (line * amp + skirt);
