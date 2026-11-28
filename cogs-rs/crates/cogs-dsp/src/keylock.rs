@@ -86,6 +86,8 @@ pub struct Keylock {
     ola: [Vec<f32>; 2], ring: usize, to_grain: usize, stagger: usize,
     /// output frames made; whether the next grain starts afresh
     t: u64, first: bool,
+    /// incremental priming: remaining historical grains (4..=1 -> k=3,2,1,0) spread one per h/4 frames
+    prime_rem: u8, prime_wait: usize, prime_t0: u64,
     /// the attack holding grains (its place in loop turns, unwrapped, and the output frame it sounds at), and the last
     /// one let go, so it is not taken again
     lock: Option<(f64, f64)>, last_onset: f64,
@@ -115,12 +117,13 @@ impl Keylock {
             mag: vec![0.; k], om: vec![0.; k], pha: vec![0.; k], mag_p: vec![0.; k], om_p: vec![0.; k], phs: vec![0.; k], phs_p: vec![0.; k],
             done: vec![false; k], bq: Buckets::new(2 * k + 4), ola: [vec![0.; n], vec![0.; n]], ring: 0, to_grain: 0,
             stagger: ((stagger.clamp(0., 1.) * h as f64) as usize).min(h - 1),
-            t: 0, first: true, lock: None, last_onset: f64::NEG_INFINITY, p_last: 0., grains: 0, locked_grains: 0 }
+            t: 0, first: true, prime_rem: 4, prime_wait: 0, prime_t0: 0, lock: None, last_onset: f64::NEG_INFINITY, p_last: 0., grains: 0, locked_grains: 0 }
     }
 
     /// Forget the sound so far: the next tick starts afresh where the stylus is.
     pub fn reset(&mut self) {
-        self.first = true; self.lock = None; self.last_onset = f64::NEG_INFINITY;
+        self.first = true; self.prime_rem = 4; self.prime_wait = 0; self.prime_t0 = 0;
+        self.lock = None; self.last_onset = f64::NEG_INFINITY;
         for o in self.ola.iter_mut() { o.fill(0.) }
         self.to_grain = 0;
     }
@@ -133,16 +136,27 @@ impl Keylock {
         // a jump (a cue, a new loop): the attacks behind are free to lock again
         if (p - self.p_last).abs() > 8. * st.abs() + 1e-9 { self.lock = None; self.last_onset = f64::NEG_INFINITY }
         self.p_last = p;
-        if self.first {
-            // three grains as though it had been running, so the sound is whole from its first frame
-            for k in (1..=3).rev() {
-                let back = (k * self.h) as f64;
-                self.grain(p - v * back, v, st, start, len, onsets, read, k * self.h);
+        if self.prime_rem > 0 {
+            if self.prime_wait == 0 {
+                if self.prime_rem == 4 { self.prime_t0 = self.t; }
+                let k = (self.prime_rem - 1) as usize; // 3, 2, 1, 0 in chronological order
+                let elapsed = (self.t - self.prime_t0) as usize;
+                let skip = k * self.h + elapsed;
+                self.grain(p - v * skip as f64, v, st, start, len, onsets, read, skip);
+                self.prime_rem -= 1;
+                if self.prime_rem > 0 {
+                    // space primes by h/4 (= 128 frames at 48 kHz) so at most 1 grain fires per audio block
+                    self.prime_wait = (self.h >> 2).max(1);
+                } else {
+                    // next regular grain lands at t0 + h + stagger (exact hop h after k=0 at t0)
+                    self.to_grain = (self.h + self.stagger).saturating_sub(elapsed).max(1);
+                }
             }
-            self.to_grain = self.stagger;
+            if self.prime_wait > 0 { self.prime_wait -= 1; }
+        } else {
+            if self.to_grain == 0 { self.grain(p, v, st, start, len, onsets, read, 0); self.to_grain = self.h }
+            self.to_grain -= 1;
         }
-        if self.to_grain == 0 { self.grain(p, v, st, start, len, onsets, read, 0); self.to_grain = self.h }
-        self.to_grain -= 1;
         let r = self.ring;
         let out = (self.ola[0][r] as f64, self.ola[1][r] as f64);
         self.ola[0][r] = 0.; self.ola[1][r] = 0.;
@@ -251,21 +265,38 @@ impl Keylock {
             for k in 0..kn { if !self.done[k] { self.phs[k] = self.pha[k] } }
         }
         self.first = false;
-        for k in 0..kn { let q = self.phs[k]; self.phs[k] = q - 2. * PI * rnd(q * (0.5 / PI)) }
-        // each channel turned by the mid's correction: its own magnitude, its own offset from the mid
+        let (phs, pha, xl, xr) = (&mut self.phs[..kn], &self.pha[..kn], &mut self.xl[..kn], &mut self.xr[..kn]);
+        let inv_tau = 0.5 / PI;
+        let tau = 2. * PI;
         for k in 0..kn {
-            let (s, co) = fast_sin_cos(self.phs[k] - self.pha[k]);
+            let q = phs[k];
+            let wq = q - tau * rnd(q * inv_tau);
+            phs[k] = wq;
+            let (s, co) = fast_sin_cos(wq - pha[k]);
             let rot = C::new(co, s);
-            self.xl[k] *= rot; self.xr[k] *= rot;
+            xl[k] *= rot; xr[k] *= rot;
         }
+        let norm = self.norm;
+        let mask = n - 1;
+        let ring = self.ring;
+        let count = n.saturating_sub(skip);
+        let start_o = ring & mask;
+        let first_len = count.min(n - start_o);
+        let second_len = count - first_len;
+        let win_a = &self.win[skip..skip + first_len];
+        let win_b = &self.win[skip + first_len..skip + count];
         for ch in 0..2 {
             let x = if ch == 0 { &mut self.xl } else { &mut self.xr };
             x[0].im = 0.; x[kn - 1].im = 0.;
             let _ = self.inv.process_with_scratch(x, &mut self.tl, &mut self.scr_i);
+            let tl_a = &self.tl[skip..skip + first_len];
+            let tl_b = &self.tl[skip + first_len..skip + count];
             let o = &mut self.ola[ch];
-            for j in skip..n {
-                let i = (self.ring + j - skip) % n;
-                o[i] += self.tl[j] * self.win[j] * self.norm;
+            let o_a = &mut o[start_o..start_o + first_len];
+            for j in 0..first_len { o_a[j] += tl_a[j] * win_a[j] * norm; }
+            if second_len > 0 {
+                let o_b = &mut o[..second_len];
+                for j in 0..second_len { o_b[j] += tl_b[j] * win_b[j] * norm; }
             }
         }
         std::mem::swap(&mut self.phs, &mut self.phs_p);

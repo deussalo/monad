@@ -13,7 +13,22 @@
 //! motion, so a scrub or a slower motor still bends it, and the loop stays locked to the disc.
 
 use crate::wave::{motion_at, Aux, Motion, MotionProg};
-use crate::{Sends, BLOCK, FIELD_SLOTS};
+use crate::{fmadd, Sends, BLOCK, FIELD_SLOTS};
+
+/// Exact cos(2*pi*g) for g in [0, 1], 13th-order polynomial (<7e-10 error, zero LUT, zero libm).
+#[inline(always)]
+fn fast_cos_turns(g: f64) -> f64 {
+    let q = if g > 0.5 { 1.0 - g } else { g };
+    let u = 0.25 - q;
+    let x = std::f64::consts::TAU * u;
+    let x2 = x * x;
+    let p = fmadd(1.0 / 6_227_020_800.0_f64, x2, -1.0 / 39_916_800.0);
+    let p = fmadd(p, x2, 1.0 / 362_880.0);
+    let p = fmadd(p, x2, -1.0 / 5_040.0);
+    let p = fmadd(p, x2, 1.0 / 120.0);
+    let p = fmadd(p, x2, -1.0 / 6.0);
+    x * fmadd(p, x2, 1.0)
+}
 use crate::keylock::Keylock;
 use std::sync::Arc;
 
@@ -53,8 +68,10 @@ pub struct DeckMod { pub on: bool, pub base: [f32; DECK_KNOBS], pub lo: [f32; DE
 impl DeckMod {
     /// Knob k (in its units) with the macros at `mac`; `own` is the knob as set, used when nothing is routed.
     #[inline]
+    fn has_mod(&self, k: usize) -> bool { self.on && self.amt.iter().any(|r| r[k] != 0.) }
+    #[inline]
     fn knob(&self, k: usize, mac: &[f64; DECK_MACROS], own: f64) -> f64 {
-        if !self.on || self.amt.iter().all(|r| r[k] == 0.) { return own }
+        if !self.has_mod(k) { return own }
         let mut n = self.base[k] as f64;
         for (j, m) in mac.iter().enumerate() { n += m.clamp(0., 1.) * self.amt[j][k] as f64 }
         let (a, b) = (self.lo[k] as f64, self.hi[k] as f64);
@@ -158,7 +175,8 @@ struct Deck {
     lvl: f64, shift_mix: f64,
     /// a low-pass that tracks the speed below the sample's own (the interpolator's images lie above what the slowed
     /// sample holds): its state per channel, and its coefficients, made anew every LP_EVERY frames
-    lp: [[f64; 2]; 4], lp_a: [[f64; 3]; 2], lp_n: u32,
+    lp: [[f64; 2]; 4], lp_a: [[f64; 3]; 2], lp_n: u32, lp_fc: f64,
+    last_q: f64, last_gt: f64, flt_cf: SvfC, flt_cf_x: f64, flt_cf_res: f64,
     /// where its sound goes besides the dry mix (the fields the reader stands in), and what it was last block, so a
     /// change glides across one block rather than clicking
     sends: Sends, sends_was: Sends,
@@ -214,6 +232,7 @@ pub struct Decks {
     decks: Vec<Deck>,
     follow: f64,
     k_soft: f64, dc_a: f64, gate_a: f64, lvl_a: f64, xf_a: f64, coast: f64, gain_a: f64, flt_a: f64,
+    eq_lo: SvfC, eq_hi: SvfC,
     /// replaced deck settings (sample, mips, onsets), kept so their memory is not freed on the audio thread
     pub(crate) retired: Vec<DeckSet>,
     /// keylock stretchers, made with the engine, lent to decks as they come
@@ -238,6 +257,8 @@ impl Decks {
             coast: (-1. / (COAST * fs)).exp(),
             gain_a: 1. - (-1. / (0.004 * fs)).exp(),
             flt_a: 1. - (-1. / (0.009 * fs)).exp(),
+            eq_lo: SvfC::new(250., fs, std::f64::consts::SQRT_2),
+            eq_hi: SvfC::new(2500., fs, std::f64::consts::SQRT_2),
             retired: Vec::with_capacity(32), kl_pool, frame: 0,
         }
     }
@@ -252,7 +273,7 @@ impl Decks {
         if self.decks.len() == self.decks.capacity() { return None }
         let kl = self.kl_pool.pop();
         self.decks.push(Deck { kl, kl_mix: 0., part, set: None, prog: None, ph: 0., last: 0., started: false, gate: 0., held: 0., hold_at: 0., hold_t: 0., dc: [0.; 2], dcx: [0.; 2], was: 0., was_v: 0., fade: 0., g: [0., 0.5], anchor: [0.; 2], off: [0.; 2],
-            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0., mo: [None; DECK_MACROS], gain: f64::NAN, pitch_s: f64::NAN, res_x: f64::NAN, eq_g: [f64::NAN; 3] });
+            touch: [(0., 0., false); TOUCHES], t_head: 0, t_len: 0, touching: false, seg: None, prev_pt: None, t_off: 0., vt: 0., prog_new: false, soft: 0., lvl: 0., shift_mix: 0., lp: [[0.; 2]; 4], lp_a: [[1., 0., 0.]; 2], lp_n: 0, lp_fc: -1., last_q: -1., last_gt: 1., flt_cf: SvfC { a1: 1., a2: 0., a3: 0., k: 1. }, flt_cf_x: f64::NAN, flt_cf_res: f64::NAN, sends: Sends::default(), sends_was: Sends::default(), eq_f: [[Svf::default(); 6]; 2], eq_mix: 0., flt: [Svf::default(); 2], flt_x: 0., mo: [None; DECK_MACROS], gain: f64::NAN, pitch_s: f64::NAN, res_x: f64::NAN, eq_g: [f64::NAN; 3] });
         self.decks.last_mut()
     }
     pub fn set(&mut self, part: u32, set: Option<DeckSet>) {
@@ -312,7 +333,7 @@ impl Decks {
     pub fn panic(&mut self) { for d in &mut self.decks { d.prog = None; d.gate = 0.; d.held = 0.; d.touching = false; d.t_len = 0; d.seg = None; d.lvl = 0. } }
 
     /// Add `n` frames from `frame` into the dry bus.
-    pub fn process(&mut self, frame: u64, n: usize, out_l: &mut [f32], out_r: &mut [f32], aux: &mut Aux) {
+    pub(crate) fn process(&mut self, frame: u64, n: usize, out_l: &mut [f32], out_r: &mut [f32], aux: &mut Aux) {
         let n = n.min(BLOCK);
         let (fs, k) = (self.fs, self.follow);
         let (k_soft, dc_a, gate_a, lvl_a, xf_a, coast, gain_a, flt_a) =
@@ -333,7 +354,7 @@ impl Decks {
             let eq_t: [f64; 3] = std::array::from_fn(|i| {
                 let own = set.eq[i].clamp(0., 4.) as f64;
                 // killed stays killed; else the band's dB moved and back to a gain
-                if own == 0. { 0. } else { let db = md.knob(4 + i, &mac, 20. * own.log10()); 10f64.powf(db / 20.).clamp(0., 4.) }
+                if own == 0. || !md.has_mod(4 + i) { own } else { let db = md.knob(4 + i, &mac, 20. * own.log10()); 10f64.powf(db / 20.).clamp(0., 4.) }
             });
             if d.gain.is_nan() { d.gain = lvl_t }
             if d.pitch_s.is_nan() { d.pitch_s = pitch_t }
@@ -356,34 +377,38 @@ impl Decks {
             // the pitch: from where it was heard to where the macros have it, across the block
             let (p0, p1) = (d.pitch_s, pitch_t);
             d.pitch_s = pitch_t;
+            let inv_fs = 1. / fs;
+            let q_src = smp.sr * inv_fs;
+            let rate_n = d.prog.map_or(0., |p| p.rate);
+            let r_n = rate_n * len;
+            let kl_on = set.keylock && d.kl.is_some();
             let ratio_1 = 2f64.powf(p1 / 12.);
-            let gstep = 1. / (GRAIN * fs);
+            let (mut ratio_cur, ratio_step) = if p0 == p1 {
+                (ratio_1, 1.0)
+            } else {
+                (2f64.powf(p0 / 12.), 2f64.powf((p1 - p0) / (12. * n as f64)))
+            };
+            let gstep = inv_fs / GRAIN;
+            let full_lvl = if r_n.abs() > STOPPED { r_n.abs().clamp(0.25, 1.) } else { 1. };
             let (mut bl, mut br) = ([0f32; BLOCK], [0f32; BLOCK]);
             for s in 0..n {
-                let ratio = if p0 == p1 { ratio_1 } else { 2f64.powf((p0 + (p1 - p0) * (s + 1) as f64 / n as f64) / 12.) };
+                let ratio = if p0 == p1 { ratio_1 } else { ratio_cur *= ratio_step; ratio_cur };
                 let shift = (ratio - 1.).abs() > 1e-6;
                 let f = (frame + s as u64) as f64;
-                let rate_n = d.prog.map_or(0., |p| p.rate);
                 if d.touching { touch_step(d, f, fs, coast) }
                 else if let Some(p) = d.prog {
-                    let want = p.ph0 + p.rate * (f - p.f0) / fs;
+                    let want = p.ph0 + p.rate * (f - p.f0) * inv_fs;
+                    let step_p = p.rate * inv_fs;
                     if !d.started { d.ph = want; d.last = want; d.started = true; d.anchor = [want; 2]; d.off = [0.; 2] }
-                    else if d.soft > 0. { d.soft -= 1. / fs; d.ph += p.rate / fs + (want - d.ph) * k_soft }
-                    else if ((want - d.ph) * len).abs() > JUMP_AT { d.was = d.ph; d.was_v = (d.ph - d.last) * fs; d.fade = 1.; d.ph = want; d.last = want - p.rate / fs; d.anchor = [want; 2] }
-                    else { d.ph += p.rate / fs + (want - d.ph) * k }
+                    else if d.soft > 0. { d.soft -= inv_fs; d.ph += step_p + (want - d.ph) * k_soft }
+                    else if ((want - d.ph) * len).abs() > JUMP_AT { d.was = d.ph; d.was_v = (d.ph - d.last) * fs; d.fade = 1.; d.ph = want; d.last = want - step_p; d.anchor = [want; 2] }
+                    else { d.ph += step_p + (want - d.ph) * k }
                 }
                 let v = (d.ph - d.last) * fs; d.last = d.ph;
-                // the playback ratio: seconds of the sample per second (1: as recorded), the stylus's and the train's
-                let (r, r_n) = (v * len, rate_n * len);
-                // the stylus at the phase: its loop fraction, read with the seam crossfaded into what lies before the start
+                let r = v * len;
                 let u = d.ph - d.ph.floor();
                 let at = start + u * len;
-                // re-pitched only near the train's own speed, with no hand on it: a scratch is heard as it is cut
                 let near_train = !d.touching && r * r_n > 0. && (0.5..2.).contains(&(r / r_n));
-                // keylocked: stretched to the stylus's speed at the pitch's own, near the train's speed, either way
-                // round (backwards, each grain reads the loop backwards); at exactly the pitch's speed forwards a
-                // plain read is already right
-                let kl_on = set.keylock && d.kl.is_some();
                 let want_kl = kl_on && near_train && r.abs() > STOPPED && (r - ratio).abs() > 1e-4 * ratio;
                 let want_shift = shift && near_train && !kl_on;
                 let was_off = d.shift_mix == 0.;
@@ -391,7 +416,6 @@ impl Decks {
                 if !want_shift && d.shift_mix < 1e-4 { d.shift_mix = 0. }
                 if want_shift && d.shift_mix > 1. - 1e-4 { d.shift_mix = 1. }
                 if want_shift && was_off { d.anchor = [d.ph; 2]; d.off = [0.; 2]; d.g = [0., 0.5] }
-                let q_src = smp.sr / fs;
                 let rq = r * q_src;
                 let kl_was_off = d.kl_mix == 0.;
                 d.kl_mix += ((want_kl as u8 as f64) - d.kl_mix) * xf_a;
@@ -423,7 +447,7 @@ impl Decks {
                             let to_t = |q: f64| start + (q - q.floor()) * len;
                             d.off[i] = best_offset(smp, to_t(d.ph), to_t(qj)) / len;
                         }
-                        let w = 0.5 - 0.5 * (std::f64::consts::TAU * d.g[i]).cos();
+                        let w = 0.5 - 0.5 * fast_cos_turns(d.g[i]);
                         let (gl, gr) = read_loop(smp, mips, ratio * rq, start, len, xf, d.anchor[i] + d.off[i] + ratio * (d.ph - d.anchor[i]));
                         l += gl * w; r += gr * w;
                     }
@@ -447,27 +471,36 @@ impl Decks {
                     let q_eff = if d.kl_mix > 0.5 { ratio * q_src } else { rq.abs() * if d.shift_mix > 0.5 { ratio } else { 1. } };
                     // a 4-pole Butterworth: two 2-pole sections, damped 0.765 and 1.848
                     let fc = (0.42 * q_eff * fs).clamp(30., 0.45 * fs);
-                    let g = (std::f64::consts::PI * fc / fs).tan();
-                    for (j, k) in [0.7654, 1.8478].into_iter().enumerate() {
-                        let a1 = 1. / (1. + g * (g + k));
-                        d.lp_a[j] = [a1, g * a1, g * g * a1];
+                    if (fc - d.lp_fc).abs() > 1e-6 {
+                        d.lp_fc = fc;
+                        let g = (std::f64::consts::PI * fc * inv_fs).tan();
+                        for (j, k) in [0.7654, 1.8478].into_iter().enumerate() {
+                            let a1 = 1. / (1. + g * (g + k));
+                            d.lp_a[j] = [a1, g * a1, g * g * a1];
+                        }
                     }
                 }
-                d.lp_n = (d.lp_n + 1) % LP_EVERY;
+                d.lp_n = (d.lp_n + 1) & (LP_EVERY - 1);
                 let lp = |st: &mut [f64; 2], a: [f64; 3], x: f64| {
                     let v3 = x - st[1];
-                    let v1 = a[0] * st[0] + a[1] * v3;
-                    let v2 = st[1] + a[1] * st[0] + a[2] * v3;
-                    st[0] = 2. * v1 - st[0]; st[1] = 2. * v2 - st[1];
+                    let v1 = fmadd(a[0], st[0], a[1] * v3);
+                    let v2 = fmadd(a[1], st[0], fmadd(a[2], v3, st[1]));
+                    st[0] = fmadd(2., v1, -st[0]); st[1] = fmadd(2., v2, -st[1]);
                     v2
                 };
                 let a = d.lp_a;
                 let l = lp(&mut d.lp[0], a[0], l); let l = lp(&mut d.lp[2], a[1], l);
                 let r_ch = lp(&mut d.lp[1], a[0], r_ch); let r_ch = lp(&mut d.lp[3], a[1], r_ch);
                 // the level follows the stylus: a slow drag is quiet, a reversal dips through nothing by itself
-                let full = if r_n.abs() > STOPPED { r_n.abs().clamp(0.25, 1.) } else { 1. };
-                let q = (r.abs() / full).min(1.);
-                let g_t = if q >= 1. { 1. } else { q.powf(LEVEL_POW) };
+                let q = (r.abs() / full_lvl).min(1.);
+                let g_t = if q >= 1. {
+                    1.
+                } else if (q - d.last_q).abs() <= 1e-12 {
+                    d.last_gt
+                } else {
+                    let v = q.powf(LEVEL_POW);
+                    d.last_q = q; d.last_gt = v; v
+                };
                 d.lvl += (g_t - d.lvl) * lvl_a;
                 // stopped: vinyl fades to nothing, hold loops a slice from where it stopped at normal speed
                 let stopped = r.abs() < STOPPED && (d.touching || r_n.abs() < STOPPED);
@@ -503,7 +536,7 @@ impl Decks {
             d.eq_g = eq_t;
             let flat = eq0.iter().chain(eq1.iter()).all(|g| (g - 1.).abs() < 1e-4);
             if !flat || d.eq_mix > 0. {
-                let (lo, hi) = (SvfC::new(250., fs, std::f64::consts::SQRT_2), SvfC::new(2500., fs, std::f64::consts::SQRT_2));
+                let (lo, hi) = (self.eq_lo, self.eq_hi);
                 let step = 1. / (0.01 * fs);
                 let mut mix = d.eq_mix;
                 for (c, b) in [(0, &mut bl), (1, &mut br)] {
@@ -531,19 +564,23 @@ impl Decks {
             // high-pass is clean
             let target = flt_t;
             if d.flt_x != 0. || target != 0. {
-                let (mut cf, mut made) = (SvfC::new(1000., fs, 1.), false);
+                let mut made = false;
                 for s in 0..n {
                     d.flt_x += (target - d.flt_x) * flt_a;
                     d.res_x += (res_t - d.res_x) * flt_a;
                     if d.flt_x.abs() < 1e-4 && target == 0. { d.flt_x = 0. }
                     let x = d.flt_x;
                     if x == 0. { continue }
-                    if !made || s % 8 == 0 {
+                    if !made || (s & 7) == 0 {
                         made = true;
-                        let fc = if x < 0. { 20000. * (80f64 / 20000.).powf(-x) } else { 20. * (10000f64 / 20.).powf(x) };
-                        let k = std::f64::consts::SQRT_2 * (1. - d.res_x) + 0.12 * d.res_x;
-                        cf = SvfC::new(fc, fs, k);
+                        if !((x - d.flt_cf_x).abs() <= 1e-9 && (d.res_x - d.flt_cf_res).abs() <= 1e-9) {
+                            d.flt_cf_x = x; d.flt_cf_res = d.res_x;
+                            let fc = if x < 0. { 20000. * (80f64 / 20000.).powf(-x) } else { 20. * (10000f64 / 20.).powf(x) };
+                            let k = std::f64::consts::SQRT_2 * (1. - d.res_x) + 0.12 * d.res_x;
+                            d.flt_cf = SvfC::new(fc, fs, k);
+                        }
                     }
+                    let cf = d.flt_cf;
                     let wet = { let u = (x.abs() / 0.08).min(1.); u * u * (3. - 2. * u) };
                     for (c, b) in [(0, &mut bl), (1, &mut br)] {
                         let v = b[s] as f64;
@@ -649,13 +686,60 @@ fn best_offset(s: &Sample, t: f64, t_ref: f64) -> f64 {
     let n = s.l.len() as i64;
     let (w, r) = ((WIN * s.sr) as i64, (SEARCH * s.sr) as i64);
     let (a0, b0) = ((t * s.sr) as i64, (t_ref * s.sr) as i64);
+    let hw = ((w + 1) / 2).max(0) as usize;
+    let total_c = (2 * r + w + 2).max(0) as usize;
+    let half_c = (total_c + 1) / 2;
+    if hw <= 600 && half_c <= 3000 {
+        let mut rb = [0.0f32; 600];
+        let mut ce = [0.0f32; 3000];
+        let mut co = [0.0f32; 3000];
+        let at_f32 = |j: i64| -> f32 {
+            if j >= 0 && j < n { s.l[j as usize] + s.r[j as usize] } else { 0.0 }
+        };
+        let rb = &mut rb[..hw];
+        for m in 0..hw { rb[m] = at_f32(b0 + (m as i64) * 2); }
+        let start_a = a0 - r;
+        let ce = &mut ce[..half_c];
+        let co = &mut co[..half_c];
+        for m in 0..half_c {
+            let base = start_a + (m as i64) * 2;
+            ce[m] = at_f32(base);
+            co[m] = at_f32(base + 1);
+        }
+        let score = |k: i64| -> f32 {
+            let off = (k + r) as usize;
+            let idx = off >> 1;
+            let x = if (off & 1) == 0 { &ce[idx..idx + hw] } else { &co[idx..idx + hw] };
+            let (mut xy, mut xx) = (0.0f32, 1e-9f32);
+            for m in 0..hw {
+                let xv = x[m];
+                xy += xv * rb[m];
+                xx += xv * xv;
+            }
+            xy / xx.sqrt()
+        };
+        let mut best = (0i64, f32::NEG_INFINITY);
+        let mut k = -r;
+        while k <= r {
+            let v = score(k);
+            if v > best.1 { best = (k, v); }
+            k += 4;
+        }
+        let c = best.0;
+        let lo = (c - 3).max(-r);
+        let hi = (c + 3).min(r);
+        for k in lo..=hi {
+            let v = score(k);
+            if v > best.1 { best = (k, v); }
+        }
+        return best.0 as f64 / s.sr;
+    }
     let at = |j: i64| if j >= 0 && j < n { (s.l[j as usize] + s.r[j as usize]) as f64 } else { 0. };
     let score = |k: i64| {
         let (mut xy, mut xx) = (0., 1e-9);
         let mut j = 0; while j < w { let x = at(a0 + k + j); xy += x * at(b0 + j); xx += x * x; j += 2 }
         xy / xx.sqrt()
     };
-    // coarse, then fine about the best
     let mut best = (0i64, f64::NEG_INFINITY);
     let mut k = -r; while k <= r { let v = score(k); if v > best.1 { best = (k, v) } k += 4 }
     let c = best.0;
