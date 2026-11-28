@@ -252,11 +252,9 @@ impl Engine {
     pub fn watched(&self, out: &mut [(u16, f64)]) -> usize { self.wave.watched_into(out) }
     /// Where a field slot's parameters are now (0 at the rim, 1 at the centre).
     pub fn field_focus(&self, slot: usize) -> Option<f64> { self.fields.focus(slot) }
-    /// Each sounding part's spectrum (tap.rs), remade every `tap::HOP` frames; `taps_fresh` says one was made since
-    /// the last `taps_seen`.
-    pub fn taps(&self) -> &[tap::TapOut; tap::TAPS] { &self.aux.taps.out }
-    pub fn taps_fresh(&self) -> bool { self.aux.taps.fresh }
-    pub fn taps_seen(&mut self) { self.aux.taps.fresh = false }
+    /// Take the lock-free consumer end of the per-part tap stream (for `tap::TapAnalyser` off the audio thread).
+    /// Until taken, tap accumulation is skipped on the audio thread.
+    pub fn take_tap_consumer(&mut self) -> Option<tap::TapConsumer> { self.aux.taps.take_consumer() }
 
     /// A testing aid: skip the master chain (gain, line amp, distance low-pass, limiter), to compare the stages
     /// before it with the HTML build's worklets.
