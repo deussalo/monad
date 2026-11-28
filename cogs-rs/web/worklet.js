@@ -22,14 +22,23 @@ class CogsProcessor extends AudioWorkletProcessor {
       if (!(b instanceof Uint8Array)) return;
       const p = x.cogs_inbox(b.length); new Uint8Array(x.memory.buffer, p, b.length).set(b); x.cogs_message(b.length);
     };
+    this.buf = null; this.pl = 0; this.pr = 0; this.vl = null; this.vr = null;
     this.port.postMessage(new Uint8Array([123, 34, 116, 121, 112, 101, 34, 58, 34, 114, 101, 97, 100, 121, 34, 125])); // {"type":"ready"}
   }
   process(inputs, outputs) {
     const o = outputs[0], x = this.x;
     const pl = x.cogs_block(currentTime), pr = x.cogs_right(), m = x.memory.buffer;
-    o[0].set(new Float32Array(m, pl, 128)); if (o[1]) o[1].set(new Float32Array(m, pr, 128));
+    if (m !== this.buf || pl !== this.pl || pr !== this.pr) {
+      this.buf = m; this.pl = pl; this.pr = pr;
+      this.vl = new Float32Array(m, pl, 128); this.vr = new Float32Array(m, pr, 128);
+    }
+    o[0].set(this.vl); if (o[1]) o[1].set(this.vr);
     const n = x.cogs_outbox_len();
-    if (n) { this.port.postMessage(new Uint8Array(x.memory.buffer, x.cogs_outbox_ptr(), n).slice()); x.cogs_outbox_clear(); }
+    if (n) {
+      const msg = new Uint8Array(x.memory.buffer, x.cogs_outbox_ptr(), n).slice();
+      x.cogs_outbox_clear();
+      this.port.postMessage(msg, [msg.buffer]);
+    }
     return true;
   }
 }

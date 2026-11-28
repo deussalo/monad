@@ -39,10 +39,13 @@
           await c.audioWorklet.addModule(src);
           const wasm = await bytes('worklet.wasm');
           const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm } });
+          const stRe = /^\{"type":"state","t":([^,]+),"ct":([^,]+)/;
           n.port.onmessage = e => {
             const s = dec.decode(e.data);
             if (s.startsWith('{"type":"ready"')) { this.live = true; this.flushSamples(); return; }
-            try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; this.last = m; } catch (err) {}
+            const r = stRe.exec(s);
+            if (r) { const t = +r[1], ct = +r[2]; if (Number.isFinite(t) && Number.isFinite(ct)) this.st = { t, ct }; }
+            else { try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; } catch (err) {} }
             this.inbox.push(s); if (this.inbox.length > 64) this.inbox.splice(0, this.inbox.length - 64);
           };
           n.onprocessorerror = () => { this.err = 'the sound stopped (processor error)'; this.live = false; };

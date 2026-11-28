@@ -82,8 +82,8 @@ pub struct WebApp {
     world_ix: usize,
     fitted: bool,
     note: Option<(String, f64)>,
-    /// the world as last sent to the worklet, and when it was last checked
-    sent: Value,
+    /// signature of the world as last sent to the worklet, and when it was last checked
+    sent: Option<u64>,
     checked: f64,
     ready: bool,
     wall: Option<f64>,
@@ -108,7 +108,7 @@ impl WebApp {
     pub fn new() -> Self {
         let world = World::from_str(crate::WORLDS[0].1).unwrap_or_else(|_| World::demo());
         if let Some(t) = js_pref_get("theme") { crate::stage::theme::set_theme(&t); }
-        WebApp { world, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, sent: Value::Null, checked: f64::NEG_INFINITY,
+        WebApp { world, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, sent: None, checked: f64::NEG_INFINITY,
             ready: false, wall: None, state: Value::Null, balls: None, part: u32::MAX, listen: String::new(), listen_at: f64::NEG_INFINITY, rec: None, can_record: false, offs: Vec::new(),
             editor: None, foreign: Default::default(), watched: None, mods: Vec::new(), samples: Default::default() }
     }
@@ -126,7 +126,7 @@ impl WebApp {
         nw.clock.view = self.world.clock.view;
         self.world = nw;
         self.stage.loaded(&self.world);
-        self.world_ix = i; self.fitted = false; self.part = u32::MAX; self.sent = Value::Null;
+        self.world_ix = i; self.fitted = false; self.part = u32::MAX; self.sent = None;
     }
     /// The machine's own clock: to the heard time while there is sound, else to the wall clock.
     fn advance(&mut self, now: f64) {
@@ -152,7 +152,7 @@ impl WebApp {
             }
         }
         let ready = js_ready();
-        if ready && !self.ready { self.sent = Value::Null; self.checked = f64::NEG_INFINITY; self.watched = None; }
+        if ready && !self.ready { self.sent = None; self.checked = f64::NEG_INFINITY; self.watched = None; }
         self.ready = ready;
         if self.world.clock.paused { return }
         let h = js_heard();
@@ -171,7 +171,7 @@ impl WebApp {
         if force || now - self.checked > 0.15 {
             self.checked = now;
             let sig = link::world_sig(&self.world);
-            if sig != self.sent { js_send(&link::world_message(&self.world)); self.sent = sig; }
+            if self.sent != Some(sig) { js_send(&link::world_message(&self.world)); self.sent = Some(sig); }
         }
         let part = self.rec.as_ref().map(|r| r.reader).or_else(|| Self::keyboard_part(&self.world, self.stage.sel)).unwrap_or(0);
         if part != self.part { self.part = part; js_send(&format!(r#"{{"type":"part","id":{part}}}"#)); }
@@ -314,6 +314,9 @@ impl eframe::App for WebApp {
             }
         }
         self.offs.retain(|&(key, at)| if now >= at { js_send(&format!(r#"{{"type":"release","key":{key}}}"#)); false } else { true });
+        if !self.offs.is_empty() { ctx.request_repaint(); }
+        else if !self.ready { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+        else if let Some((_, at)) = &self.note { ctx.request_repaint_after(std::time::Duration::from_secs_f64((2.5 - (now - *at)).max(0.05))); }
         self.sync(now, force, size);
         if !self.ready {
             egui::Area::new(egui::Id::unique("tap")).anchor(egui::Align2::CENTER_TOP, [0.0, 12.0]).show(&ctx, |ui| {

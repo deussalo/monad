@@ -25,7 +25,7 @@
 use crate::midi;
 use crate::play::{self, Listen, Render, Shared, Sync};
 use cogs_sim::World;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
@@ -46,6 +46,8 @@ pub struct AudioSide {
     peak: f32,
     /// keys heard while recording, stamped with their sim time, for the next state message
     rec: Vec<crate::play::RecEv>,
+    /// reusable scratch buffer for watched knob modulations (zero RT allocation)
+    mods_buf: Vec<(u16, f32)>,
     /// the glow analysis last posted (meters.glow_seq)
     glow_seq: u32,
 }
@@ -56,7 +58,7 @@ impl AudioSide {
         let mut w = World::new();
         w.set_paused(true);
         let (sh, render, sync) = play::parts(w, sr);
-        AudioSide { sh, render, sync, sr: sr as f64, quanta: 0, l: [0.; QUANTUM], r: [0.; QUANTUM], out: String::with_capacity(1 << 16), peak: 0., rec: Vec::with_capacity(256), glow_seq: 0 }
+        AudioSide { sh, render, sync, sr: sr as f64, quanta: 0, l: [0.; QUANTUM], r: [0.; QUANTUM], out: String::with_capacity(1 << 16), peak: 0., rec: Vec::with_capacity(256), mods_buf: Vec::with_capacity(64), glow_seq: 0 }
     }
 
     /// One message from the UI.
@@ -164,15 +166,15 @@ impl AudioSide {
         let Ok(w) = self.sh.world.try_lock() else { return };
         let m = &self.sh.meters;
         self.out.clear();
-        let _ = write!(self.out, r#"{{"type":"state","t":{},"ct":{},"paused":{},"notes":{},"events":{},"peak":{},"voices":{}"#, w.clock.sim_t, ct_end, w.clock.paused,
+        let _ = write!(self.out, r#"{{"type":"state","t":{:.6},"ct":{:.6},"paused":{},"notes":{},"events":{},"peak":{:.4},"voices":{}"#, w.clock.sim_t, ct_end, w.clock.paused,
             m.notes.load(Relaxed), m.events.load(Relaxed), self.peak, self.render.voices());
         self.peak = 0.;
         if let Some(part) = m.watch.load(Relaxed).checked_sub(1) {
-            let mut mods = Vec::new();
-            m.watched(part, &mut mods);
-            if !mods.is_empty() {
+            self.mods_buf.clear();
+            m.watched(part, &mut self.mods_buf);
+            if !self.mods_buf.is_empty() {
                 self.out.push_str(r#","mods":["#);
-                for (i, (d, x)) in mods.iter().enumerate() { let _ = write!(self.out, "{}{},{:.4}", if i > 0 { "," } else { "" }, d, x); }
+                for (i, (d, x)) in self.mods_buf.iter().enumerate() { let _ = write!(self.out, "{}{},{:.4}", if i > 0 { "," } else { "" }, d, x); }
                 self.out.push(']');
             }
         }
@@ -196,19 +198,41 @@ impl AudioSide {
             }
             self.out.push(']');
         }
-        // the balls, every other post: their places and trails, which the UI draws at its heard time
+        // the balls, every other post: their places and trails, which the UI draws at its heard time.
+        // Decimate the 240 Hz trail to >=12 ms spacing (~83 Hz, always keeping first & last) and compact
+        // decimal precision so outbox JSON stays small and fast to format on the AudioWorklet RT thread.
         if !w.pits.is_empty() && self.quanta % 16 == 0 {
-            let fnum = |x: f64| if x.is_finite() { x } else { -1e9 };
+            let write_flash = |out: &mut String, x: f64| {
+                if x.is_finite() { let _ = write!(out, "{x:.4}"); } else { out.push_str("-1e9"); }
+            };
             self.out.push_str(r#","balls":["#);
             let mut first = true;
             for p in &w.pits { for b in &p.balls {
                 if !first { self.out.push(',') } first = false;
-                let _ = write!(self.out, "[{},{},{},{},{},{},{},[", p.id, b.id, b.x, b.y, b.vx, b.vy, fnum(b.flash));
-                for (i, s) in b.trail.iter().enumerate() { let _ = write!(self.out, "{}{},{},{}", if i > 0 { "," } else { "" }, s[0], s[1], s[2]); }
+                let _ = write!(self.out, "[{},{},{:.2},{:.2},{:.2},{:.2},", p.id, b.id, b.x, b.y, b.vx, b.vy);
+                write_flash(&mut self.out, b.flash);
+                self.out.push_str(",[");
+                let tr = &b.trail;
+                let n = tr.len();
+                let mut last_t = f64::NEG_INFINITY;
+                let mut wrote = 0usize;
+                for (i, s) in tr.iter().enumerate() {
+                    if i == 0 || i + 1 == n || s[0] - last_t >= 0.012 {
+                        if wrote > 0 { self.out.push(','); }
+                        let _ = write!(self.out, "{:.4},{:.2},{:.2}", s[0], s[1], s[2]);
+                        last_t = s[0];
+                        wrote += 1;
+                    }
+                }
                 self.out.push_str("]]");
             } }
             self.out.push_str(r#"],"pits":["#);
-            for (i, p) in w.pits.iter().enumerate() { let _ = write!(self.out, "{}[{},{},{}]", if i > 0 { "," } else { "" }, p.id, fnum(p.flash), p.hits); }
+            for (i, p) in w.pits.iter().enumerate() {
+                if i > 0 { self.out.push(','); }
+                let _ = write!(self.out, "[{},", p.id);
+                write_flash(&mut self.out, p.flash);
+                let _ = write!(self.out, ",{}]", p.hits);
+            }
             self.out.push(']');
         }
         self.out.push('}');
@@ -241,32 +265,218 @@ pub fn apply_balls(w: &mut World, state: &Value) {
     }
 }
 
-/// The pins not to sound yet: [cog, ring, angle, until].
-fn skips(w: &World) -> Vec<[f64; 4]> {
-    let mut out = Vec::new();
-    for c in &w.cogs { if let Some(t) = &c.track { for d in &t.dots { if d.skip > w.clock.sim_t { out.push([c.id as f64, d.ring, d.a, d.skip.min(SKIP_FOREVER)]) } } } }
+/// The world message for the worklet: the save, and the clock it was taken at.
+pub fn world_message(w: &World) -> String {
+    use std::fmt::Write;
+    let body = w.to_string();
+    let mut out = String::with_capacity(body.len() + 256 + w.cogs.len() * 16);
+    let _ = write!(out, r#"{{"type":"world","t":{},"paused":{},"at_start":{},"turns":["#, w.clock.sim_t, w.clock.paused, w.clock.at_start);
+    for (i, c) in w.cogs.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        let _ = write!(out, "[{},{}]", c.id, c.turns);
+    }
+    out.push_str(r#"],"skips":["#);
+    let mut first_skip = true;
+    for c in &w.cogs {
+        if let Some(t) = &c.track {
+            for d in &t.dots {
+                if d.skip > w.clock.sim_t {
+                    if !first_skip { out.push(','); }
+                    first_skip = false;
+                    let _ = write!(out, "[{},{},{},{}]", c.id, d.ring, d.a, d.skip.min(SKIP_FOREVER));
+                }
+            }
+        }
+    }
+    out.push_str(r#"],"world":"#);
+    out.push_str(&body);
+    out.push('}');
     out
 }
 
-/// The world message for the worklet: the save, and the clock it was taken at.
-pub fn world_message(w: &World) -> String {
-    let turns: Vec<String> = w.cogs.iter().map(|c| format!("[{},{}]", c.id, c.turns)).collect();
-    let skips: Vec<String> = skips(w).iter().map(|s| format!("[{},{},{},{}]", s[0], s[1], s[2], s[3])).collect();
-    format!(r#"{{"type":"world","t":{},"paused":{},"at_start":{},"turns":[{}],"skips":[{}],"world":{}}}"#, w.clock.sim_t, w.clock.paused, w.clock.at_start, turns.join(","), skips.join(","), w.to_string())
-}
-
-/// What decides whether the world must go to the worklet again: the save without the camera, and while playing
-/// without the plates' phases and the balls (they move by themselves on both sides).
-pub fn world_sig(w: &World) -> Value {
-    fn strip(v: &mut Value, keys: &[&str]) {
-        match v {
-            Value::Object(m) => { for k in keys { m.remove(*k); } for x in m.values_mut() { strip(x, keys) } }
-            Value::Array(a) => for x in a { strip(x, keys) },
-            _ => {}
+struct Fnv(u64);
+impl Fnv {
+    #[inline] fn new() -> Self { Fnv(0xcbf29ce484222325) }
+    #[inline] fn byte(&mut self, b: u8) { self.0 ^= b as u64; self.0 = self.0.wrapping_mul(0x100000001b3); }
+    #[inline] fn bytes(&mut self, s: &[u8]) { for &b in s { self.byte(b); } }
+    #[inline] fn u32(&mut self, v: u32) { self.bytes(&v.to_le_bytes()); }
+    #[inline] fn u64(&mut self, v: u64) { self.bytes(&v.to_le_bytes()); }
+    #[inline] fn i32(&mut self, v: i32) { self.u32(v as u32); }
+    #[inline] fn i64(&mut self, v: i64) { self.u64(v as u64); }
+    #[inline] fn usize(&mut self, v: usize) { self.u64(v as u64); }
+    #[inline] fn bool(&mut self, v: bool) { self.byte(v as u8); }
+    #[inline] fn f64(&mut self, v: f64) {
+        if v.is_finite() {
+            let v = if v == 0.0 { 0.0 } else { v };
+            self.u64(v.to_bits());
+        } else {
+            self.byte(0xff);
         }
     }
-    let mut v = w.serialize();
-    if let Some(o) = v.as_object_mut() { o.remove("view"); if let Some(Value::Object(s)) = o.get_mut("S") { s.remove("zoom"); } }
-    if !w.clock.paused { strip(&mut v, &["th", "bx", "by", "bvx", "bvy"]); }
-    json!([v, w.clock.paused, w.clock.at_start, skips(w)])
+    #[inline] fn str(&mut self, s: &str) { self.usize(s.len()); self.bytes(s.as_bytes()); }
+    fn part(&mut self, p: cogs_sim::Part) {
+        match p {
+            cogs_sim::Part::Pad(i) => { self.byte(1); self.u32(i); }
+            cogs_sim::Part::Reader(i) => { self.byte(2); self.u32(i); }
+            cogs_sim::Part::Pit(i) => { self.byte(3); self.u32(i); }
+            cogs_sim::Part::String(i) => { self.byte(4); self.u32(i); }
+            cogs_sim::Part::Deck(i) => { self.byte(5); self.u32(i); }
+        }
+    }
+    fn links(&mut self, more: &[cogs_sim::MacroLink]) {
+        self.usize(more.len());
+        for l in more { self.part(l.to); self.i64(l.macro_); }
+    }
+    fn val(&mut self, v: &Value) {
+        match v {
+            Value::Null => self.byte(0),
+            Value::Bool(b) => { self.byte(1); self.bool(*b); }
+            Value::Number(n) => {
+                self.byte(2);
+                if let Some(i) = n.as_i64() { self.f64(i as f64); }
+                else if let Some(u) = n.as_u64() { self.f64(u as f64); }
+                else if let Some(f) = n.as_f64() { self.f64(f); }
+            }
+            Value::String(s) => { self.byte(3); self.str(s); }
+            Value::Array(a) => { self.byte(4); self.usize(a.len()); for x in a { self.val(x); } }
+            Value::Object(m) => { self.byte(5); self.map(m); }
+        }
+    }
+    fn map(&mut self, m: &serde_json::Map<String, Value>) {
+        self.usize(m.len());
+        for (k, v) in m { self.str(k); self.val(v); }
+    }
+}
+
+/// Fast zero-allocation signature deciding whether the world must go to the worklet again:
+/// hashes every serialized field except the camera (`view`, `S.zoom`), and while playing ignores
+/// plate phases (`th`) and ball kinematics (`bx`, `by`, `bvx`, `bvy`).
+pub fn world_sig(w: &World) -> u64 {
+    let mut h = Fnv::new();
+    let s = &w.s;
+    for x in [s.bpm, s.beats, s.seed, s.mesh_tol, s.coax_tol, s.snap_tol, s.v_ref, s.vel_curve,
+        s.master, s.lookahead, s.max_step, s.windows, s.ids, s.ratios, s.grid, s.grid_base, s.grid_set] {
+        h.f64(x);
+    }
+    for (k, v) in &s.extra {
+        if k != "zoom" { h.str(k); h.val(v); }
+    }
+    h.map(&w.space);
+    h.map(&w.climax);
+    let paused = w.clock.paused;
+    h.usize(w.cogs.len());
+    for c in &w.cogs {
+        h.u32(c.id); h.f64(c.x); h.f64(c.y); h.f64(c.n); h.f64(c.layer);
+        if paused { h.f64(cogs_sim::wrap(c.th)); }
+        h.f64(cogs_sim::wrap(c.th0)); h.f64(cogs_sim::wrap(c.tooth)); h.bool(c.free);
+        match c.motor {
+            Some(m) => { h.byte(1); h.f64(m.rpm); h.f64(m.revs); }
+            None => h.byte(0),
+        }
+        match &c.track {
+            None => h.byte(0),
+            Some(t) => {
+                h.byte(1);
+                h.f64(t.root); h.f64(t.octave); h.f64(t.range); h.usize(t.scale); h.f64(t.div);
+                h.map(&t.extra);
+                h.usize(t.dots.len());
+                for d in &t.dots {
+                    h.f64(d.ring); h.f64(d.a); h.f64(d.p); h.f64(d.v); h.f64(d.len);
+                }
+            }
+        }
+    }
+    h.usize(w.arms.len());
+    for a in &w.arms { h.u32(a.id); h.u32(a.cog); h.f64(a.a); h.f64(a.r0); h.f64(a.len); h.f64(a.flex); }
+    h.usize(w.pads.len());
+    for p in &w.pads { h.u32(p.id); h.f64(p.x); h.f64(p.y); h.f64(p.r); h.map(&p.voice.raw); }
+    h.usize(w.readers.len());
+    for r in &w.readers {
+        h.u32(r.id);
+        match r.on { Some(id) => { h.byte(1); h.u32(id); } None => h.byte(0) }
+        h.f64(r.x1); h.f64(r.y1); h.f64(r.x2); h.f64(r.y2);
+        h.f64(r.tines); h.f64(r.comb_base); h.str(&r.comb_scale); h.map(&r.voice.raw);
+    }
+    h.usize(w.belts.len());
+    for b in &w.belts { h.u32(b.id); h.u32(b.a); h.u32(b.b); h.bool(b.cross); }
+    h.usize(w.strings.len());
+    for s in &w.strings {
+        h.u32(s.id); h.f64(s.x1); h.f64(s.y1); h.f64(s.x2); h.f64(s.y2); h.str(&s.kind);
+        h.f64(s.f200); h.bool(s.quant); h.f64(s.decay); h.f64(s.damp); h.f64(s.hard); h.f64(s.level); h.f64(s.vel_sense);
+    }
+    h.usize(w.cams.len());
+    for m in &w.cams {
+        h.u32(m.id); h.u32(m.cog); h.f64(m.ang); h.f64(m.phase); h.str(&m.shape);
+        for &x in &m.prof { h.f64(x); }
+        match m.to { Some(id) => { h.byte(1); h.u32(id); } None => h.byte(0) }
+        h.i64(m.macro_); h.links(&m.more); h.f64(m.lo); h.f64(m.hi);
+    }
+    h.usize(w.pits.len());
+    for p in &w.pits {
+        h.u32(p.id); h.f64(p.x); h.f64(p.y); h.f64(p.w); h.f64(p.h);
+        h.map(&p.voice.raw);
+        h.usize(p.notes.len()); for &n in &p.notes { h.i32(n); }
+        h.usize(p.balls.len());
+        for b in &p.balls {
+            h.u32(b.id); h.i32(b.note);
+            if paused { h.f64(b.x); h.f64(b.y); h.f64(b.vx); h.f64(b.vy); }
+        }
+    }
+    for p in &w.probes {
+        if !w.probe_alive(p) { continue; }
+        h.u32(p.id);
+        match p.host { Some(host) => { h.byte(1); h.str(host.name()); } None => h.byte(0) }
+        h.u32(p.on); h.u32(p.ball); h.f64(p.r); h.f64(p.a); h.str(p.axis.name());
+        match p.to { Some(t) => { h.byte(1); h.part(t); } None => h.byte(0) }
+        h.i64(p.macro_); h.links(&p.more); match &p.param { Some(s) => { h.byte(1); h.str(s); } None => h.byte(0) } h.f64(p.lo); h.f64(p.hi);
+    }
+    h.usize(w.fields.len());
+    for f in &w.fields {
+        h.u32(f.id); h.f64(f.x); h.f64(f.y); h.f64(f.r); h.str(&f.mode); h.f64(f.diffuse); h.f64(f.level);
+        h.f64(f.insert); h.str(&f.sync); h.f64(f.time); h.f64(f.fb); h.f64(f.tone); h.f64(f.ping); h.f64(f.size);
+        h.f64(f.decay); h.f64(f.predelay); h.f64(f.verb_mode); h.f64(f.verb_color); h.str(&f.kind); h.f64(f.drive);
+    }
+    h.usize(w.lfos.len());
+    for l in &w.lfos {
+        h.u32(l.id); h.f64(l.x); h.f64(l.y); h.f64(l.r); h.str(&l.shape); h.str(&l.sync);
+        h.f64(l.rate); h.f64(l.phase); h.f64(l.lo); h.f64(l.hi); h.links(&l.more);
+    }
+    h.bool(w.clock.paused);
+    h.bool(w.clock.at_start);
+    for c in &w.cogs {
+        if let Some(t) = &c.track {
+            for d in &t.dots {
+                if d.skip > w.clock.sim_t {
+                    h.u32(c.id); h.f64(d.ring); h.f64(d.a); h.f64(d.skip.min(SKIP_FOREVER));
+                }
+            }
+        }
+    }
+    h.0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_sig_tracks_relevant_fields() {
+        let mut w = World::from_str(crate::WORLDS[0].1).unwrap();
+        w.set_paused(false);
+        let s0 = world_sig(&w);
+        // Camera moves & zoom must not change sig
+        w.view.x += 123.0;
+        w.s.zoom *= 1.5;
+        assert_eq!(world_sig(&w), s0, "view/zoom should not affect world_sig");
+        // While playing, cog.th should not change sig
+        if let Some(c) = w.cogs.first_mut() { c.th += 0.5; }
+        assert_eq!(world_sig(&w), s0, "th while playing should not affect world_sig");
+        // Pausing must change sig, and while paused th must change sig
+        w.set_paused(true);
+        let s_paused = world_sig(&w);
+        assert_ne!(s_paused, s0);
+        if let Some(c) = w.cogs.first_mut() { c.th += 0.5; }
+        assert_ne!(world_sig(&w), s_paused, "th while paused should affect world_sig");
+    }
 }

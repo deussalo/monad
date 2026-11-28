@@ -13,6 +13,8 @@ import android.media.AudioManager
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.util.Log
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
@@ -33,6 +35,7 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
     private lateinit var hub: MidiHub
     private var picker = false
     private var hadFocus = false
+    private var thermalListener: Any? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         System.loadLibrary("cogs")
@@ -44,6 +47,21 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = Native.route(bluetoothOut(am))
         }, null)
         super.onCreate(savedInstanceState)
+        // Sustained performance + 60 Hz cap: prevents short boost/thermal-throttle cliffs and halves UI GPU/CPU load on 120 Hz displays.
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (pm.isSustainedPerformanceModeSupported) {
+            window.setSustainedPerformanceMode(true)
+        }
+        window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
+        if (Build.VERSION.SDK_INT >= 29) {
+            val tl = PowerManager.OnThermalStatusChangedListener { status ->
+                if (status >= PowerManager.THERMAL_STATUS_MODERATE) {
+                    Log.w("Cogs", "thermal status=$status")
+                }
+            }
+            thermalListener = tl
+            pm.addThermalStatusListener(tl)
+        }
         window.decorView.setOnApplyWindowInsetsListener { v, ins ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val i = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
@@ -60,6 +78,12 @@ class MainActivity : NativeActivity(), MidiHub.Listener {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            (thermalListener as? PowerManager.OnThermalStatusChangedListener)?.let {
+                (getSystemService(Context.POWER_SERVICE) as PowerManager).removeThermalStatusListener(it)
+            }
+            thermalListener = null
+        }
         hub.stop()
         PlaybackService.activityGone()
         // The native side cannot outlive its activity: super.onDestroy would wait on it forever, and the playback service
