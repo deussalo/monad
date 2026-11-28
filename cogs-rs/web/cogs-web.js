@@ -8,10 +8,18 @@
   const inline = window.COGS_INLINE || null;
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const bytes = async name => inline ? b64(inline[name]) : new Uint8Array(await (await fetch(name)).arrayBuffer());
+  // Pre-fetch worklet.wasm on page load so the first tap starts sound immediately without expiring gesture activation.
+  let workletWasm = bytes('worklet.wasm').catch(() => null);
   const cogs = window.cogs = {
-    ctx: null, node: null, st: null, inbox: [], live: false, starting: null, err: '', midiMsg: '', devices: new Map(), keys: 0,
+    ctx: null, node: null, st: null, inbox: [], _taps: null, _balls: null, _state: null, live: false, starting: null, err: '', midiMsg: '', devices: new Map(), keys: 0,
     send(s) { if (this.live) this.node.port.postMessage(enc.encode(s)); },
-    poll() { return this.inbox.length ? this.inbox.shift() : undefined; },
+    poll() {
+      if (this.inbox.length) return this.inbox.shift();
+      if (this._taps !== null) { const s = this._taps; this._taps = null; return s; }
+      if (this._balls !== null) { const s = this._balls; this._balls = null; return s; }
+      if (this._state !== null) { const s = this._state; this._state = null; return s; }
+      return undefined;
+    },
     ready() { return this.live && !!this.st; },
     heard() {
       const c = this.ctx, s = this.st; if (!c || !s || !this.live) return -1;
@@ -31,13 +39,20 @@
     prefGet(k) { try { return localStorage.getItem('cogs.' + k); } catch (e) { return null; } },
     prefSet(k, v) { try { localStorage.setItem('cogs.' + k, v); } catch (e) {} },
     async start() {
+      // Always try to resume an existing suspended/interrupted AudioContext synchronously inside the gesture handler.
+      if (this.ctx && this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
       if (this.starting) return this.starting;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { this.err = 'Web Audio is not available in this browser'; return; }
+      const c = this.ctx = new AC({ latencyHint: 'balanced' });
+      // Unlock audio synchronously while the user gesture is active (required on Safari / iOS).
+      c.resume().catch(() => {});
       return this.starting = (async () => {
         try {
-          const c = this.ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
           const src = inline ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(inline['worklet.js']) : 'worklet.js';
+          const wasmP = workletWasm.then(b => b || bytes('worklet.wasm'));
           await c.audioWorklet.addModule(src);
-          const wasm = await bytes('worklet.wasm');
+          const wasm = await wasmP;
           const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm } });
           const stRe = /^\{"type":"state","t":([^,]+),"ct":([^,]+)/;
           n.port.onmessage = e => {
@@ -46,12 +61,29 @@
             const r = stRe.exec(s);
             if (r) { const t = +r[1], ct = +r[2]; if (Number.isFinite(t) && Number.isFinite(ct)) this.st = { t, ct }; }
             else { try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; } catch (err) {} }
-            this.inbox.push(s); if (this.inbox.length > 64) this.inbox.splice(0, this.inbox.length - 64);
+            // Never drop recording events; coalesce stale state/taps/balls snapshots so the main thread
+            // only parses the latest state even after a slow frame.
+            if (s.includes(',"rec":[')) {
+              this.inbox.push(s);
+              if (this.inbox.length > 256) this.inbox.splice(0, this.inbox.length - 256);
+            } else if (s.includes(',"taps":[')) {
+              this._taps = s;
+            } else if (s.includes(',"balls":[')) {
+              this._balls = s;
+            } else {
+              this._state = s;
+            }
           };
           n.onprocessorerror = () => { this.err = 'the sound stopped (processor error)'; this.live = false; };
           n.connect(c.destination);
-          await c.resume();
-        } catch (e) { this.err = String(e && e.message || e); }
+          if (c.state !== 'running') await c.resume();
+          this.err = '';
+        } catch (e) {
+          this.err = String(e && e.message || e);
+          this.starting = null;
+          try { c.close(); } catch (_) {}
+          this.ctx = null;
+        }
       })();
     },
     // ---- turntable samples: a folder chosen once (Chrome on a computer: remembered across visits), or picked files ----
@@ -180,7 +212,7 @@
     },
   };
   // the sound may only start from a gesture
-  for (const ev of ['pointerdown', 'keydown', 'touchend']) addEventListener(ev, () => cogs.start(), { capture: true });
+  for (const ev of ['pointerdown', 'touchstart', 'touchend', 'keydown']) addEventListener(ev, () => cogs.start(), { capture: true });
   // A finger arrives twice, as a pointer and as a touch, and eframe passes on both: the stage took the first press for
   // a mouse that never let go, so every later tap was a second finger. Touch alone speaks for fingers.
   for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'])

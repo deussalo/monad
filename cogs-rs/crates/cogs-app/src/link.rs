@@ -151,9 +151,15 @@ impl AudioSide {
         self.quanta += 1;
         if let Ok(mut c) = self.sh.rec.try_lock() { while let Ok(e) = c.pop() { if self.rec.len() < self.rec.capacity() { self.rec.push(e) } } }
         for i in 0..QUANTUM { self.peak = self.peak.max(self.l[i].abs()).max(self.r[i].abs()); }
-        if self.quanta % 8 == 0 {
-            self.sync.step(&self.sh);
-            self.post(ct + QUANTUM as f64 / self.sr);
+        // Stagger RT-thread periodic work across separate quanta so sync, FFT taps, and balls never pile into one quantum:
+        //   q % 8 == 4  -> sync.step (control/patch/motion updates)
+        //   q % 16 == 0 -> post state + FFT glow taps (~23.4 Hz at 48 kHz)
+        //   q % 16 == 8 -> post state + ball positions/trails (~23.4 Hz at 48 kHz)
+        match self.quanta & 15 {
+            4 | 12 => self.sync.step(&self.sh),
+            0 => self.post(ct + QUANTUM as f64 / self.sr, true, false),
+            8 => self.post(ct + QUANTUM as f64 / self.sr, false, true),
+            _ => {}
         }
     }
 
@@ -161,9 +167,14 @@ impl AudioSide {
     pub fn outbox(&mut self) -> Option<&str> { if self.out.is_empty() { None } else { Some(&self.out) } }
     pub fn clear_outbox(&mut self) { self.out.clear(); }
 
-    fn post(&mut self, ct_end: f64) {
+    fn post(&mut self, ct_end: f64, with_taps: bool, with_balls: bool) {
         use std::fmt::Write;
-        let Ok(w) = self.sh.world.try_lock() else { return };
+        let Ok(mut w) = self.sh.world.try_lock() else { return };
+        // Keep the worklet's `clock.view` tracking slightly behind `sim_t` so `pit.rs` automatically prunes
+        // stale ball trail points instead of letting every ball's trail grow to the 240-point cap forever.
+        if !w.clock.paused {
+            w.clock.view = w.clock.view.max(w.clock.sim_t - 0.18);
+        }
         let m = &self.sh.meters;
         self.out.clear();
         let _ = write!(self.out, r#"{{"type":"state","t":{:.6},"ct":{:.6},"paused":{},"notes":{},"events":{},"peak":{:.4},"voices":{}"#, w.clock.sim_t, ct_end, w.clock.paused,
@@ -184,31 +195,38 @@ impl AudioSide {
             self.out.push(']');
             self.rec.clear();
         }
-        // each sounding part's spectrum, drained & analysed every 8 quanta (~47 Hz): [id, level, bands..], 0..255
-        let mut g = crate::glow::Spectra::default();
-        m.glow_into(&mut g);
-        if g.seq != self.glow_seq {
-            self.glow_seq = g.seq;
-            let _ = write!(self.out, r#","gseq":{},"taps":["#, g.seq);
-            for (i, t) in g.taps.iter().enumerate() {
-                let _ = write!(self.out, "{}[{},{}", if i > 0 { "," } else { "" }, t.id, (t.level * 255.) as u8);
-                for b in t.bands { let _ = write!(self.out, ",{}", (b * 255.).round() as u8); }
+        // each sounding part's spectrum, drained & analysed every 16 quanta (~23.4 Hz; glow.rs smooths every frame)
+        if with_taps {
+            let mut g = crate::glow::Spectra::default();
+            m.glow_into(&mut g);
+            if g.seq != self.glow_seq {
+                self.glow_seq = g.seq;
+                let _ = write!(self.out, r#","gseq":{},"taps":["#, g.seq);
+                let mut wrote_tap = false;
+                for t in &g.taps {
+                    let lvl = (t.level * 255.) as u8;
+                    if lvl == 0 { continue; }
+                    if wrote_tap { self.out.push(','); }
+                    wrote_tap = true;
+                    let _ = write!(self.out, "[{},{}", t.id, lvl);
+                    for b in t.bands { let _ = write!(self.out, ",{}", (b * 255.).round() as u8); }
+                    self.out.push(']');
+                }
                 self.out.push(']');
             }
-            self.out.push(']');
         }
-        // the balls, every other post: their places and trails, which the UI draws at its heard time.
-        // Decimate the 240 Hz trail to >=12 ms spacing (~83 Hz, always keeping first & last) and compact
-        // decimal precision so outbox JSON stays small and fast to format on the AudioWorklet RT thread.
-        if !w.pits.is_empty() && self.quanta % 16 == 0 {
+        // the balls, on the alternate 16-quantum slot: only the recent ~0.28 s window needed for heard-time
+        // interpolation, decimated to >=24 ms spacing (~12 points max/ball) with compact precision.
+        if with_balls && !w.pits.is_empty() {
             let write_flash = |out: &mut String, x: f64| {
-                if x.is_finite() { let _ = write!(out, "{x:.4}"); } else { out.push_str("-1e9"); }
+                if x.is_finite() { let _ = write!(out, "{x:.3}"); } else { out.push_str("-1e9"); }
             };
+            let min_t = w.clock.sim_t - 0.28;
             self.out.push_str(r#","balls":["#);
             let mut first = true;
             for p in &w.pits { for b in &p.balls {
                 if !first { self.out.push(',') } first = false;
-                let _ = write!(self.out, "[{},{},{:.2},{:.2},{:.2},{:.2},", p.id, b.id, b.x, b.y, b.vx, b.vy);
+                let _ = write!(self.out, "[{},{},{:.1},{:.1},{:.1},{:.1},", p.id, b.id, b.x, b.y, b.vx, b.vy);
                 write_flash(&mut self.out, b.flash);
                 self.out.push_str(",[");
                 let tr = &b.trail;
@@ -216,9 +234,11 @@ impl AudioSide {
                 let mut last_t = f64::NEG_INFINITY;
                 let mut wrote = 0usize;
                 for (i, s) in tr.iter().enumerate() {
-                    if i == 0 || i + 1 == n || s[0] - last_t >= 0.012 {
+                    let is_last = i + 1 == n;
+                    if !is_last && s[0] < min_t { continue; }
+                    if wrote == 0 || is_last || s[0] - last_t >= 0.024 {
                         if wrote > 0 { self.out.push(','); }
-                        let _ = write!(self.out, "{:.4},{:.2},{:.2}", s[0], s[1], s[2]);
+                        let _ = write!(self.out, "{:.3},{:.1},{:.1}", s[0], s[1], s[2]);
                         last_t = s[0];
                         wrote += 1;
                     }

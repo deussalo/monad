@@ -190,12 +190,12 @@ const dubBass = wave('deep dub bass', {
 //    m3 ("decay bloom") <- dotted-half smooth-random LFO Disc 51
 const dubChord = wave('dub chord', {
   osc: [
-    { table: 'basic', pos: 0.56, uni: 4, detune: 0.15, spread: 0.68, warpMode: 'bend', warp: 0.08,
-      level: 0.60, filter: 'lp24', cut: 360, res: 0.34, drive: 0.20,
-      famt: 0.46, fd: 0.20, fs: 0.04, a: 0.003, d: 0.28, s: 0, r: 0.34 },
-    { table: 'organ', pos: 0.32, semi: 12, uni: 2, detune: 0.10, spread: 0.80,
-      level: 0.18, filter: 'lp24', cut: 620, res: 0.24,
-      famt: 0.34, fd: 0.14, fs: 0, a: 0.002, d: 0.20, s: 0, r: 0.26 }
+    { table: 'basic', pos: 0.56, uni: 2, detune: 0.14, spread: 0.72, warpMode: 'bend', warp: 0.08,
+      level: 0.62, filter: 'lp24', cut: 360, res: 0.34, drive: 0.20,
+      famt: 0.46, fd: 0.20, fs: 0.04, a: 0.003, d: 0.28, s: 0, r: 0.32 },
+    { table: 'organ', pos: 0.32, semi: 12, uni: 1, detune: 0.08, spread: 0.75,
+      level: 0.20, filter: 'lp24', cut: 620, res: 0.24,
+      famt: 0.34, fd: 0.14, fs: 0, a: 0.002, d: 0.20, s: 0, r: 0.24 }
   ],
   noise: { level: 0.025, color: 0.32 },
   lfo: [{ shape: 'sine', rate: 0.08, retrig: false }],
@@ -225,12 +225,12 @@ const dubChord = wave('dub chord', {
 //    m3 ("phaser color") <- dotted-half LFO Disc 51
 const horizonPad = wave('horizon pad', {
   osc: [
-    { table: 'sweep', pos: 0.24, uni: 4, detune: 0.20, spread: 0.85,
-      level: 0.48, filter: 'lp24', cut: 340, res: 0.18, drive: 0.12,
-      a: 0.55, d: 1.8, s: 0.62, r: 1.9 },
-    { table: 'vocal', pos: 0.35, oct: 1, uni: 2, detune: 0.14, spread: 0.90,
-      level: 0.16, filter: 'bp', cut: 900, res: 0.26,
-      a: 0.85, d: 1.6, s: 0.40, r: 1.8 }
+    { table: 'sweep', pos: 0.24, uni: 2, detune: 0.18, spread: 0.85,
+      level: 0.52, filter: 'lp24', cut: 340, res: 0.18, drive: 0.12,
+      a: 0.50, d: 1.6, s: 0.60, r: 1.45 },
+    { table: 'vocal', pos: 0.35, oct: 1, uni: 1, detune: 0.12, spread: 0.90,
+      level: 0.18, filter: 'bp', cut: 900, res: 0.26,
+      a: 0.75, d: 1.5, s: 0.40, r: 1.35 }
   ],
   macro: [0.40, 0.45, 0.40, 0, 0, 0, 0, 0],
   macroNames: ['swell', 'sphere morph', 'phaser color'],
@@ -241,13 +241,12 @@ const horizonPad = wave('horizon pad', {
     { src: 'm3', dst: 'phaser.freq', amt: 0.40, bi: false, off: false }
   ],
   fx: {
-    chorus: { on: true, rate: 0.18, depth: 0.65, mix: 0.42 },
-    phaser: { on: true, rate: 0.07, depth: 0.55, freq: 720, fb: 0.35, spread: 0.5, mix: 0.28 },
-    reverb: { on: true, mix: 0.40, predelay: 0.03, decay: 4.4, size: 0.82, early: 0.7, late: 0.78, mod: 0.45, rate: 0.3, lowcut: 240, highcut: 6500 },
+    chorus: { on: true, rate: 0.18, depth: 0.65, mix: 0.46 },
+    phaser: { on: true, rate: 0.07, depth: 0.55, freq: 720, fb: 0.35, spread: 0.5, mix: 0.30 },
     eq: { on: true, low: -4, lowf: 180, high: -2, highf: 5500 }
   },
-  gate: 2.2,
-  top: { level: 0.36, velSense: 0.35 }
+  gate: 1.85,
+  top: { level: 0.38, velSense: 0.35 }
 });
 
 /* ---------------- 1. Drums: 2 bars, south of motor ---------------- */
@@ -288,7 +287,7 @@ void A; void D; void Eb;
 // G3 minor (2 octaves): 0=G3, 2=Bb3, 3=C4, 4=D4, 5=Eb4, 6=F4, 7=G4, 8=A4, 9=Bb4, 10=C5, 11=D5
 disc(CHORDS, 7, 3, 2, 'minor');
 from(11); fullReader(CHORDS, Math.PI, dubChord);
-const Gm7 = [0, 2, 4, 6], Gm9 = [0, 2, 4, 6, 8], Gm11 = [0, 2, 3, 4, 6], Cm9 = [0, 2, 3, 5, 11], Dm7 = [4, 6, 8, 10];
+const Gm7 = [0, 2, 4, 6], Gm9 = [0, 2, 6, 8], Gm11 = [0, 3, 6, 8], Cm9 = [2, 3, 5, 11], Dm7 = [4, 6, 8, 10];
 for (const [s, chord, len, v, p = 1] of [
   [3, Gm9, 1, 0.90, 1],
   [10, Gm7, 2, 0.72, 1],
@@ -317,8 +316,8 @@ const PH = -2.35; // outer NW radial, clear of every cog
 from(22); fullReader(HORIZON, PH, horizonPad);
 // Bar 1 (step 0): warm Gm9 pad swell; Bar 3 (step 32): Cm9/G soulful lift
 for (const [s, chord, len, v] of [
-  [0, [0, 4, 6, 8, 9], 8, 0.78],   // G2, D3, F3, A3, Bb3 (open lush Gm9 voicing)
-  [32, [3, 5, 7, 9, 11], 8, 0.76]  // C3, Eb3, G3, Bb3, D4 (open Cm9 voicing)
+  [0, [0, 4, 6, 9], 8, 0.80],      // G2, D3, F3, Bb3 (open lush Gm7 voicing)
+  [32, [3, 5, 7, 11], 8, 0.78]     // C3, Eb3, G3, D4 (open Cm9 voicing)
 ]) for (const ring of chord) pin(HORIZON, PH, ring, s * BAR, len, v);
 
 // Sculptural 4-bar Dub Swell Cam on HORIZON: breathes open over bars 1-3, crests, melts into dub space on bar 4
@@ -407,9 +406,7 @@ W.pits.push({
   balls: [
     { id: 1, note: 67, bx: PIT_X - 36, by: PIT_Y - 22, bvx:  54, bvy:  38 },
     { id: 2, note: 70, bx: PIT_X + 28, by: PIT_Y - 30, bvx: -46, bvy:  58 },
-    { id: 3, note: 74, bx: PIT_X + 38, by: PIT_Y + 26, bvx: -62, bvy: -34 },
-    { id: 4, note: 77, bx: PIT_X - 24, by: PIT_Y + 38, bvx:  48, bvy: -52 },
-    { id: 5, note: 81, bx: PIT_X + 4,  by: PIT_Y + 6,  bvx: -38, bvy:  44 }
+    { id: 3, note: 74, bx: PIT_X + 32, by: PIT_Y + 28, bvx: -58, bvy: -38 }
   ]
 });
 
@@ -441,16 +438,16 @@ const field = o => ({
 from(14);
 // 14: Dotted-eighth stereo tape dub delay on the Dub Chord stabs
 W.fields.push(field({ x: -194.347, y: 0, r: 92, mode: 'delay', diffuse: 0.55, level: 0.86, sync: '1/8.', fb: 0.56, tone: 0.33, ping: 1 }));
-// 15: Deep cavernous dub reverb overlapping the Dub Chords
-W.fields.push(field({ x: -206, y: -22, r: 140, mode: 'reverb', diffuse: 0.85, level: 0.56, size: 0.86, decay: 4.6, predelay: 26, verbMode: 0, verbColor: 1 }));
+// 15: Deep cavernous dub reverb overlapping the Dub Chords & reaching into the Horizon Pad
+W.fields.push(field({ x: -232, y: -64, r: 175, mode: 'reverb', diffuse: 0.85, level: 0.58, size: 0.86, decay: 4.6, predelay: 26, verbMode: 0, verbColor: 1 }));
 // 16: Dotted-quarter dub delay on the Motor Wood-Block Pad
 W.fields.push(field({ x: 0, y: -58, r: 44, mode: 'delay', diffuse: 0.32, level: 0.68, sync: '1/4.', fb: 0.50, tone: 0.40, ping: 1 }));
 // 17: Dotted-eighth dub throw catching ONLY the Drum Rimshot lane (outer edge of Drum disc)
 W.fields.push(field({ x: 0, y: 244.016, r: 32, mode: 'delay', diffuse: 0.22, level: 0.54, sync: '1/8.', fb: 0.38, tone: 0.44, ping: 1 }));
 // 18: Dotted-eighth tape delay around the Belted Dub Harp Strings & Modal Comb
 W.fields.push(field({ x: 266, y: -222, r: 126, mode: 'delay', diffuse: 0.55, level: 0.64, sync: '1/8.', fb: 0.50, tone: 0.40, ping: 1 }));
-// 19: Chorus-space reverb enveloping the Generative Dub Sphere (Ball Pit)
-W.fields.push(field({ x: PIT_X, y: PIT_Y, r: 132, mode: 'reverb', diffuse: 0.78, level: 0.60, size: 0.82, decay: 4.0, predelay: 20, verbMode: 6, verbColor: 1 }));
+// 19: Shimmering dotted-quarter stereo dub delay enveloping the Generative Dub Sphere (Ball Pit)
+W.fields.push(field({ x: PIT_X, y: PIT_Y, r: 132, mode: 'delay', diffuse: 0.72, level: 0.62, sync: '1/4.', fb: 0.54, tone: 0.46, ping: 1 }));
 // 23: Subtle warm Class-A tube saturation halo hugging the Dub Bass reader
 from(23);
 W.fields.push(field({ x: 190, y: 0, r: 66, mode: 'dist', kind: 'tube', drive: 0.28, tone: 0.44, diffuse: 0.45, insert: 0.32, level: 0.52 }));
