@@ -25,8 +25,6 @@ mod android;
 mod aaudio;
 
 /// The worlds that ship with the app.
-pub const WORLDS: [(&str, &str); 3] = [
-    ("Minimal & Dub House", include_str!("../../../../cogs/src/default-world.json")),
-    ("Capstan", include_str!("../../../../cogs/worlds/capstan.json")),
-    ("Dubstep", include_str!("../../../../cogs/worlds/dubstep.json")),
+pub const WORLDS: [(&str, &str); 1] = [
+    ("Deep Dub House", include_str!("../../../../cogs/src/default-world.json")),
 ];

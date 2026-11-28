@@ -5,7 +5,8 @@ use cogs_sim::World;
 /// This thread's CPU time, so that a busy machine's preemption does not count as the block's cost.
 fn cpu_ms() -> f64 { std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.) / 1e6 }
 fn main() {
-    for (a, b) in [(0usize, 1usize), (1, 2), (2, 0)] {
+    for a in 0..cogs::WORLDS.len() {
+        let b = (a + 1) % cogs::WORLDS.len();
         let mut w = World::from_str(cogs::WORLDS[a].1).unwrap(); w.set_paused(false);
         let (sh, mut render) = cogs::play::start(w, 48000.);
         std::thread::sleep(std::time::Duration::from_millis(300));

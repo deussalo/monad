@@ -55,8 +55,9 @@ fn deck_world() -> (World, u32, Vec<f32>) {
 fn main() {
     let mut ok = true;
     // ---------- saves ----------
-    let plain = World::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
-    ok &= say(plain.serialize().get("lfos").is_none(), "the default world saves with no lfos key".into());
+    let mut plain = World::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
+    plain.lfos.clear();
+    ok &= say(plain.serialize().get("lfos").is_none(), "a world with no lfos saves with no lfos key".into());
     let (mut w, on, tone) = deck_world();
     let id = w.add_lfo(100.0, -50.0);
     {

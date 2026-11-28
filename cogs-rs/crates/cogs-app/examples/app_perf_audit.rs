@@ -344,10 +344,10 @@ fn main() {
     }
     bench_ui_stage("Minimal + Deck Sheet (2s smp)", cogs::WORLDS[0].1, UiMode::DeckSheet { secs: 2.0, loop_len: 1.0 }, false);
     bench_ui_stage("Minimal + Deck Sheet (60s/8s!)", cogs::WORLDS[0].1, UiMode::DeckSheet { secs: 60.0, loop_len: 8.0 }, false);
-    bench_ui_stage("Capstan + Notes Roll Sheet", cogs::WORLDS[1].1, UiMode::NotesRoll, false);
-    bench_ui_stage("Capstan + Bezel Selected", cogs::WORLDS[1].1, UiMode::Bezel, false);
-    bench_ui_stage("Capstan + Panel Sheet", cogs::WORLDS[1].1, UiMode::Panel, false);
-    bench_ui_stage("Capstan (PAUSED, idle!)", cogs::WORLDS[1].1, UiMode::Plain, true);
+    bench_ui_stage("Deep Dub House + Notes Roll Sheet", cogs::WORLDS[0].1, UiMode::NotesRoll, false);
+    bench_ui_stage("Deep Dub House + Bezel Selected", cogs::WORLDS[0].1, UiMode::Bezel, false);
+    bench_ui_stage("Deep Dub House + Panel Sheet", cogs::WORLDS[0].1, UiMode::Panel, false);
+    bench_ui_stage("Deep Dub House (PAUSED, idle!)", cogs::WORLDS[0].1, UiMode::Plain, true);
 
     bench_startup_and_sim();
 }
