@@ -439,7 +439,7 @@ impl Stage {
                     for (l, v, a, b, st, solve) in [("seed", &mut s.seed, 0.0, 9999.0, 1.0, false), ("mesh tol", &mut s.mesh_tol, 0.0, 20.0, 0.5, true),
                         ("coax tol", &mut s.coax_tol, 0.0, 20.0, 0.5, true), ("snap tol", &mut s.snap_tol, 0.0, 60.0, 1.0, false), ("v ref px/s", &mut s.v_ref, 20.0, 3000.0, 1.0, false),
                         ("vel curve", &mut s.vel_curve, 0.1, 3.0, 0.01, false), ("lookahead s", &mut s.lookahead, 0.12, 0.5, 0.005, false), ("step rad", &mut s.max_step, 0.005, 0.3, 0.005, false),
-                        ("zoom", &mut s.zoom, 0.1, 8.0, 0.01, false)]
+                        ("zoom", &mut s.zoom, super::ZMIN, super::ZMAX, 0.01, false)]
                     {
                         if let Some(x) = num_row(ui, l, *v, a, b, st) {
                             *v = x;

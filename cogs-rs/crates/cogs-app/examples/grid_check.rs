@@ -224,7 +224,7 @@ fn main() {
     st.loaded(&w);
     let rep = st.set_grid_with(&mut w, true, 32.0, 1.0).unwrap();
     println!("     report: {}", rep.text());
-    let straight = w.cogs.iter().filter(|c| !c.free && !rep.unplaced.iter().any(|u| u.0 == c.id)).all(|c| [6.0, 12.0, 24.0, 48.0, 96.0, 192.0].contains(&c.n));
+    let straight = w.cogs.iter().filter(|c| !c.free && !rep.unplaced.iter().any(|u| u.0 == c.id)).all(|c| [6.0, 12.0, 24.0, 48.0, 96.0, 192.0, 384.0].contains(&c.n));
     check("straight only: every held cog is base x 2^k", straight, w.cogs.iter().map(|c| format!("{}:{}", c.id, c.n)).collect::<Vec<_>>().join(" "));
     let mut bad = Vec::new();
     for (i, a) in w.cogs.iter().enumerate() {
@@ -262,6 +262,23 @@ fn main() {
         format!("{:?} {:?}", r2, st.hint()));
     st.undo(&mut w);
     check("  and undo frees it at 21 again", world_key(&w) == k_free && w.cog(40).map(|c| (c.n, c.free)) == Some((21.0, true)), String::new());
+
+    // --- 8. 2-bar ceiling scales cleanly across all three bases: 384t (1/32) -> 768t (1/64) -> 192t (1/16)
+    let mut wb = World::from_str(&json!({
+        "S": {"bpm": 120, "beats": 4, "grid": 1, "ratios": 1, "gridBase": 32},
+        "cogs": [cog(1, 0.0, 0.0, 384.0)]
+    }).to_string()).unwrap();
+    wb.solve();
+    let mut stb = Stage::new();
+    stb.loaded(&wb);
+    let n32 = (wb.cogs[0].n, cogs_sim::note_text(wb.size_bars(0)), wb.on_grid(wb.cogs[0].n));
+    stb.set_grid(&mut wb, true, 64.0);
+    let n64 = (wb.cogs[0].n, cogs_sim::note_text(wb.size_bars(0)), wb.on_grid(wb.cogs[0].n));
+    stb.set_grid(&mut wb, true, 16.0);
+    let n16 = (wb.cogs[0].n, cogs_sim::note_text(wb.size_bars(0)), wb.on_grid(wb.cogs[0].n));
+    check("2-bar cog scales 384t (1/32) -> 768t (1/64) -> 192t (1/16) on the ladder",
+        n32 == (384.0, "2 bars".into(), true) && n64 == (768.0, "2 bars".into(), true) && n16 == (192.0, "2 bars".into(), true),
+        format!("1/32={n32:?}, 1/64={n64:?}, 1/16={n16:?}"));
 
 
     if ok { println!("grid check: all passed") } else { println!("grid check: FAILED"); std::process::exit(1) }

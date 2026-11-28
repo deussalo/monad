@@ -33,7 +33,7 @@ use gesture::{Gesture, Grip};
 use pen::*;
 use std::collections::BTreeMap;
 
-pub const ZMIN: f64 = 0.1;
+pub const ZMIN: f64 = 0.04;
 pub const ZMAX: f64 = 8.0;
 const FLY_DUR: f64 = 0.38;
 pub const SHELF_H: f32 = 76.0;

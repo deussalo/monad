@@ -58,9 +58,9 @@ fn main() {
     let mut m = cog(1, 0.0, 0.0, 85.0);
     m["motor"] = json!({"rpm":30,"revs":1});
     let mut w = world_of(vec![m, cog(2, r(85.0) + r(85.0), 0.0, 85.0)], 1.0, 0.0);
-    let seen_85 = pull_sweep(&mut w, 1, 6, 240);
-    let expected_32 = vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0];
-    check("fixed: anchor=85t reaches full universal ladder 6..=192", seen_85 == expected_32, format!("{seen_85:?}"));
+    let seen_85 = pull_sweep(&mut w, 1, 6, 420);
+    let expected_32 = vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0];
+    check("fixed: anchor=85t reaches full 2-bar universal ladder 6..=384", seen_85 == expected_32, format!("{seen_85:?}"));
 
     // --- 2. Old stuck-at-2x/4x bug #2: anchor=12t (default new motor) & anchor=96t (half-bar disc)
     let old_12 = old_snap_sizes(12.0, 6.0);
@@ -70,9 +70,9 @@ fn main() {
     let mut m = cog(1, 0.0, 0.0, 12.0);
     m["motor"] = json!({"rpm":30,"revs":1});
     let mut w = world_of(vec![m, cog(2, r(12.0) + r(24.0), 0.0, 24.0)], 1.0, 0.0);
-    let seen_12 = pull_sweep(&mut w, 1, 6, 240);
-    check("fixed: anchor=12t reaches every ladder size 6..=192 (up to 16x motor, 32x span)", seen_12 == expected_32, format!("{seen_12:?}"));
-    // verify mesh still holds after sweeping from 6 to 192
+    let seen_12 = pull_sweep(&mut w, 1, 6, 420);
+    check("fixed: anchor=12t reaches every ladder size 6..=384 (up to 32x motor, 64x span)", seen_12 == expected_32, format!("{seen_12:?}"));
+    // verify mesh still holds after sweeping from 6 to 384
     check("  and keeps its mesh with the anchor throughout", w.contact(0, 1) == Some(cogs_sim::Contact::Mesh) && w.cogs[1].driver == Some(0),
         format!("contact={:?}, rpm={:.2}", w.contact(0, 1), w.rpm(1)));
 
@@ -160,30 +160,128 @@ fn main() {
     w.set_teeth(&g, 37.0);
     check("fixed: loose cog with ratio snap ON snaps to ladder (37 -> 32)", w.cogs[0].n == 32.0 && w.on_grid(w.cogs[0].n), format!("{}", w.cogs[0].n));
 
-    // --- 6. Pull from smallest to largest across all size sets, base units, and discs (ratio snap ON, global OFF)
-    for (set_i, expected) in [
-        (0usize, vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0]),
-        (1usize, vec![6.0, 12.0, 24.0, 48.0, 96.0, 192.0]),
-        (2usize, vec![6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 72.0, 96.0, 144.0, 192.0]),
-    ] {
+    // --- 6. Pull from smallest to largest up to 2 bars across ALL 3 bases and ALL 3 size sets (ratio snap ON, global OFF)
+    let ladder_cases: &[(f64, usize, &[f64])] = &[
+        (16.0, 0, &[6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0]),
+        (16.0, 1, &[6.0, 12.0, 24.0, 48.0, 96.0, 192.0]),
+        (16.0, 2, &[6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 72.0, 96.0, 144.0, 192.0]),
+        (32.0, 0, &[6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0]),
+        (32.0, 1, &[6.0, 12.0, 24.0, 48.0, 96.0, 192.0, 384.0]),
+        (32.0, 2, &[6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 72.0, 96.0, 144.0, 192.0, 288.0, 384.0]),
+        (64.0, 0, &[6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0, 768.0]),
+        (64.0, 1, &[6.0, 12.0, 24.0, 48.0, 96.0, 192.0, 384.0, 768.0]),
+        (64.0, 2, &[6.0, 9.0, 12.0, 18.0, 24.0, 36.0, 48.0, 72.0, 96.0, 144.0, 192.0, 288.0, 384.0, 576.0, 768.0]),
+    ];
+    for &(base, set_i, expected) in ladder_cases {
         let mut m = cog(1, 0.0, 0.0, 24.0);
         m["motor"] = json!({"rpm":30,"revs":1});
         let mut w = world_of(vec![m, cog(2, r(24.0) + r(12.0), 0.0, 12.0)], 1.0, 0.0);
+        w.s.grid_base = base;
         w.s.grid_set = set_i as f64;
-        let seen = pull_sweep(&mut w, 1, 6, 240);
-        check(&format!("size set {set_i} ({}): pull reaches every ladder rung", cogs_sim::grid::GRID_SETS[set_i]),
-            seen == expected, format!("{seen:?}"));
+        let top = (2.0 * 6.0 * base) as usize + 64;
+        let seen = pull_sweep(&mut w, 1, 6, top);
+        check(&format!("base 1/{} set {set_i} ({}): sweeps every rung up to 2 bars ({})", base as u32, cogs_sim::grid::GRID_SETS[set_i], expected.last().unwrap()),
+            seen == expected && cogs_sim::note_text(w.size_bars(1)) == "2 bars",
+            format!("{seen:?}, note={}", cogs_sim::note_text(w.size_bars(1))));
     }
-    // Disc minimum (12) up to 1/64 bar (384 teeth = 32x span!)
+    // Disc minimum (12) up to 2 bars at 1/64 (768 teeth = 64x span!)
     let mut m = cog(1, 0.0, 0.0, 24.0);
     m["motor"] = json!({"rpm":30,"revs":1});
     let mut d = cog(2, r(24.0) + r(48.0), 0.0, 48.0);
     d["track"] = json!({"root":0,"octave":3,"range":1,"scale":"major","div":16,"dots":[]});
     let mut w = world_of(vec![m, d], 1.0, 0.0);
     w.s.grid_base = 64.0;
-    let seen_disc64 = pull_sweep(&mut w, 1, 6, 400);
-    let expected_disc64 = vec![12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0];
-    check("disc at 1/64 base with ratio snap ON sweeps 12..=384 (32x span)", seen_disc64 == expected_disc64, format!("{seen_disc64:?}"));
+    let seen_disc64 = pull_sweep(&mut w, 1, 6, 820);
+    let expected_disc64 = vec![12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0, 768.0];
+    check("disc at 1/64 base with ratio snap ON sweeps 12..=768 (64x span)", seen_disc64 == expected_disc64, format!("{seen_disc64:?}"));
+
+    // --- 6b. Free cogs and ratio-snap-off cogs stay clamped at MAX_TEETH (240)
+    let mut m = cog(1, 0.0, 0.0, 24.0);
+    m["motor"] = json!({"rpm":30,"revs":1});
+    let mut w = world_of(vec![m, cog(2, r(24.0) + r(48.0), 0.0, 48.0)], 0.0, 0.0);
+    w.s.grid_base = 64.0;
+    let g = w.resizer(1);
+    w.set_teeth(&g, 800.0);
+    let off_cap = w.cogs[1].n;
+    w.s.ratios = 1.0;
+    w.cogs[1].free = true;
+    let g = w.resizer(1);
+    w.set_teeth(&g, 800.0);
+    let free_cap = w.cogs[1].n;
+    check("free / ratio-snap-off cogs stay clamped at 240 teeth", off_cap == 240.0 && free_cap == 240.0,
+        format!("off={off_cap}, free={free_cap}"));
+
+    // --- 6c. Huge cogs (384t at 1/32 and 768t at 1/64): draw, fit on phone, mesh speed, hit-test, overlap/blocker
+    for &(base, big_n, expected_rpm) in &[(32.0, 384.0, -30.0 * 24.0 / 384.0), (64.0, 768.0, -30.0 * 24.0 / 768.0)] {
+        let mut m = cog(1, 0.0, 0.0, 24.0);
+        m["motor"] = json!({"rpm":30,"revs":1});
+        let bx = r(24.0) + r(big_n);
+        let mut w = world_of(vec![m, cog(2, bx, 0.0, big_n)], 1.0, 0.0);
+        w.s.grid_base = base;
+        // Mesh & accurate driven speed
+        let rpm_ok = w.contact(0, 1) == Some(cogs_sim::Contact::Mesh)
+            && w.cogs[1].driver == Some(0)
+            && (w.rpm(1) - expected_rpm).abs() < 1e-9
+            && cogs_sim::note_text(w.size_bars(1)) == "2 bars";
+        check(&format!("huge {big_n}t cog meshes with accurate driven speed"), rpm_ok,
+            format!("contact={:?}, rpm={:.6} (exp {expected_rpm:.6}), size={}", w.contact(0, 1), w.rpm(1), cogs_sim::note_text(w.size_bars(1))));
+        // Hit-test inside, near rim, and outside
+        let br = w.cogs[1].radius();
+        let pick_center = w.pick_cog(bx, 0.0, false, 12.0);
+        let pick_rim = w.pick_cog(bx + br - 2.0, 0.0, false, 12.0);
+        let pick_out = w.pick_cog(bx + br + 30.0, 0.0, false, 12.0);
+        check(&format!("huge {big_n}t cog hit-tests cleanly (center/rim/outside)"),
+            pick_center == Some(1) && pick_rim == Some(1) && pick_out.is_none(),
+            format!("r={br:.1}, center={pick_center:?}, rim={pick_rim:?}, out={pick_out:?}"));
+        // Headless Stage::fit_now + Stage::show on portrait phone viewport (360x780)
+        let mut st = Stage::new();
+        st.loaded(&w);
+        let io = cogs::stage::StageIo::default();
+        let phone = egui::vec2(360.0, 780.0);
+        st.fit_now(&mut w, phone, &io);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), phone)),
+            time: Some(0.1),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(raw, |ui| {
+            let _ = st.show(ui, &mut w, &io);
+        });
+        let shape_count = full.shapes.len();
+        full.textures_delta.clear();
+        let fits_phone = w.s.zoom >= cogs::stage::ZMIN && (2.0 * br + 2.0 * r(24.0)) * w.s.zoom <= phone.x as f64;
+        check(&format!("huge {big_n}t cog fits & draws cleanly on 360x780 phone"),
+            fits_phone && shape_count > 0,
+            format!("zoom={:.4} (ZMIN={}), span_px={:.1}, shapes={shape_count}", w.s.zoom, cogs::stage::ZMIN, (2.0 * br + 2.0 * r(24.0)) * w.s.zoom));
+        // Overlap detection + blocked resize when growing toward big_n into a bystander
+        let half_n = big_n / 2.0;
+        let mut m = cog(1, 0.0, 0.0, 24.0);
+        m["motor"] = json!({"rpm":30,"revs":1});
+        let hx = r(24.0) + r(half_n);
+        // Place bystander cog 9 right past half_n so growing to big_n (or any rung > half_n) overlaps it
+        let bx_wall = r(24.0) + 2.0 * r(half_n) + r(12.0) + 10.0;
+        let mut wb = world_of(vec![m, cog(2, hx, 0.0, half_n), cog(9, bx_wall, 0.0, 12.0)], 1.0, 0.0);
+        wb.s.grid_base = base;
+        wb.s.grid_set = 1.0; // straight: next rung above half_n is big_n
+        let g = wb.resizer(1);
+        let res = wb.set_teeth_info(&g, big_n);
+        check(&format!("growing into wall toward {big_n}t reports Blocked by bystander id"),
+            res == ResizeResult::Blocked { wanted: big_n, by: Some(9) } && wb.cogs[1].n == half_n && wb.overlaps() == 0,
+            format!("{res:?}, n={}, overlaps={}", wb.cogs[1].n, wb.overlaps()));
+    }
+    // Two meshed 768t cogs side-by-side (width ~5867 px) still fit inside a 360x780 phone viewport with ZMIN=0.04
+    let mut w2big = world_of(vec![cog(1, 0.0, 0.0, 768.0), cog(2, 2.0 * r(768.0), 0.0, 768.0)], 1.0, 0.0);
+    w2big.s.grid_base = 64.0;
+    let mut st2 = Stage::new();
+    st2.loaded(&w2big);
+    let io2 = cogs::stage::StageIo::default();
+    let phone = egui::vec2(360.0, 780.0);
+    st2.fit_now(&mut w2big, phone, &io2);
+    let two_span_px = 4.0 * r(768.0) * w2big.s.zoom;
+    check("two meshed 768t cogs fit on 360x780 phone with ZMIN=0.04",
+        w2big.s.zoom >= cogs::stage::ZMIN && w2big.s.zoom < 0.1 && two_span_px <= phone.x as f64,
+        format!("zoom={:.4}, span_px={two_span_px:.1}", w2big.s.zoom));
 
     // --- 7. Global ratio snap ON + coherent ratio snap toggle + undo/redo + old save preservation
     let cap_json = std::fs::read_to_string("../cogs/worlds/capstan.json").unwrap();

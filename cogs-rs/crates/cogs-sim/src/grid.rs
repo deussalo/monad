@@ -3,10 +3,11 @@
 //!
 //! Every cog has the same tooth pitch (`TOOTH`, 12 px of rim a tooth), so any two sizes mesh. The smallest size, the
 //! base unit, is `BASE_TEETH` (6) teeth, and it is a subdivision of the bar: 1/32 by default, or 1/16 or 1/64. The
-//! list is the base's straight doublings (base × 1, 2, 4, 8, ...: 1/32, 1/16, 1/8, 1/4, 1/2, 1 bar) and their
-//! triplets, two thirds of each (base × 4/3, 8/3, 16/3, ...: 1/16T, 1/8T, 1/4T, ...), none smaller than the base: with
-//! the 1/32 base, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192 teeth. So the bar is 6 × 32 = 192 teeth at 1/32, 384 at
-//! 1/64, 96 at 1/16: the base sets how big everything is. Any two sizes stand at 2^k, 3·2^k or 2^k/3 of each other,
+//! list is the base's straight doublings up to 2 bars (`MAX_BARS`: 1/32, 1/16, 1/8, 1/4, 1/2, 1 bar, 2 bars) and
+//! their triplets, two thirds of each (base × 4/3, 8/3, 16/3, ...: 1/16T, 1/8T, 1/4T, ..., 4/3 bars), none smaller
+//! than the base: with the 1/32 base, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384 teeth. So 1 bar is
+//! 6 × 32 = 192 teeth at 1/32 (2 bars = 384), 384 at 1/64 (2 bars = 768), 96 at 1/16 (2 bars = 192): the base sets
+//! how big everything is. Any two sizes stand at 2^k, 3·2^k or 2^k/3 of each other,
 //! and a meshing train's speeds follow its tooth counts, so every speed ratio in a train is straight or triplet.
 //!
 //! The list is configurable (`Settings::grid_set`): straight and triplets (the default), straight only, or straight
@@ -27,7 +28,9 @@ pub const BASE_TEETH: f64 = 6.0;
 pub const BAR_TEETH: f64 = 192.0;
 /// The base units the lock offers, as the denominator of a bar.
 pub const GRID_BASES: [f64; 3] = [16.0, 32.0, 64.0];
-/// The biggest cog off the grid (and on it, unless the bar is bigger).
+/// The largest ladder size, in bars (192 teeth at 1/16, 384 at 1/32, 768 at 1/64).
+pub const MAX_BARS: f64 = 2.0;
+/// The biggest cog off the grid (when ratio snap is off or a cog is free).
 pub const MAX_TEETH: f64 = 240.0;
 
 /// What turning the lock on (or changing its base) did.
@@ -170,9 +173,10 @@ impl World {
     pub fn bar_teeth(&self) -> f64 {
         BASE_TEETH * self.grid_base()
     }
-    /// The most teeth a cog may have: 240, or with ratio snap / global lock on the bar-sized cog when that is bigger.
+    /// The most teeth a cog may have: 2 bars on the ladder when ratio snap or global lock is on (192 at 1/16,
+    /// 384 at 1/32, 768 at 1/64), or `MAX_TEETH` (240) when off.
     pub fn max_teeth(&self) -> f64 {
-        if self.snap_on() { MAX_TEETH.max(self.bar_teeth()) } else { MAX_TEETH }
+        if self.snap_on() { MAX_BARS * self.bar_teeth() } else { MAX_TEETH }
     }
     /// The fewest teeth cog c may have: a disc needs room for its rings (12), a plain cog 6 (the base).
     pub fn min_teeth(&self, c: usize) -> f64 {
@@ -184,10 +188,10 @@ impl World {
         let n = self.bar_teeth() / if disc { 4.0 } else { 16.0 };
         self.grid_snap(n, if disc { 12.0 } else { 6.0 })
     }
-    /// Every grid size from `min` teeth to the biggest cog, smallest first.
+    /// Every grid size from `min` teeth up to 2 bars (`MAX_BARS * bar_teeth()`), smallest first.
     pub fn grid_sizes(&self, min: f64) -> Vec<f64> {
         let u = self.grid_unit();
-        let max = MAX_TEETH.max(self.bar_teeth());
+        let max = MAX_BARS * self.bar_teeth();
         grid_multiples(max / u, self.grid_set()).into_iter().map(|m| m * u).filter(|n| (n - n.round()).abs() < 1e-9 && *n >= min - 1e-9).map(f64::round).collect()
     }
     /// The size cog c's axle holds it to: cogs on one axle turn together, so for every speed in a train to stay a
@@ -197,11 +201,10 @@ impl World {
         let (x, y) = (self.cogs[c].x, self.cogs[c].y);
         self.stack_at(x, y).filter(|&o| o != c && !self.cogs[o].free && self.on_grid(self.cogs[o].n)).map(|o| self.cogs[o].n).next()
     }
-    /// The grid sizes cog c may take: from its least to its most teeth, of its axle's family.
+    /// The grid sizes cog c may take: from its least to 2 bars, of its axle's family.
     pub fn grid_sizes_for(&self, c: usize) -> Vec<f64> {
-        let max = self.max_teeth();
         let r = self.axle_ref(c);
-        self.grid_sizes(self.min_teeth(c)).into_iter().filter(|m| *m <= max && r.map_or(true, |r| {
+        self.grid_sizes(self.min_teeth(c)).into_iter().filter(|m| r.map_or(true, |r| {
             let l = (m / r).log2();
             (l - l.round()).abs() < 1e-9
         })).collect()
@@ -504,11 +507,18 @@ mod tests {
     #[test]
     fn sizes_and_notes() {
         let mut w = World::from_str(r#"{"cogs":[]}"#).unwrap();
+        assert_eq!(w.max_teeth(), MAX_TEETH);
         w.s.grid = 1.0;
+        assert_eq!(w.grid_sizes(6.0), vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0]);
+        assert_eq!(w.max_teeth(), 384.0);
+        w.s.grid_base = 16.0;
+        assert_eq!(w.bar_teeth(), 96.0);
+        assert_eq!(w.max_teeth(), 192.0);
         assert_eq!(w.grid_sizes(6.0), vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0]);
         w.s.grid_base = 64.0;
-        assert_eq!(w.grid_sizes(0.0).last(), Some(&384.0));
         assert_eq!(w.bar_teeth(), 384.0);
+        assert_eq!(w.max_teeth(), 768.0);
+        assert_eq!(w.grid_sizes(6.0), vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0, 768.0]);
         assert_eq!(w.grid_snap(50.0, 6.0), 48.0);
         assert_eq!(w.grid_snap(14.0, 12.0), 16.0);
         assert_eq!(note_text(48.0 / BAR_TEETH), "1/4");
@@ -518,11 +528,12 @@ mod tests {
         assert_eq!(note_text(2.0), "2 bars");
         assert_eq!(note_text(3.0 / 16.0), "1/8.");
         assert_eq!(note_text(4.0 / 3.0), "4/3 bars");
+        assert_eq!(note_text(3.0 / 2.0), "3/2 bars");
     }
     #[test]
     fn ratio_snap_uses_universal_ladder_and_handles_blockers() {
         let r = |n: f64| n * TOOTH / TAU;
-        // Anchor = 85t (off-ladder): ratio snap still reaches every ladder size 6..=192
+        // Anchor = 85t (off-ladder): ratio snap still reaches every ladder size 6..=384 (2 bars at 1/32)
         let mut w = World::from_str(&format!(
             r#"{{"S":{{"ratios":1,"grid":0}},"cogs":[
                 {{"id":1,"x":0,"y":0,"n":85,"motor":{{"rpm":30,"revs":1}},"layer":0,"th":0,"th0":0,"tooth":0,"track":null}},
@@ -532,7 +543,7 @@ mod tests {
         )).unwrap();
         w.solve();
         let mut seen = Vec::new();
-        for raw in 6..=240 {
+        for raw in 6..=400 {
             let g = w.resizer(1);
             w.set_teeth(&g, raw as f64);
             let n = w.cogs[1].n;
@@ -540,7 +551,17 @@ mod tests {
                 seen.push(n);
             }
         }
-        assert_eq!(seen, vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0]);
+        assert_eq!(seen, vec![6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0]);
+        // Free cog / ratio-snap-off stays clamped at MAX_TEETH (240)
+        w.cogs[1].free = true;
+        let g = w.resizer(1);
+        w.set_teeth(&g, 500.0);
+        assert_eq!(w.cogs[1].n, MAX_TEETH);
+        w.cogs[1].free = false;
+        w.s.ratios = 0.0;
+        let g = w.resizer(1);
+        w.set_teeth(&g, 500.0);
+        assert_eq!(w.cogs[1].n, MAX_TEETH);
 
         // Blocked resize reports the blocking cog id instead of failing silently
         let mut w2 = World::from_str(&format!(
