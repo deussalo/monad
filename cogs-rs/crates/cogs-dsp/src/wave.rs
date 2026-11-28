@@ -160,8 +160,8 @@ impl Default for EnvCoefs {
 }
 #[derive(Clone, Copy)]
 struct OscState {
-    ph: [f64; 8], env: Env, fenv: Env, ec: EnvCoefs, fc: EnvCoefs, z: [f64; 8], mph: f64,
-    flt_cut: f64, flt_res: f64, flt_a1: f64, flt_a2: f64, flt_a3: f64, flt_k: f64,
+    ph: [f64; 8], env: Env, fenv: Env, ec: EnvCoefs, fc: EnvCoefs, z: [f32; 8], mph: f64,
+    flt_cut: f64, flt_res: f64, flt_a1: f32, flt_a2: f32, flt_a3: f32, flt_k: f32,
     uni_nu: usize, uni_span: f64, uni_pan: f64, uni_spread: f64, uni_blend: f64, uni_level: f64,
     uni_det: [f64; 8], uni_gl: [f64; 8], uni_gr: [f64; 8],
 }
@@ -244,7 +244,7 @@ impl Aux {
     }
 }
 
-struct Scratch { ol: [f64; WSLICE], or: [f64; WSLICE], mix_l: [f64; WSLICE], mix_r: [f64; WSLICE], bws: [f64; 8] }
+struct Scratch { ol: [f32; WSLICE], or: [f32; WSLICE], mix_l: [f32; WSLICE], mix_r: [f32; WSLICE], bws: [f64; 8] }
 
 pub struct WaveSynth {
     fs: f64,
@@ -699,7 +699,7 @@ impl WaveSynth {
                 let mut y = 0.;
                 if sub_l > 0. { y = crate::fmadd(crate::fast_sin_turns(sp), sub_l, y); sp += sinc; if sp >= 1. { sp -= 1.; } }
                 if nz_l > 0. { nz = crate::fmadd(rng.next() * 2. - 1. - nz, ca, nz); y = crate::fmadd(nz, nz_g, y); }
-                let ye = y * ev;
+                let ye = (y * ev) as f32;
                 self.sc.mix_l[k] += ye; self.sc.mix_r[k] += ye;
             }
             v.sub_ph = sp; v.nz = nz;
@@ -713,11 +713,12 @@ impl WaveSynth {
             let q1 = env_step(&mut v.aenv, &mut v.aec, v.vals[P_AMP0], v.vals[P_AMP0 + 1], v.vals[P_AMP0 + 2], v.vals[P_AMP0 + 3], n, fs);
             if q0 == q1 {
                 if q0 != 1. {
-                    for k in 0..n { self.sc.mix_l[k] *= q0; self.sc.mix_r[k] *= q0; }
+                    let g = q0 as f32;
+                    for k in 0..n { self.sc.mix_l[k] *= g; self.sc.mix_r[k] *= g; }
                 }
             } else {
-                let dq = (q1 - q0) * inv_n;
-                let mut e = q0;
+                let dq = ((q1 - q0) * inv_n) as f32;
+                let mut e = q0 as f32;
                 for k in 0..n { e += dq; self.sc.mix_l[k] *= e; self.sc.mix_r[k] *= e; }
             }
             alive = v.aenv.st != 0;
@@ -729,32 +730,46 @@ impl WaveSynth {
         let (mut dl, mut dr, mut kill) = (v.dl, v.dr, v.kill);
         let kstep = 1. / (0.005 * fs);
         let has_fx = v.sends.any();
-        let dg = v.sends.dry as f64;
+        let dg = v.sends.dry;
+        let (pl32, pr32) = (pl as f32, pr as f32);
         let (ml, mr) = (&mut self.sc.mix_l, &mut self.sc.mix_r);
         if dc >= 1. && kill == 0. {
-            for k in 0..n {
-                let yl = ml[k] * pl; let yr = mr[k] * pr;
-                ml[k] = yl; mr[k] = yr;
-                s.bus_l[at + k] += (yl * dg) as f32; s.bus_r[at + k] += (yr * dg) as f32;
+            if has_fx {
+                for k in 0..n {
+                    let yl = ml[k] * pl32; let yr = mr[k] * pr32;
+                    ml[k] = yl; mr[k] = yr;
+                    s.bus_l[at + k] = crate::fmadd32(yl, dg, s.bus_l[at + k]);
+                    s.bus_r[at + k] = crate::fmadd32(yr, dg, s.bus_r[at + k]);
+                }
+            } else {
+                let (gl, gr) = (pl32 * dg, pr32 * dg);
+                for k in 0..n {
+                    s.bus_l[at + k] = crate::fmadd32(ml[k], gl, s.bus_l[at + k]);
+                    s.bus_r[at + k] = crate::fmadd32(mr[k], gr, s.bus_r[at + k]);
+                }
             }
         } else {
             for k in 0..n {
-                let (mut xl, mut xr) = (ml[k], mr[k]);
+                let (mut xl, mut xr) = (ml[k] as f64, mr[k] as f64);
                 if dc < 1. { dl = crate::fmadd(xl - dl, dc, dl); dr = crate::fmadd(xr - dr, dc, dr); xl = dl; xr = dr; }
                 let mut g = 1.;
                 if kill != 0. { kill = (kill - kstep).max(0.); g = kill; }
-                let (yl, yr) = (xl * pl * g, xr * pr * g);
+                let (yl, yr) = ((xl * pl * g) as f32, (xr * pr * g) as f32);
                 ml[k] = yl; mr[k] = yr;
-                s.bus_l[at + k] += (yl * dg) as f32; s.bus_r[at + k] += (yr * dg) as f32;
+                s.bus_l[at + k] = crate::fmadd32(yl, dg, s.bus_l[at + k]);
+                s.bus_r[at + k] = crate::fmadd32(yr, dg, s.bus_r[at + k]);
             }
         }
         // in a field: the dry part to the patch's bus, and the whole of it to each field's slot by its send
         if has_fx {
             for f in 0..FIELD_SLOTS {
-                let a = v.sends.amt[f] as f64;
+                let a = v.sends.amt[f];
                 if a == 0. { continue; }
                 let (al, ar) = aux.take(f);
-                for k in 0..n { al[at + k] += (ml[k] * a) as f32; ar[at + k] += (mr[k] * a) as f32; }
+                for k in 0..n {
+                    al[at + k] = crate::fmadd32(ml[k], a, al[at + k]);
+                    ar[at + k] = crate::fmadd32(mr[k], a, ar[at + k]);
+                }
             }
         }
         v.dl = dl; v.dr = dr;
@@ -811,7 +826,7 @@ fn osc_warped(
                 if wm >= 7 { y = warp_y(wm, y, q, warp, m); }
                 if wm2 >= 7 { y = warp_y(wm2, y, q, w2, m); }
             }
-            ol[s] += y * wl; if !mono { or[s] += y * gr_; }
+            ol[s] += (y * wl) as f32; if !mono { or[s] += (y * gr_) as f32; }
             ph += inc; if ph >= 1. { ph -= 1.; }
             mp += minc; if mp >= 1. { mp -= 1.; }
         }
@@ -882,7 +897,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     }
     // the filter: cutoff from the knob, the key and the filter envelope (±6 octaves), set once per slice; a low-pass
     // left wide open (above 18 kHz, little resonance) is skipped
-    let (mut a1, mut a2, mut a3, mut k) = (0., 0., 0., 0.);
+    let (mut a1, mut a2, mut a3, mut k) = (0f32, 0f32, 0f32, 0f32);
     if ft != 0 {
         let res = vals[b + O_RES];
         let cut_exp = vals[b + O_KEY] * (midi - 60.) * (1. / 12.) + vals[b + O_FAMT] * 6. * fenv;
@@ -895,7 +910,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
                 let g = crate::fast_tan_turns(0.5 * cut * inv_fs);
                 let fk = 2. - 1.96 * res;
                 let fa1 = 1. / (1. + g * (g + fk)); let fa2 = g * fa1; let fa3 = g * fa2;
-                o.flt_a1 = fa1; o.flt_a2 = fa2; o.flt_a3 = fa3; o.flt_k = fk;
+                o.flt_a1 = fa1 as f32; o.flt_a2 = fa2 as f32; o.flt_a3 = fa3 as f32; o.flt_k = fk as f32;
             }
             a1 = o.flt_a1; a2 = o.flt_a2; a3 = o.flt_a3; k = o.flt_k;
         }
@@ -920,7 +935,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
                 let x = ph * wnf; let xi = x as usize; let xf = x - xi as f64;
                 let a = ta[xi] as f64 + (ta[xi + 1] - ta[xi]) as f64 * xf;
                 let y = a + (tb[xi] as f64 + (tb[xi + 1] - tb[xi]) as f64 * xf - a) * ff;
-                ol[s] += y * wl; if !mono { or[s] += y * gr_; }
+                ol[s] += (y * wl) as f32; if !mono { or[s] += (y * gr_) as f32; }
                 ph += inc; if ph >= 1. { ph -= 1.; }
             }
             o.ph[j] = ph;
@@ -935,74 +950,190 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     // slice in closed form and ramped linearly across it
     let e0 = o.env.lv;
     let e1 = env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs);
-    let de = (e1 - e0) / n as f64;
-    if !has_drive && ft == 0 {
-        if de == 0. {
+    let e0f = e0 as f32;
+    let def = ((e1 - e0) / n as f64) as f32;
+    let (mgl32, mgr32) = (mgl as f32, mgr as f32);
+    if has_drive {
+        let (ol, or) = (&mut sc.ol, &mut sc.or);
+        if mono {
+            for s in 0..n { ol[s] = (crate::fast_tanh(ol[s] as f64 * drive) * dn) as f32; }
+        } else {
+            for s in 0..n {
+                ol[s] = (crate::fast_tanh(ol[s] as f64 * drive) * dn) as f32;
+                or[s] = (crate::fast_tanh(or[s] as f64 * drive) * dn) as f32;
+            }
+        }
+    }
+    if ft == 0 {
+        if def == 0. {
             if mono {
-                let (gl, gr) = (mgl * e0, mgr * e0);
+                let (gl, gr) = (mgl32 * e0f, mgr32 * e0f);
                 for s in 0..n {
-                    sc.mix_l[s] = crate::fmadd(sc.ol[s], gl, sc.mix_l[s]);
-                    sc.mix_r[s] = crate::fmadd(sc.ol[s], gr, sc.mix_r[s]);
+                    sc.mix_l[s] = crate::fmadd32(sc.ol[s], gl, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd32(sc.ol[s], gr, sc.mix_r[s]);
                 }
-            } else if e0 == 1. {
+            } else if e0f == 1. {
                 for s in 0..n { sc.mix_l[s] += sc.ol[s]; sc.mix_r[s] += sc.or[s]; }
             } else {
                 for s in 0..n {
-                    sc.mix_l[s] = crate::fmadd(sc.ol[s], e0, sc.mix_l[s]);
-                    sc.mix_r[s] = crate::fmadd(sc.or[s], e0, sc.mix_r[s]);
+                    sc.mix_l[s] = crate::fmadd32(sc.ol[s], e0f, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd32(sc.or[s], e0f, sc.mix_r[s]);
                 }
             }
         } else if mono {
-            let mut e = e0;
+            let mut e = e0f;
             for s in 0..n {
-                e += de;
+                e += def;
                 let xe = sc.ol[s] * e;
-                sc.mix_l[s] = crate::fmadd(xe, mgl, sc.mix_l[s]);
-                sc.mix_r[s] = crate::fmadd(xe, mgr, sc.mix_r[s]);
+                sc.mix_l[s] = crate::fmadd32(xe, mgl32, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr32, sc.mix_r[s]);
             }
         } else {
-            let mut e = e0;
+            let mut e = e0f;
             for s in 0..n {
-                e += de;
-                sc.mix_l[s] = crate::fmadd(sc.ol[s], e, sc.mix_l[s]);
-                sc.mix_r[s] = crate::fmadd(sc.or[s], e, sc.mix_r[s]);
+                e += def;
+                sc.mix_l[s] = crate::fmadd32(sc.ol[s], e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(sc.or[s], e, sc.mix_r[s]);
             }
         }
         return true;
     }
-    let chans = if mono { 1 } else { 2 };
     let z = &mut o.z;
-    let (ol, or) = (&mut sc.ol, &mut sc.or);
-    let mut e = e0;
-    for s in 0..n {
-        e += de;
-        for c in 0..chans {
-            let mut x = if c == 1 { or[s] } else { ol[s] };
-            if has_drive { x = crate::fast_tanh(x * drive) * dn; }
-            if ft != 0 {
-                let zb = c * 4;
-                let mut v3 = x - z[zb + 1];
-                let v1 = crate::fmadd(a1, z[zb], a2 * v3);
-                let v2 = crate::fmadd(a2, z[zb], crate::fmadd(a3, v3, z[zb + 1]));
-                z[zb] = 2. * v1 - z[zb]; z[zb + 1] = 2. * v2 - z[zb + 1];
-                let (lp, bp, hp) = (v2, v1, x - crate::fmadd(k, v1, v2));
-                if ft == 2 || ft == 4 {
-                    let x2 = if ft == 2 { lp } else { hp };
-                    v3 = x2 - z[zb + 3];
-                    let u1 = crate::fmadd(a1, z[zb + 2], a2 * v3);
-                    let u2 = crate::fmadd(a2, z[zb + 2], crate::fmadd(a3, v3, z[zb + 3]));
-                    z[zb + 2] = 2. * u1 - z[zb + 2]; z[zb + 3] = 2. * u2 - z[zb + 3];
-                    x = if ft == 2 { u2 } else { x2 - crate::fmadd(k, u1, u2) };
-                } else {
-                    x = match ft { 1 => lp, 3 => hp, 5 => bp * k, 6 => lp + hp, _ => lp - hp };
-                }
+    if ft == 1 {
+        if mono {
+            let (mut z0, mut z1) = (z[0], z[1]);
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0);
+                z1 = crate::fmadd32(2., v2, -z1);
+                let xe = v2 * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl32, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr32, sc.mix_r[s]);
             }
-            if c == 1 { or[s] = x * e; } else { ol[s] = x * e; }
+            z[0] = z0; z[1] = z1;
+        } else {
+            let (mut z0l, mut z1l, mut z0r, mut z1r) = (z[0], z[1], z[4], z[5]);
+            let mut e = e0f;
+            for s in 0..n {
+                e += def;
+                let xl = sc.ol[s]; let xr = sc.or[s];
+                let v3l = xl - z1l; let v3r = xr - z1r;
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                sc.mix_l[s] = crate::fmadd32(v2l, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(v2r, e, sc.mix_r[s]);
+            }
+            z[0] = z0l; z[1] = z1l; z[4] = z0r; z[5] = z1r;
         }
+    } else {
+        svf_other(z, sc, n, ft, mono, a1, a2, a3, k, e0f, def, mgl32, mgr32);
     }
-    if mono { for s in 0..n { sc.mix_l[s] = crate::fmadd(sc.ol[s], mgl, sc.mix_l[s]); sc.mix_r[s] = crate::fmadd(sc.ol[s], mgr, sc.mix_r[s]); } }
-    else { for s in 0..n { sc.mix_l[s] += sc.ol[s]; sc.mix_r[s] += sc.or[s]; } }
     true
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn svf_other(
+    z: &mut [f32; 8], sc: &mut Scratch, n: usize, ft: u8, mono: bool,
+    a1: f32, a2: f32, a3: f32, k: f32, e0: f32, de: f32, mgl: f32, mgr: f32,
+) {
+    if mono {
+        let (mut z0, mut z1) = (z[0], z[1]);
+        let mut e = e0;
+        if ft == 2 || ft == 4 {
+            let (mut z2, mut z3) = (z[2], z[3]);
+            let lp_mode = ft == 2;
+            for s in 0..n {
+                e += de;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0); z1 = crate::fmadd32(2., v2, -z1);
+                let x2 = if lp_mode { v2 } else { x - crate::fmadd32(k, v1, v2) };
+                let u3 = x2 - z3;
+                let u1 = crate::fmadd32(a1, z2, a2 * u3);
+                let u2 = crate::fmadd32(a2, z2, crate::fmadd32(a3, u3, z3));
+                z2 = crate::fmadd32(2., u1, -z2); z3 = crate::fmadd32(2., u2, -z3);
+                let y = if lp_mode { u2 } else { x2 - crate::fmadd32(k, u1, u2) };
+                let xe = y * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr, sc.mix_r[s]);
+            }
+            z[2] = z2; z[3] = z3;
+        } else {
+            for s in 0..n {
+                e += de;
+                let x = sc.ol[s];
+                let v3 = x - z1;
+                let v1 = crate::fmadd32(a1, z0, a2 * v3);
+                let v2 = crate::fmadd32(a2, z0, crate::fmadd32(a3, v3, z1));
+                z0 = crate::fmadd32(2., v1, -z0); z1 = crate::fmadd32(2., v2, -z1);
+                let hp = x - crate::fmadd32(k, v1, v2);
+                let y = match ft { 3 => hp, 5 => v1 * k, 6 => v2 + hp, _ => v2 - hp };
+                let xe = y * e;
+                sc.mix_l[s] = crate::fmadd32(xe, mgl, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(xe, mgr, sc.mix_r[s]);
+            }
+        }
+        z[0] = z0; z[1] = z1;
+    } else {
+        let (mut z0l, mut z1l, mut z0r, mut z1r) = (z[0], z[1], z[4], z[5]);
+        let mut e = e0;
+        if ft == 2 || ft == 4 {
+            let (mut z2l, mut z3l, mut z2r, mut z3r) = (z[2], z[3], z[6], z[7]);
+            let lp_mode = ft == 2;
+            for s in 0..n {
+                e += de;
+                let (xl, xr) = (sc.ol[s], sc.or[s]);
+                let (v3l, v3r) = (xl - z1l, xr - z1r);
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                let (x2l, x2r) = if lp_mode { (v2l, v2r) } else { (xl - crate::fmadd32(k, v1l, v2l), xr - crate::fmadd32(k, v1r, v2r)) };
+                let (u3l, u3r) = (x2l - z3l, x2r - z3r);
+                let u1l = crate::fmadd32(a1, z2l, a2 * u3l);
+                let u1r = crate::fmadd32(a1, z2r, a2 * u3r);
+                let u2l = crate::fmadd32(a2, z2l, crate::fmadd32(a3, u3l, z3l));
+                let u2r = crate::fmadd32(a2, z2r, crate::fmadd32(a3, u3r, z3r));
+                z2l = crate::fmadd32(2., u1l, -z2l); z3l = crate::fmadd32(2., u2l, -z3l);
+                z2r = crate::fmadd32(2., u1r, -z2r); z3r = crate::fmadd32(2., u2r, -z3r);
+                let (yl, yr) = if lp_mode { (u2l, u2r) } else { (x2l - crate::fmadd32(k, u1l, u2l), x2r - crate::fmadd32(k, u1r, u2r)) };
+                sc.mix_l[s] = crate::fmadd32(yl, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(yr, e, sc.mix_r[s]);
+            }
+            z[2] = z2l; z[3] = z3l; z[6] = z2r; z[7] = z3r;
+        } else {
+            for s in 0..n {
+                e += de;
+                let (xl, xr) = (sc.ol[s], sc.or[s]);
+                let (v3l, v3r) = (xl - z1l, xr - z1r);
+                let v1l = crate::fmadd32(a1, z0l, a2 * v3l);
+                let v1r = crate::fmadd32(a1, z0r, a2 * v3r);
+                let v2l = crate::fmadd32(a2, z0l, crate::fmadd32(a3, v3l, z1l));
+                let v2r = crate::fmadd32(a2, z0r, crate::fmadd32(a3, v3r, z1r));
+                z0l = crate::fmadd32(2., v1l, -z0l); z1l = crate::fmadd32(2., v2l, -z1l);
+                z0r = crate::fmadd32(2., v1r, -z0r); z1r = crate::fmadd32(2., v2r, -z1r);
+                let (hpl, hpr) = (xl - crate::fmadd32(k, v1l, v2l), xr - crate::fmadd32(k, v1r, v2r));
+                let (yl, yr) = match ft { 3 => (hpl, hpr), 5 => (v1l * k, v1r * k), 6 => (v2l + hpl, v2r + hpr), _ => (v2l - hpl, v2r - hpr) };
+                sc.mix_l[s] = crate::fmadd32(yl, e, sc.mix_l[s]);
+                sc.mix_r[s] = crate::fmadd32(yr, e, sc.mix_r[s]);
+            }
+        }
+        z[0] = z0l; z[1] = z1l; z[4] = z0r; z[5] = z1r;
+    }
 }
 
 /* the FX rack: run in the patch's order on its summed voices */
@@ -1249,6 +1380,52 @@ fn fx_phaser(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64)
             st.pz[c] = y;
             let o = crate::fmadd(y, mix, x * dry) as f32;
             if c == 1 { r[s] = o } else { l[s] = o }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verb::V_WET;
+    use crate::{Cmd, Engine, SpaceParams};
+
+    #[test]
+    fn svf_f32_stable_at_high_res_and_extreme_cutoffs() {
+        let fs = 48_000.0f32;
+        for ft in 1..=7u8 {
+            for &cut in &[20.0f64, 150.0, 2000.0, 12_000.0, 21_600.0] {
+                let mut p = WavePatch::preset("init").unwrap();
+                p.osc[0].filter = ft;
+                p.set("osc1.pos", 0.667);
+                p.set("osc1.uni", 3.0);
+                p.set("osc1.cut", cut);
+                p.set("osc1.res", 1.0);
+                p.set("osc1.famt", if cut < 1000.0 { 0.8 } else { -0.8 });
+                p.set("osc1.fa", 0.01);
+                p.set("osc1.fd", 0.4);
+                p.set("osc1.fs", 0.1);
+                let mut e = Engine::new(fs);
+                e.set_raw(true);
+                let mut sp = SpaceParams::default();
+                sp.verb.0[V_WET] = 0.0;
+                e.command(Cmd::Space(sp));
+                e.command(Cmd::Patch { part: 1, patch: Arc::new(CompiledPatch::new(&p)) });
+                e.command(Cmd::Note {
+                    at: 0, part: 1, key: 1, midi: 48.0, amp: 0.8, vel: 1.0, pan: 0.0,
+                    hold: 1.0, dark: 0.0, sends: Sends::default(),
+                });
+                let (mut l, mut r) = ([0f32; BLOCK], [0f32; BLOCK]);
+                let mut peak = 0f32;
+                for _ in 0..750 {
+                    e.process(&mut l, &mut r);
+                    for &x in l.iter().chain(r.iter()) {
+                        assert!(x.is_finite(), "SVF ft={ft} cut={cut} res=1.0 produced non-finite {x}");
+                        peak = peak.max(x.abs());
+                    }
+                }
+                assert!(peak < 64.0, "SVF ft={ft} cut={cut} res=1.0 blew up: peak={peak}");
+            }
         }
     }
 }
