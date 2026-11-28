@@ -383,7 +383,12 @@ fn warp_q(mode: u8, q: f64, w: f64, m: f64) -> f64 {
     if w == 0. { return q; }
     let a = w.abs();
     match mode {
-        1 => if w > 0. { q.powf(1. + 3. * w) } else { 1. - (1. - q).powf(1. - 3. * w) },
+        1 => if w > 0. {
+            if q <= 0. { 0. } else { crate::fast_exp2((1. + 3. * w) * crate::fast_log2(q)) }
+        } else {
+            let u = 1. - q;
+            if u <= 0. { 1. } else { 1. - crate::fast_exp2((1. - 3. * w) * crate::fast_log2(u)) }
+        },
         2 => wrap_pos1(q * (1. + a * 7.)),
         3 => { let d = 1. - 0.95 * a; if q < d { q / d } else { -1. } }
         4 => { let d = 0.5 + 0.45 * w; if q < d { q * 0.5 / d } else { 0.5 + (q - d) * 0.5 / (1. - d) } }
@@ -932,6 +937,280 @@ fn osc_warped(
     o.mph = mp;
 }
 
+/// Vectorized 4-sample wavetable read & bilinear interpolation (same tables, same linear interp math).
+/// Uses 32-bit fixed-point phase within a slice (top 11 bits = 0..2047 index, bottom 21 bits = frac)
+/// while keeping long-term phase in f64 across slices.
+#[inline(always)]
+fn wt_read4_dual_acc<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE], s: usize,
+    p0: u32, p1: u32, p2: u32, p3: u32,
+    ff: f32, wl: f32, wr: f32,
+) {
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let i0 = (p0 >> 21) as usize;
+    let i1 = (p1 >> 21) as usize;
+    let i2 = (p2 >> 21) as usize;
+    let i3 = (p3 >> 21) as usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let pv = vld1q_u32([p0, p1, p2, p3].as_ptr());
+        let frac_u = vandq_u32(pv, vdupq_n_u32(0x1F_FFFF));
+        let xf = vmulq_n_f32(vcvtq_f32_u32(frac_u), INV_FRAC21);
+        let ap = ta.as_ptr();
+        let bp = tb.as_ptr();
+        let ap01 = vcombine_f32(vld1_f32(ap.add(i0)), vld1_f32(ap.add(i1)));
+        let ap23 = vcombine_f32(vld1_f32(ap.add(i2)), vld1_f32(ap.add(i3)));
+        let a0 = vuzp1q_f32(ap01, ap23);
+        let a1 = vuzp2q_f32(ap01, ap23);
+        let a = vfmaq_f32(a0, vsubq_f32(a1, a0), xf);
+        let bp01 = vcombine_f32(vld1_f32(bp.add(i0)), vld1_f32(bp.add(i1)));
+        let bp23 = vcombine_f32(vld1_f32(bp.add(i2)), vld1_f32(bp.add(i3)));
+        let b0 = vuzp1q_f32(bp01, bp23);
+        let b1 = vuzp2q_f32(bp01, bp23);
+        let b = vfmaq_f32(b0, vsubq_f32(b1, b0), xf);
+        let y = vfmaq_n_f32(a, vsubq_f32(b, a), ff);
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            vst1q_f32(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            if FIRST {
+                vst1q_f32(olp, vmulq_n_f32(y, wl));
+                vst1q_f32(orp, vmulq_n_f32(y, wr));
+            } else {
+                vst1q_f32(olp, vfmaq_n_f32(vld1q_f32(olp), y, wl));
+                vst1q_f32(orp, vfmaq_n_f32(vld1q_f32(orp), y, wr));
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let pv = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        let frac_i = _mm_and_si128(pv, _mm_set1_epi32(0x1F_FFFF));
+        let xf = _mm_mul_ps(_mm_cvtepi32_ps(frac_i), _mm_set1_ps(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let bp = tb.as_ptr();
+        let ap0 = _mm_castpd_ps(_mm_load_sd(ap.add(i0) as *const f64));
+        let ap1 = _mm_castpd_ps(_mm_load_sd(ap.add(i1) as *const f64));
+        let ap2 = _mm_castpd_ps(_mm_load_sd(ap.add(i2) as *const f64));
+        let ap3 = _mm_castpd_ps(_mm_load_sd(ap.add(i3) as *const f64));
+        let ap01 = _mm_movelh_ps(ap0, ap1);
+        let ap23 = _mm_movelh_ps(ap2, ap3);
+        let a0 = _mm_shuffle_ps(ap01, ap23, 0x88);
+        let a1 = _mm_shuffle_ps(ap01, ap23, 0xDD);
+        let a = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(a1, a0), xf));
+        let bp0 = _mm_castpd_ps(_mm_load_sd(bp.add(i0) as *const f64));
+        let bp1 = _mm_castpd_ps(_mm_load_sd(bp.add(i1) as *const f64));
+        let bp2 = _mm_castpd_ps(_mm_load_sd(bp.add(i2) as *const f64));
+        let bp3 = _mm_castpd_ps(_mm_load_sd(bp.add(i3) as *const f64));
+        let bp01 = _mm_movelh_ps(bp0, bp1);
+        let bp23 = _mm_movelh_ps(bp2, bp3);
+        let b0 = _mm_shuffle_ps(bp01, bp23, 0x88);
+        let b1 = _mm_shuffle_ps(bp01, bp23, 0xDD);
+        let b = _mm_add_ps(b0, _mm_mul_ps(_mm_sub_ps(b1, b0), xf));
+        let y = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(ff)));
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            _mm_storeu_ps(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            let wlv = _mm_set1_ps(wl);
+            let wrv = _mm_set1_ps(wr);
+            if FIRST {
+                _mm_storeu_ps(olp, _mm_mul_ps(y, wlv));
+                _mm_storeu_ps(orp, _mm_mul_ps(y, wrv));
+            } else {
+                _mm_storeu_ps(olp, _mm_add_ps(_mm_loadu_ps(olp), _mm_mul_ps(y, wlv)));
+                _mm_storeu_ps(orp, _mm_add_ps(_mm_loadu_ps(orp), _mm_mul_ps(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let xf = [
+            ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p1 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p2 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p3 & 0x1F_FFFF) as f32) * INV_FRAC21,
+        ];
+        let idx = [i0, i1, i2, i3];
+        for k in 0..4 {
+            let ii = idx[k];
+            let a = crate::fmadd32(ta[ii + 1] - ta[ii], xf[k], ta[ii]);
+            let b = crate::fmadd32(tb[ii + 1] - tb[ii], xf[k], tb[ii]);
+            let y = crate::fmadd32(b - a, ff, a);
+            if MONO { ol[s + k] = y; }
+            else if FIRST { ol[s + k] = y * wl; or[s + k] = y * wr; }
+            else { ol[s + k] = crate::fmadd32(y, wl, ol[s + k]); or[s + k] = crate::fmadd32(y, wr, or[s + k]); }
+        }
+    }
+}
+
+#[inline(always)]
+fn wt_read4_single_acc<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE], s: usize,
+    p0: u32, p1: u32, p2: u32, p3: u32,
+    wl: f32, wr: f32,
+) {
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let i0 = (p0 >> 21) as usize;
+    let i1 = (p1 >> 21) as usize;
+    let i2 = (p2 >> 21) as usize;
+    let i3 = (p3 >> 21) as usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let pv = vld1q_u32([p0, p1, p2, p3].as_ptr());
+        let frac_u = vandq_u32(pv, vdupq_n_u32(0x1F_FFFF));
+        let xf = vmulq_n_f32(vcvtq_f32_u32(frac_u), INV_FRAC21);
+        let ap = ta.as_ptr();
+        let ap01 = vcombine_f32(vld1_f32(ap.add(i0)), vld1_f32(ap.add(i1)));
+        let ap23 = vcombine_f32(vld1_f32(ap.add(i2)), vld1_f32(ap.add(i3)));
+        let a0 = vuzp1q_f32(ap01, ap23);
+        let a1 = vuzp2q_f32(ap01, ap23);
+        let y = vfmaq_f32(a0, vsubq_f32(a1, a0), xf);
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            vst1q_f32(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            if FIRST {
+                vst1q_f32(olp, vmulq_n_f32(y, wl));
+                vst1q_f32(orp, vmulq_n_f32(y, wr));
+            } else {
+                vst1q_f32(olp, vfmaq_n_f32(vld1q_f32(olp), y, wl));
+                vst1q_f32(orp, vfmaq_n_f32(vld1q_f32(orp), y, wr));
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        let pv = _mm_set_epi32(p3 as i32, p2 as i32, p1 as i32, p0 as i32);
+        let frac_i = _mm_and_si128(pv, _mm_set1_epi32(0x1F_FFFF));
+        let xf = _mm_mul_ps(_mm_cvtepi32_ps(frac_i), _mm_set1_ps(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let ap0 = _mm_castpd_ps(_mm_load_sd(ap.add(i0) as *const f64));
+        let ap1 = _mm_castpd_ps(_mm_load_sd(ap.add(i1) as *const f64));
+        let ap2 = _mm_castpd_ps(_mm_load_sd(ap.add(i2) as *const f64));
+        let ap3 = _mm_castpd_ps(_mm_load_sd(ap.add(i3) as *const f64));
+        let ap01 = _mm_movelh_ps(ap0, ap1);
+        let ap23 = _mm_movelh_ps(ap2, ap3);
+        let a0 = _mm_shuffle_ps(ap01, ap23, 0x88);
+        let a1 = _mm_shuffle_ps(ap01, ap23, 0xDD);
+        let y = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(a1, a0), xf));
+        let olp = ol.as_mut_ptr().add(s);
+        if MONO {
+            _mm_storeu_ps(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s);
+            let wlv = _mm_set1_ps(wl);
+            let wrv = _mm_set1_ps(wr);
+            if FIRST {
+                _mm_storeu_ps(olp, _mm_mul_ps(y, wlv));
+                _mm_storeu_ps(orp, _mm_mul_ps(y, wrv));
+            } else {
+                _mm_storeu_ps(olp, _mm_add_ps(_mm_loadu_ps(olp), _mm_mul_ps(y, wlv)));
+                _mm_storeu_ps(orp, _mm_add_ps(_mm_loadu_ps(orp), _mm_mul_ps(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let xf = [
+            ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p1 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p2 & 0x1F_FFFF) as f32) * INV_FRAC21,
+            ((p3 & 0x1F_FFFF) as f32) * INV_FRAC21,
+        ];
+        let idx = [i0, i1, i2, i3];
+        for k in 0..4 {
+            let ii = idx[k];
+            let y = crate::fmadd32(ta[ii + 1] - ta[ii], xf[k], ta[ii]);
+            if MONO { ol[s + k] = y; }
+            else if FIRST { ol[s + k] = y * wl; or[s + k] = y * wr; }
+            else { ol[s + k] = crate::fmadd32(y, wl, ol[s + k]); or[s + k] = crate::fmadd32(y, wr, or[s + k]); }
+        }
+    }
+}
+
+#[inline(always)]
+fn osc_stream<const FIRST: bool, const MONO: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE],
+    ff: f32, ph_slot: &mut f64, inc: f64, wl: f32, wr: f32, n: usize,
+) {
+    const TURN32: f64 = 4_294_967_296.0;
+    const INV_FRAC21: f32 = 1.0 / 2_097_152.0;
+    let ph0 = wrap_pos1(*ph_slot);
+    *ph_slot = wrap_pos1(ph0 + inc * n as f64);
+    let mut p = (ph0 * TURN32) as u32;
+    let dp = (inc * TURN32 + 0.5) as u64 as u32;
+    let chunks = n & !3;
+    let mut s = 0;
+    if ff == 0.0 {
+        while s < chunks {
+            let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+            p = p3.wrapping_add(dp);
+            wt_read4_single_acc::<FIRST, MONO>(ta, ol, or, s, p0, p1, p2, p3, wl, wr);
+            s += 4;
+        }
+        while s < n {
+            let i = (p >> 21) as usize;
+            let xf = ((p & 0x1F_FFFF) as f32) * INV_FRAC21;
+            let y = crate::fmadd32(ta[i + 1] - ta[i], xf, ta[i]);
+            if MONO { ol[s] = y; }
+            else if FIRST { ol[s] = y * wl; or[s] = y * wr; }
+            else { ol[s] = crate::fmadd32(y, wl, ol[s]); or[s] = crate::fmadd32(y, wr, or[s]); }
+            p = p.wrapping_add(dp);
+            s += 1;
+        }
+    } else {
+        while s < chunks {
+            let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+            p = p3.wrapping_add(dp);
+            wt_read4_dual_acc::<FIRST, MONO>(ta, tb, ol, or, s, p0, p1, p2, p3, ff, wl, wr);
+            s += 4;
+        }
+        while s < n {
+            let i = (p >> 21) as usize;
+            let xf = ((p & 0x1F_FFFF) as f32) * INV_FRAC21;
+            let a = crate::fmadd32(ta[i + 1] - ta[i], xf, ta[i]);
+            let b = crate::fmadd32(tb[i + 1] - tb[i], xf, tb[i]);
+            let y = crate::fmadd32(b - a, ff, a);
+            if MONO { ol[s] = y; }
+            else if FIRST { ol[s] = y * wl; or[s] = y * wr; }
+            else { ol[s] = crate::fmadd32(y, wl, ol[s]); or[s] = crate::fmadd32(y, wr, or[s]); }
+            p = p.wrapping_add(dp);
+            s += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn osc_plain(
+    o: &mut OscState, sc: &mut Scratch, ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ff: f32, nu: usize, mono: bool, f: f64, inv_fs: f64, n: usize,
+) {
+    let f_inv = f * inv_fs;
+    if mono {
+        osc_stream::<true, true>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], 1., 0., n);
+        return;
+    }
+    osc_stream::<true, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], o.uni_gl[0] as f32, o.uni_gr[0] as f32, n);
+    for j in 1..nu {
+        osc_stream::<false, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[j], f_inv * o.uni_det[j], o.uni_gl[j] as f32, o.uni_gr[j] as f32, n);
+    }
+}
+
 /// One oscillator of one voice for one slice, into the voice's mix; false once its envelope has finished.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1018,26 +1297,13 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     // one voice of unison is mono: read, drive and filter one channel, pan at the end
     let mono = nu == 1;
     let plain = (wm == 0 || wm == 1 && warp == 0.) && (wm2 == 0 || wm2 == 1 && w2 == 0.);
-    sc.ol[..n].fill(0.); if !mono { sc.or[..n].fill(0.); }
     let (mgl, mgr) = (o.uni_gl[0], o.uni_gr[0]);
     if plain {
-        let (ol, or) = (&mut sc.ol, &mut sc.or);
-        let wnf = WN as f64;
-        for j in 0..nu {
-            let inc = f * o.uni_det[j] * inv_fs;
-            let wl = if mono { 1. } else { o.uni_gl[j] };
-            let gr_ = o.uni_gr[j];
-            let mut ph = o.ph[j];
-            for s in 0..n {
-                let x = ph * wnf; let xi = x as usize; let xf = x - xi as f64;
-                let a = ta[xi] as f64 + (ta[xi + 1] - ta[xi]) as f64 * xf;
-                let y = a + (tb[xi] as f64 + (tb[xi + 1] - tb[xi]) as f64 * xf - a) * ff;
-                ol[s] += (y * wl) as f32; if !mono { or[s] += (y * gr_) as f32; }
-                ph += inc; if ph >= 1. { ph -= 1.; }
-            }
-            o.ph[j] = ph;
-        }
+        let ta_arr: &[f32; WN + 1] = ta.try_into().unwrap();
+        let tb_arr: &[f32; WN + 1] = tb.try_into().unwrap();
+        osc_plain(o, sc, ta_arr, tb_arr, if f0 == f1 { 0. } else { ff as f32 }, nu, mono, f, inv_fs, n);
     } else {
+        sc.ol[..n].fill(0.); if !mono { sc.or[..n].fill(0.); }
         let src = if i > 0 { 0 } else { OSC_N };
         let needs_m = |m: u8| m >= 6 && m != 7 && m != 8;
         let minc = if needs_m(wm) || needs_m(wm2) { hz(midi + 12. * vals[src + O_OCT] + vals[src + O_SEMI] + vals[src + O_FINE] * 0.01) * inv_fs } else { 0. };
