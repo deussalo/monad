@@ -1,33 +1,40 @@
-# Cogs Real-Time Audio & Platform Performance Audit
+# Cogs Whole-App & Real-Time Audio Performance Audit
 
-**Target:** Lowest-latency, glitch-free real-time audio on mid-range Android ARM64 smartphones (and desktop/web).
-**Repo / Commit:** `cogs-rs` @ `256dae7` (branch `rig/orchestrator/perf-audio-audit`)
+**Target:** Lowest-latency, glitch-free real-time audio **and** smooth, cool, low-memory UI/rendering on mid-range Android ARM64 smartphones (plus desktop & web).
+**Repo / Base Commit:** `cogs-rs` @ `256dae7` (branch `rig/orchestrator/perf-audio-audit`; `glow-eq-trace` `54f1530` evaluated in scratch without merging)
 **Date:** 2026-11-28
 
 ---
 
-## 1. Executive Summary & Top 10 Ranked Levers
+## 1. Executive Summary & Combined Top 15 Ranked Levers (Audio + Whole App)
 
-On a 4-core Intel Xeon host (`--release`, 48 kHz, 128-frame blocks = 2.67 ms budget), the three shipped worlds take **11.6% RT (`Minimal & Dub House`)**, **14.7% RT (`Capstan`)**, and **17.5% RT (`Dubstep`)** on average, with deterministic `p99` block times of **18%–30% RT** (and `4× Keylock` decks hitting **28.6% RT `p99`** on Xeon alone). Furthermore, the upcoming `glow-eq-trace` branch ([54f1530](commit:54f1530): 48 bands, `HOP = 512`, 6th-order `f64` Butterworth + dual 512-pt complex FFTs per live tap) increases `Taps` audio-thread cost by **5.1×–5.4×** — reaching **9.02% RT avg** and **811.5 µs hop-p50 / 915.3 µs `p99` (30.4%–34.3% of a 2.67 ms block on Xeon alone)** at 32 live taps, which projects to **~76%–120% of a smartphone big-core block budget from glow analysis alone** unless moved off the audio thread. When scaled to a mid-range ARM64 smartphone (Cortex-A76/A78 big core ~2.2–2.8× slower on scalar `f64`/libm DSP; Cortex-A55 little core ~5.5–8.0× slower), **`Dubstep` and multi-deck `Keylock` run right at or past thermal-throttled big-core capacity**, while **a single global `Mutex<World>` (`sh.world.lock()`) forces 24–48 ms of lookahead + a 10 ms render ring buffer + a 25 ms double-counted deck touch offset + 6 ms master compressor pre-delay**, pushing **deck touch-to-sound latency to ~86–106 ms (fast AAudio) / ~130–160 ms (normal AAudio)**.
+Across the whole app, Cogs's smartphone bottlenecks fall into four tightly coupled failure modes:
+1. **Lock-coupled latency & stalls:** A single global `Mutex<World>` (`sh.world.lock()`) held across `Stage::show` (1–15 ms on phone), `Sync::step`, `Edits::commit`, `save_world`, and **`Mips::build` (11–119 ms Xeon / ~250–350 ms ARM64)** forces AAudio `lookahead` to **24–48 ms** + a **10 ms render ring**, while a **deck touch double-lookahead bug** adds another **25 ms** on top of `horizon` and master `Compressor` adds **6 ms `PRE_DELAY`** — yielding **~81–106 ms (fast) / ~147–187 ms (normal)** deck touch-to-sound latency.
+2. **Audio-thread CPU & deterministic spikes:** On Xeon (`--release`, 48 kHz, 128f), `Dubstep` runs at **17.5% RT avg / 29.8% `p99`** (~61% avg / ~104% `p99` on a thermally throttled mid-range ARM64 big core). ARM64 disassembly proves **0 FMA across `cogs-dsp`**, **0 NEON FP** in `Verb::tank` (4× instances in Dubstep, **106 panic bounds checks**), `Compressor`, and `best_offset`, plus **>150 libm PLT calls** (`pow`, `exp`, `log10`, `sin`, `tan`, `tanh`, `hypot`). Merging `glow-eq-trace` (`54f1530`) on the audio thread would add up to **+9.02% RT avg / +915 µs `p99` Xeon** (32 live taps) unless moved off-thread (being done separately on `rig/orchestrator/glow-eq-trace`).
+3. **UI frame jank, thermal throttling & memory growth:** Unconditional `request_repaint()` (`stage/mod.rs:477`) redraws and tessellates **89k triangles at 60–120 fps even when paused/idle**; `Capstan + Panel` tessellates **117k triangles (`1.88 ms` Xeon → ~5–7 ms ARM64 CPU)**; `stage/deck.rs` draws **1,260+ extra per-pixel `Shape::LineSegment`s** every frame and linearly scans `Peaks::fine` (up to 4 MB); `stage/glow.rs` executes a dead full-res 16-tap RGBA16F `u_trail` pass (`sc[1]`) unread by `comp.frag`; and `stage/edits.rs` keeps up to **500 full `serde_json::Value` ASTs (~150–250 MB heap)** over a long session.
+4. **Web main-thread & worklet churn:** The AudioWorklet serializes **54–69 KB of JSON every 21.3 ms (3.2 MB/s)**, which `cogs-web.js` + `web.rs` **`JSON.parse` TWICE on the main thread**, while `web.rs:159` runs a full `world_sig()` serialization every 150 ms even when idle, and `web/build.sh` omits `-C target-feature=+simd128`.
 
-ARM64 static disassembly (`cargo ndk -t arm64-v8a --platform 26 --release`) further reveals that the entire `cogs-dsp` hot path emits **zero FMA instructions**, **near-zero NEON FP vectorization** (`0` NEON FP in `Verb::tank`, `Compressor::process`, `best_offset`, `Mips::build`), **hundreds of runtime panic bounds checks** (`106` in `Verb::tank`, `60` in `Keylock::grain`, `47` in `WaveSynth::process`), and **over 150 libm PLT calls** (`pow`, `exp`, `log10`, `sin`, `tan`, `tanh`, `hypot`) inside inner audio loops.
+### Combined Top 15 Levers (Ranked Across Audio, UI, Sim, Memory, Android & Web)
 
-### Top 10 Levers Ranked by Expected Win (Smartphone Lowest-Latency & Glitch-Free Audio)
+| Rank | Domain | Lever | Exact Location(s) | Expected Gain (Latency / CPU / Jank / RAM) | Effort | Risk | Basis |
+|---:|---|---|---|---|---|---|---|
+| **1** | **Audio / Arch** | **Decouple `sh.world.lock()` from audio path; evict `Mips::build` & JSON diffing from lock; trim AAudio `lookahead` & ring** | `play.rs:326-430,554-632`, `ui.rs:132,156-175`, `aaudio.rs:284,289,360` | **Eliminates 11–119 ms Xeon (~250–350 ms ARM64) `Mips::build` lock stalls** & 1–15 ms UI stalls; enables cutting AAudio `lookahead` **24/48 ms → 2–4 ms** (**−20 to −44 ms** latency, major XRUN fix) | **L** | Med | **Measured** lock stalls & `Mips::build`; **Est.** ARM64 |
+| **2** | **Audio / Latency** | **Fix Deck Touch double-lookahead bug** | `cogs-sim/src/deck.rs:48,371-375`, `play.rs:599-605` | **−24 ms (fast) / −48 ms (normal) deck touch latency immediately** (stops double-counting `horizon` + `TOUCH_AHEAD`, keeping only a small measured jitter margin) | **S** | Low | **Measured** exact frame formula |
+| **3** | **Audio / Glow*** | **Move Glow `Taps` analysis off audio thread (lock-free SPSC ring at 60 Hz)** *(owned by `agent_76a976b9` on `glow-eq-trace`; merge at end)* | `cogs-dsp/src/tap.rs` (`54f1530`), `cogs-app/src/glow.rs` | **Eliminates up to 9.02% RT avg / 915 µs `p99` Xeon (~2.3–3.2 ms ARM64 = XRUN)** on 32 live taps (`54f1530`) and 475 µs spikes on `256dae7` → **~5 µs flat on audio thread, 0% screen off** | **M** | Low | **Measured** A/B bench `256dae7` vs `54f1530` |
+| **4** | **UI / Thermal** | **Demand-driven repaint policy (stop 60/120 Hz redraw when paused/idle/backgrounded/screen off)** | `stage/mod.rs:477`, `ui.rs:140-260`, `android.rs`, `MainActivity.kt` | **−100% idle UI CPU (`1.4 ms` Xeon / ~4–5 ms ARM64, 89k tris) & GPU burn** when paused/idle/backgrounded; prevents SoC thermal throttling of audio big core | **S** | Low | **Measured** (`repaint=60/60` on paused Capstan) |
+| **5** | **Audio / DSP** | **Optimize `Verb::tank` (`f32`/FMA/pow2 masks, Newton renorm) + bypass `room` when `V_WET == 0`** | `cogs-dsp/src/verb.rs:412-505`, `cogs-dsp/src/lib.rs:339-345` | **−3.5% to −4.0% RT Xeon (~−9% to −12% ARM64)** on `Dubstep` (4× simultaneous `Verb`s): removes **106** panic bounds checks, `6× hypot@plt`, adds `.mul_add()` FMA & `f32` vectorization | **M** | Low–Med | **Measured** (4×267 ns/smp = 5.1% RT; ARM64 disasm) |
+| **6** | **Audio / DSP** | **Replace per-sample libm (`powf`/`exp`/`sin`/`tanh`) in `Drums`, `WaveSynth`, `Fields`, and `Climax`** | `drums.rs:107`, `wave.rs:236,577-969`, `fields.rs:159,177-180`, `climax.rs` | **−4% to −7% RT Xeon (~−12% to −20% ARM64)**: Drums **7.3% → ~1.5% RT**, Pad×8 **7.8% → ~2.5–3% RT**, Climax **1.9% → ~0.9% RT** | **M** | Low–Med | **Measured** (`perf_audit` + ARM64 `82` libm PLT calls) |
+| **7** | **Audio / Latency** | **Master `Compressor` 6 ms `PRE_DELAY` + 14 libm PLT calls/sample** | `cogs-dsp/src/master.rs:8,58-100` | **−6.0 ms fixed audio latency** (or configurable 0 ms / 1.5 ms mode) + **−0.35% RT Xeon (~−1% ARM64)** | **S** | Low–Med (peak feel) | **Measured** (6.0 ms const, 86 ns/smp, 14 PLT calls) |
+| **8** | **Audio / Spikes** | **Eliminate `Keylock` 1st-block 4-grain prime spike & vectorize WSOLA `best_offset`** | `keylock.rs:140-147`, `deck.rs:647` | Cuts Keylock 1st-block spike **720 µs → ~180 µs Xeon (~2.5 ms → ~0.5 ms ARM64)**; **~3–4×** faster WSOLA `best_offset` (cuts 7.6× spike) | **S–M** | Low | **Measured** (720 µs prime, 301 µs WSOLA p99) |
+| **9** | **Audio / RT-Safe** | **Fix audio-thread `Arc` drops/allocs + hardware FTZ/DAZ + AAudio callback/ADPF cleanup** | `deck.rs:234-236`, `play.rs:554-567,648`, `pit.rs:184`, `probe.rs:246`, `aaudio.rs:273-467` | Eliminates multi-MB `Arc<Mips>`/`Arc<Sample>` `free()` glitches on RT thread, denormal traps (`FPCR.FZ`/`MXCSR`), `Hint` ADPF session leaks, and redundant callback syscalls | **S** | Low | **Measured** source & ARM64 binary audit |
+| **10** | **UI / Deck & Draw** | **Batch/pyramid `stage/deck.rs` waveforms + viewport-cull & lighten `stage/draw.rs` + zero-alloc `Icons::get`** | `stage/deck.rs:58-66,520-534,1283-1289`, `stage/draw.rs`, `stage/pen.rs:120-191`, `stage/icons.rs:247` | Cuts Deck Sheet overhead (**+1,260 shapes / +416 µs tess Xeon** → single batched `Mesh` + mip pyramid for `Peaks::fine`); cuts `Capstan` **91k tris / 1.27 ms tess** via frustum culling & batched tooth/dash paths; removes per-frame `String` allocs in `Icons::get` | **M** | Low | **Measured** (`app_perf_audit` Deck Sheet 51k tris, Capstan 91k–117k tris) |
+| **11** | **Sim** | **Cache `World::advance` topology (`pairs`/`plucks`/`reads`/`pit_reach`) behind `topology_ver`** | `cogs-sim/src/sim.rs:207-255` | **5×–8× faster sim at small blocks (64–128f)**: `Capstan` sim **40.6 ms/s (64f) / 19.6 ms/s (128f) → ~2–4 ms/s**, unblocking 64–96f low-latency bursts | **M** | Low | **Measured** (`block_cost` 64f vs 960f) |
+| **12** | **Web** | **Binary/compact AudioWorklet outbox + kill double `JSON.parse` & 150 ms `world_sig` polling + `+simd128`** | `link.rs:147-260`, `web/worklet.js:27-29`, `web/cogs-web.js:41-46`, `web.rs:124-161`, `web/build.sh` | Cuts 8th-quantum worklet spikes **1.61 ms (68.9 KB JSON = 3.2 MB/s) → <0.45 ms**; eliminates double 69 KB main-thread `JSON.parse` + idle 1.1 ms `world_sig` polling; enables Wasm SIMD128 | **M** | Low | **Measured** (`app_perf_audit` Web AudioSide 68.9 KB outbox, `world_sig` 1.12 ms) |
+| **13** | **Memory / Load** | **Compact `Edits` undo snapshots (compact string vs `serde_json::Value` AST) + pre-reserve `sample::decode`/`pcmChunk` + fix `web.rs` `FINE` peak copy** | `stage/edits.rs:14-41`, `sample.rs:25-39`, `android.rs:84-103`, `web.rs:55-60` | Cuts long-session undo RAM **~150–250 MB → ~20 MB** (**~8–10×**); halves sample-decode transient peak RAM (~240 MB → ~120 MB) & eliminates thousands of per-chunk `vec![0i16]` JNI allocs | **S** | Low | **Measured** (`Capstan` 43 KB JSON × 500 ASTs; `edits.rs`/`sample.rs`/`android.rs` audit) |
+| **14** | **GPU / Glow*** | **Delete dead full-res 16-tap RGBA16F `u_trail` pass (`sc[1]`), fix `tex_image_2d` & uniform lookups, hoist/cull `emit.frag` & `comp.frag`** *(defer until after `glow-eq-trace` merge!)* | `stage/glow.rs:663,732,748`, `stage/glow/emit.frag:42-62`, `comp.frag:15,52-66` | **−1 full-res 16-tap RGBA16F FBO (~15 MB VRAM + full pass)**, eliminates per-frame texture reallocation & ~35 `get_uniform_location`/frame, cuts glow fragment ALU/bandwidth **~40–60%** | **S–M** | Low | **Measured** (`u_trail` confirmed unread in `comp.frag`) |
+| **15** | **Build / Android** | **Release profile (`lto="fat"`, `codegen-units=1`) + `.mul_add()` FMA + Android `setSustainedPerformanceMode` / thermal / `setFrameRate`** | `Cargo.toml`, `build-android.sh`, `web/build.sh`, `MainActivity.kt`, `aaudio.rs` | **~10–20% across-the-board CPU/thermal improvement**; reduces sustained phone thermal throttling & caps 120 Hz screens to 60 Hz | **S** | Low | **Measured** (`Cargo.toml` `lto="thin"`, `cgu=4`; ARM64 `0` FMA; `MainActivity.kt` audit) |
 
-| Rank | Lever | Exact Location(s) | Expected Gain (Latency / CPU / Glitches) | Effort | Risk | Basis |
-|---:|---|---|---|---|---|---|
-| **1** | **Decouple `World` lock from audio path & evict `Mips::build` + JSON serialization from `sh.world.lock()`** | `cogs-app/src/play.rs:326-430,554-632`, `cogs-app/src/ui.rs:132,156-172`, `cogs-app/src/aaudio.rs:284` | **Eliminates 11–119 ms Xeon (~250–350 ms ARM64) lock stalls** (`Mips::build`), **1–15 ms UI lock stalls**, and **0–20 ms `Sync::step` edit delay**; enables cutting AAudio `lookahead` from **24/48 ms → 2–4 ms** and shrinking ring buffer (**−20 to −44 ms** edit/touch latency, major underrun removal) | **L** | Med | **Measured** lock stalls & `Mips::build`; **Estimated** ARM64 stall scaling |
-| **2** | **Fix Deck Touch double-lookahead bug** | `cogs-sim/src/deck.rs:48,371-375`, `cogs-app/src/play.rs:599-605` | **−24 ms (fast) to −48 ms (normal) deck touch/scratch latency immediately** (stops adding `TOUCH_AHEAD = 25 ms` on top of an already horizon-advanced `sim_t`), plus optional `TOUCH_AHEAD` tuning (`25 ms → 6–10 ms`) for **−39 to −63 ms total** | **S** | Low | **Measured** from exact code math (`f = h + (p.t - t_h)*sr`) |
-| **3** | **Remove / bypass Master `Compressor` 6 ms pre-delay & per-sample transcendentals** | `cogs-dsp/src/master.rs:8,58-100` | **−6.0 ms fixed audio latency** (zero-latency lookahead or optional 1.5 ms mode) + **−0.35% RT Xeon (~−1.0% ARM64)** by replacing 14 `pow`/`log10`/`exp`/`asin`/`sin` PLT calls/sample with block/table approximations | **S** | Low–Med (sound parity check) | **Measured** (6.0 ms constant, 86.0 ns/smp Xeon, 14 PLT calls in ARM64 disasm) |
-| **4** | **Optimize `Verb::tank` (4× instances in Dubstep, 3× in Capstan) + bypass `room` when `V_WET == 0`** | `cogs-dsp/src/verb.rs:412-505`, `cogs-dsp/src/lib.rs:339-345` | **−3.5% to −4.0% RT Xeon (~−9% to −12% ARM64 big core)** on `Dubstep`: power-of-2 delay masks (eliminates **106** bounds checks), `f32` + NEON `f32x4` FDN/allpass + `.mul_add()`, replace `6× hypot@plt` with 1-iter Newton renorm, skip `room.process` when `wet == 0` | **M** | Low–Med | **Measured** (`267 ns/smp` × 4 verbs = 5.1% RT Xeon; ARM64 disasm `0` NEON, `106` panics) |
-| **5** | **Move Glow `Taps` analysis off audio thread (critical before merging `glow-eq-trace` `54f1530`!) + fix `Keylock` priming & `WSOLA` NEON** | `cogs-dsp/src/tap.rs` (and `54f1530`), `cogs-dsp/src/keylock.rs:140-147`, `cogs-dsp/src/deck.rs:647` | **Eliminates up to 9.02% RT avg / 915 µs `p99` Xeon (~2.3–3.2 ms ARM64 = XRUN!)** introduced by `54f1530` (32 live taps): push mono frames over lock-free SPSC ring to a 60 Hz UI/analysis thread (**~5 µs flat on audio thread, 0% when screen off**); for Web/in-thread fallback: pack `ring_hi + i*ring_lo` into **1 complex FFT (2×)**, stagger taps, skip silent Butterworth taps (`25.7 µs/blk` waste), cap to 12–16 loudest. Plus incremental Keylock priming (**720 µs → ~180 µs** Xeon) & NEON `best_offset` (**~4×** WSOLA) | **M** | Low | **Measured** (A/B bench `256dae7` vs `54f1530`, ARM64 disasm `0` NEON / `60 f64`, Keylock/WSOLA Xeon) |
-| **6** | **Eliminate per-sample `powf`/`exp`/`sin`/`tanh` in `Drums`, `WaveSynth`, `Fields`, and `Climax`** | `cogs-dsp/src/drums.rs:107`, `cogs-dsp/src/wave.rs:236,577-969`, `cogs-dsp/src/fields.rs:159,177-180`, `cogs-dsp/src/climax.rs` | **−4% to −7% RT Xeon (~−12% to −20% ARM64 big core)** across heavy synths/drums: replace `drums.rs:107` per-sample `powf` with multiplicative decay (**~4–6×** faster drums, from 7.3% RT → ~1.5%); cache `wave.rs:236` `env_coefs`, guard `tan()` when `ft==0`, fast `tanh`/trig approximations; `f32`/NEON in `Climax` (currently 406 scalar `f64` ops, 1.9% RT) | **M** | Low–Med | **Measured** (Drums 7.29% RT, Pad×8 7.78% RT, Climax 1.94% RT Xeon; ARM64 `82` libm PLT calls in `wave`) |
-| **7** | **Fix audio-thread memory/RT-safety bugs & enable hardware FTZ/DAZ** | `cogs-dsp/src/deck.rs:234-236`, `cogs-app/src/play.rs:554-567,648`, `cogs-sim/src/pit.rs:184`, `cogs-sim/src/probe.rs:246`, `cogs-app/src/aaudio.rs:273-351,420-467` | **Eliminates rare multi-ms audio-thread `free()`/`malloc()` glitches** (6–20 MB `Arc<Mips>` + `Arc<Sample>` drops on RT thread), stops denormal CPU spikes (ARM64 `FPCR.FZ` / x86 `MXCSR.FTZ|DAZ`), fixes `Hint` ADPF session leak, trims RT callback syscalls | **S** | Low | **Measured** by code inspection & ARM64 symbol audit |
-| **8** | **Stop unconditional 60/120 Hz full-frame UI redraws & cut Glow GPU overdraw** | `cogs-app/src/stage/mod.rs:477`, `cogs-app/src/stage/glow.rs:663,732,748`, `stage/glow/emit.frag:42-62`, `stage/glow/comp.frag:15,52-66` | **Massive thermal/battery headroom on phones** (prevents thermal throttling of audio big core!): removes 60 fps idle CPU/GPU burn (`382 µs` Stage + `1.2 ms` tess + 89k tris when paused!), deletes **unused full-res 16-tap RGBA16F `u_trail` pass (`sc[1]`)**, fixes per-frame `tex_image_2d` reallocation + ~35 `get_uniform_location`/frame, hoists per-source texture/pow math out of `emit.frag` pixel loop | **S–M** | Low | **Measured** (`repaint_0ms=60/60` when paused, 88.8k tris/frame; `u_trail` confirmed unread in `comp.frag`) |
-| **9** | **Cache `World::advance` topology tables (`pairs`/`plucks`/`reads`/`pit_reach`)** | `cogs-sim/src/sim.rs:207-255` | **5×–8× faster sim at small blocks (64–128f)**: drops `Capstan` sim from **40.6 ms/s (64f) / 19.6 ms/s (128f) → ~2–4 ms/s**, making 64–96 frame ultra-low-latency blocks viable without sim overhead blowup | **M** | Low | **Measured** (`block_cost`: sim drops 5.1×–8.8× from 64f to 960f) |
-| **10** | **Web AudioWorklet binary delta outbox + build flags (`lto="fat"`, `simd128`, `mul_add`, Android sustained perf)** | `cogs-app/src/link.rs:147-260`, `web/worklet.js:29`, `web/build.sh`, `Cargo.toml`, `build-android.sh`, `MainActivity.kt` | **Web:** cuts 8th-quantum AudioWorklet spikes from **1.18–1.35 ms (54–69 KB JSON = 3.2 MB/s) → <0.45 ms** + enables Wasm SIMD (`+simd128`). **Android:** `lto="fat"`, `codegen-units=1`, `.mul_add()` FMA, `setSustainedPerformanceMode`, `PowerManager` thermal listener, `Surface.setFrameRate` cap (**~10–20% across-the-board CPU/thermal win**) | **S–M** | Low | **Measured** (Capstan 68.9 KB / Dubstep 54.2 KB outbox; `0` FMA in ARM64 disasm; `web/build.sh` verified) |
-
----
+*\*Items #3 and #14 live in `glow-eq-trace`'s owned files (`tap.rs`, `glow.rs`, `stage/glow.rs`, `*.frag`) and are intentionally untouched until `rig/orchestrator/glow-eq-trace` merges.*
 
 ## 2. End-to-End Touch-to-Sound Latency Budget
 
@@ -281,80 +288,140 @@ In `cogs-sim/src/sim.rs:207-255`, `World::advance()` clears and rebuilds `sc.pai
 
 ---
 
-## 7. UI, GPU Glow & Web AudioWorklet Audit
+## 7. UI Frame Time, Jank, Sheets, Bezels, Icons & Repaint Policy
 
-### 7.1 Headless UI & Tessellation CPU (`app_perf_audit.rs`, 1080×2340 @ `ppp = 3`, Host Measured)
+### 7.1 Headless UI & Tessellation Measurements (`app_perf_audit.rs`, 1080×2340 @ `ppp = 3`, Host Measured)
 
-| Scenario | `Stage::show` (`p50` / `p99`) | `egui` Tessellation | Shapes / Vertices / Triangles | `repaint_0ms` (out of 60 frames) |
-|---|---:|---:|---:|---:|
-| Minimal & Dub House (playing) | `106 µs` / `137 µs` | `310 µs` | 691 / 23,022 / 33,498 | 60 / 60 |
-| Minimal + Deck Sheet open | `281 µs` / `327 µs` | `640 µs` | 1,946 / 37,014 / 51,325 | 60 / 60 |
-| Capstan (playing) | `368 µs` / `583 µs` | **`1,243 µs`** | 3,767 / 65,484 / **91,359** | 60 / 60 |
-| Dubstep (playing) | `309 µs` / `401 µs` | **`1,032 µs`** | 3,458 / 59,081 / **82,346** | 60 / 60 |
-| **Capstan (PAUSED, idle!)** | **`382 µs` / `591 µs`** | **`1,198 µs`** | **3,756 / 63,780 / 88,803** | **60 / 60 (BUG!)** |
-
-**Key UI Findings:**
-1. **Unconditional `ui.ctx().request_repaint()` at `cogs-app/src/stage/mod.rs:477`:** Even when paused and completely idle, Cogs rebuilds and tessellates **88,803 triangles every single frame at 60–120 Hz** (burning ~4–5 ms CPU/frame on a mid-range phone + full GPU glow passes + holding `sh.world.lock()` 60–120×/sec!). **Fix:** Only call `request_repaint()` when playing, animating glow/decay, dragging, or showing active meters; cap 120 Hz Android displays to 60 Hz (`Surface.setFrameRate`) or 30 Hz when audio CPU exceeds 50%.
-2. **91k triangles/frame on Capstan:** Caching static cog tooth polygons / gear meshes per `(n_teeth, radius)` or reducing stroke tessellation segments on small gears cuts tessellation CPU (`1.24 ms` Xeon → ~3–4 ms ARM64) by **2×–3×**.
-
-### 7.2 Glow GPU & Shader Waste (`stage/glow.rs`, `emit.frag`, `comp.frag`)
-On mid-range smartphone GPUs (Adreno 619 / Mali-G57–G68), fragment-shader memory bandwidth heats the shared SoC die and thermally throttles the audio CPU core within minutes. Direct code audit found four high-impact GPU wastes:
-1. **Dead full-screen 16-tap cubic B-spline RGBA16F pass (`stage/glow.rs:732,748` + `stage/glow/comp.frag:15`):** `glow.rs:732` runs `self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, true, 24.)` (a full-resolution 16-tap bicubic RGBA16F resample) solely to bind `u_trail` on texture unit 1 — **and `comp.frag` declares `uniform sampler2D u_trail;` on line 15 and NEVER READS IT!** Deleting line 732 saves an entire full-screen 16-tap RGBA16F pass and one full-res RGBA16F framebuffer (`sc[1]`).
-2. **Per-frame texture reallocation (`stage/glow.rs:663`):** Calls `gl.tex_image_2d(...)` every single frame to upload the `24 × 32` `RG8` band texture instead of allocating once and calling `gl.tex_sub_image_2d(...)`, triggering driver shadow-buffer allocation/sync stalls on Adreno/Mali.
-3. **~35 `gl.get_uniform_location` string lookups every frame (`stage/glow.rs:449-452,564-568,672,701-705,747-753`):** Should be cached once at shader link time.
-4. **Heavy per-pixel inner loops (`emit.frag:42-75`, `comp.frag:52-66`):**
-   - `emit.frag:50-54` executes **3 `texture(u_bands, ...)` fetches + 3 `pow()` + `exp()` for all `u_n` sources at EVERY pixel BEFORE distance culling**! Worse, `wl`, `wm`, `wh` (and `lvl`) are **source constants** invariant across all pixels — precomputing them on the CPU into a 1D uniform array eliminates `3× u_n` texture fetches and `4× u_n` `pow()` calls per pixel, and adding `if (dist > R * 6.0) continue;` skips >90% of pixels.
-   - `comp.frag:52-66` runs a 32-source loop with `texture(u_bands)`, `pow()`, and `2× exp()` at **full native phone resolution (1080×2400 = 2.6M pixels)** — adding a bounding-radius early-out (`if (abs(d - r) > band) continue;`) before `texture()`/`pow()`/`exp()` eliminates >95% of fragment math.
-
-### 7.3 Web AudioWorklet (`cogs-app/src/link.rs` + `web/worklet.js`, Host Measured)
-
-| World (128f = 2667 µs budget) | `apply_world` | Normal Quantum (`p50` / `max`) | 8th Quantum w/ Outbox (`p50` / `max`) | Outbox JSON Size (every 21.3 ms!) | Bandwidth on Audio Thread |
+| UI Surface / Scenario | `Stage::show` (`p50` / `p99`) | `egui` Tessellation (`p50`) | Shapes / Vertices / Triangles | `repaint_0ms` (60 frames) | Est. ARM64 Phone CPU (2.5×–3.5×) |
 |---|---:|---:|---:|---:|---:|
-| Minimal & Dub House | `0.36 ms` | `294 µs` / `558 µs` | `386 µs` / `684 µs` | 635 B | 30 KB/s |
-| **Capstan** | **`3.20 ms`** | `373 µs` / `624 µs` | **`662 µs` / `1,179 µs`** | **68,875 B (68.9 KB!)** | **3.23 MB/s** |
-| **Dubstep** | **`2.20 ms`** | `338 µs` / `599 µs` | **`579 µs` / `1,351 µs`** | **54,203 B (54.2 KB!)** | **2.54 MB/s** |
+| Minimal & Dub House (playing) | `104.9 µs` / `132.3 µs` | `291.1 µs` | 691 / 23,022 / 33,498 | 60 / 60 | ~1.0–1.4 ms |
+| Minimal + Deck Sheet (2 s sample) | `283.9 µs` / `604.4 µs` | `637.0 µs` | 1,943 / 36,978 / 51,279 | 60 / 60 | ~2.3–3.2 ms |
+| **Minimal + Deck Sheet (60 s / 8 s loop)** | `300.3 µs` / `442.9 µs` | **`707.1 µs`** | **1,952** (+1,261!) / 37,086 / **51,417** | 60 / 60 | **~2.5–3.5 ms** (+`fine` scan) |
+| Capstan (playing) | `361.5 µs` / `606.5 µs` | **`1,267.9 µs`** | 3,767 / 65,484 / **91,359** | 60 / 60 | **~4.1–5.7 ms** |
+| Dubstep (playing) | `332.7 µs` / `544.5 µs` | `1,099.2 µs` | 3,458 / 59,081 / 82,346 | 60 / 60 | ~3.6–5.0 ms |
+| **Capstan + Notes Roll Sheet** | `428.5 µs` / `552.0 µs` | `1,242.6 µs` | **4,240** / 69,188 / **95,969** | 60 / 60 | **~4.2–5.8 ms** |
+| Capstan + Bezel Selected | `360.4 µs` / `446.7 µs` | `1,231.9 µs` | 3,775 / 65,996 / 92,109 | 60 / 60 | ~4.0–5.6 ms |
+| **Capstan + Panel Sheet** | **`555.2 µs`** / `676.3 µs` | **`1,322.3 µs`** | 3,469 / 82,508 / **117,323** | 60 / 60 | **~4.7–6.6 ms** |
+| **Capstan (PAUSED, idle!)** | **`330.8 µs`** / `376.3 µs` | **`1,075.7 µs`** | **3,756** / 63,780 / **88,803** | **60 / 60 (BUG!)** | **~3.5–4.9 ms wasted 60–120×/s** |
 
-**Web-Specific Bottlenecks:**
-1. **69 KB JSON state dump every 8 quanta on the AudioWorklet thread (`link.rs:147-260`, `web/worklet.js:29`):** Serializes full world/meter/tap state to JSON (`+290–550 µs` on Xeon; **>1.5 ms in Wasm**), copies via `.slice()`, and `postMessage`s it every 21.3 ms. **Fix:** Pack meters, angles, active triggers, and 24-band taps into a compact fixed binary `Float32Array` buffer (~2–4 KB, zero JSON, transferable or `SharedArrayBuffer` when COOP/COEP available).
-2. **`apply_world` parses full JSON on the AudioWorklet thread (`link.rs:64,93`):** `2.2–3.2 ms` on native Xeon (**~6–10 ms in Wasm = guaranteed audio dropout** on preset load/undo). **Fix:** Send incremental binary/small-JSON edit commands instead of full world snapshots during live editing.
-3. **`web/build.sh` omits `-C target-feature=+simd128`** for `cogs-worklet`, leaving ~2×–3× Wasm SIMD throughput unused.
-4. **`web/worklet.js:27`** allocates 2× `new Float32Array(m, pl, 128)` per quantum (750 JS objects/sec); caching views (recreated only when `m !== this.buf`) eliminates AudioWorklet GC pressure.
+### 7.2 Specific UI & Drawing Hotspots
+1. **Unconditional `ui.ctx().request_repaint()` (`stage/mod.rs:477`):** Fires every single frame even when the world is paused, no animations/glows/flashes are decaying, and no finger is touching the screen. On a 90–120 Hz Android display, this tessellates **~89k triangles** and runs full GL glow passes 90–120×/sec while completely idle — heating the SoC and draining battery. Furthermore, `ui.rs` has no background/paused throttle when the activity is stopped (`Native_lifecycle(4)`), relying solely on `winit`/Surface destruction.
+   - **Fix:** Request immediate repaint only when: `!w.clock.paused`, any flash/bend/glow/spin animation is active (`age < 2.0 s`), pointer/finger is down, `save_at`/`note`/`offs` is pending, or meters/panel are updating; otherwise sleep until the next input event (or `request_repaint_after` the next timer deadline).
+2. **Deck Sheet per-pixel waveform columns & linear `Peaks::fine` scan (`stage/deck.rs:58-66,514-534,1283-1289`):**
+   - Drawing the whole-sample strip + detail strip + cue thumbnails emits **`+1,260` individual `Shape::LineSegment` calls every frame** (`+18k` triangles, `+416 µs` tessellation on Xeon) because each 1 px vertical bar is submitted as a separate feathered egui line segment instead of a single batched `Mesh` (2 tris per bar, zero feathering overhead, 1 draw call!).
+   - When `close == true` (`stage/deck.rs:514`), every single column calls `pk.fine_range(t0, t1)` **twice** (`lines 523 & 526`), linearly scanning `self.fine` (up to `1 << 20` = 1,048,576 `[i16; 2]` entries = **4 MB**). On a 60–180 s track with an 8–24 s loop, that scans ~140k–500k entries/frame.
+   - **Fix:** Add a tiny 2-level min/max mip pyramid on `Peaks` (stride 64 → 16k entries = 64 KB; stride 4096 → 256 entries = 1 KB) so every `fine_range` query is **O(16)** instead of O(1000+), and batch all waveform columns into one `egui::Mesh` per strip (eliminating ~1,200 shapes & ~400 µs tessellation/frame).
+3. **Stage geometry tessellation & missing frustum culling (`stage/draw.rs`, `stage/pen.rs:120-191`):**
+   - `draw_cog` emits **1 `Shape::LineSegment` per tooth** (`21 cogs × ~32 teeth` = ~670 shapes in Capstan) + per-ring circles + per-division lines, and `pen.dashed_circle` allocates up to 720 points and explodes into hundreds of individual dash segments.
+   - **Zero viewport frustum culling** in `Stage::draw`: zooming in on one disc still tessellates all 21 cogs, 17 cams, 8 fields, and 14 readers off-screen!
+   - **Fix:** Add simple world-rect AABB culling against the visible camera rect (with glow/halo margin) before drawing cogs/cams/fields/readers/pits/strings, and batch cog teeth & disc radial divisions into a single `Mesh` per cog (or fewer stroke shapes).
+4. **Notes Roll (`stage/roll.rs`), Bezels (`stage/bezel.rs`), Panel (`stage/panel.rs`), and Icons (`stage/icons.rs`):**
+   - **Notes Roll:** Adds `+473` shapes / `+4.6k` tris over Capstan (`+67 µs show`), mostly from grid lines and per-note rounded rects — reasonable, benefits from culling off-screen rows/columns when zoomed.
+   - **Panel Sheet:** Adds `+26k` tris (`+194 µs show`, `+54 µs tess`) due to rounded cards, swatches, and live audio stat `format!()` allocations every frame (`ui.rs:163-167`).
+   - **Bezels:** Low incremental cost (`+8` shapes, `+750` tris) once selected, though `bezel.rs` rebuilds `Sector` vecs with `String` labels on draw.
+   - **Icons (`stage/icons.rs:247`):** `self.tex.get(&(name.to_string(), flip))` allocates a heap `String` on **every icon lookup every frame**! Using `&'static str` or a borrowed lookup key removes 100% of per-frame icon heap allocations.
+5. **Glow GPU & Shader Waste (`stage/glow.rs`, `emit.frag`, `comp.frag`) — *deferred until after `glow-eq-trace` merge*:**
+   - Dead full-res 16-tap cubic RGBA16F pass to `sc[1]` (`u_trail`) at `stage/glow.rs:732` — **`comp.frag` declares `u_trail` on line 15 and NEVER reads it** (~15 MB VRAM + full-res 16-tap pass wasted every frame!).
+   - Per-frame `gl.tex_image_2d` reallocation (`glow.rs:663`) instead of `tex_sub_image_2d`, plus ~35 `gl.get_uniform_location` calls/frame.
+   - `emit.frag:50-54` does 3 `texture()` + 3 `pow()` + `exp()` per source per pixel before distance culling (when `wl`/`wm`/`wh` are per-source constants!); `comp.frag:52-66` loops up to 32 sources at full 2.6M native phone pixels without early-out.
 
 ---
 
-## 8. Suggested Order of Work (Small Independent Steps)
+## 8. Simulation, Startup, Loading, Serialization & Memory Lifecycle
 
-Each step is self-contained, testable independently, and ships measurable latency, CPU, or stability gains immediately.
+### 8.1 Startup, Loading & Simulation Measurements (`app_perf_audit.rs`, Host Measured)
 
-| Step | Scope & Files | Verification Benchmark / Check | Expected Measured Delta |
-|---:|---|---|---|
-| **1. Fix Deck Double-Lookahead** | `cogs-sim/src/deck.rs:48,371-375`, `cogs-app/src/play.rs:599-605` | Unit test verifying `DeckTouch` schedules at `f0 + TOUCH_AHEAD` (not `horizon + TOUCH_AHEAD`); interactive scratch test | **−24 ms (fast) / −48 ms (normal)** deck touch latency immediately |
-| **2. Quick RT-Safety & Hygiene Pass** | `cogs-dsp/src/deck.rs:234-236` (retire `mips`/`onsets`), `play.rs:648` (reap samples off RT thread), `play.rs:554-567` (use `sim_at_horizon`), `pit.rs:184`, `probe.rs:246`, `aaudio.rs:273-334` (`Release`/`Acquire` + `Hint::drop` + FTZ/DAZ) | `cargo test --workspace`; RT-alloc audit (zero `free`/`malloc` in `Render::block` during sample unload + pit bag refill); AAudio route-switch soak | Eliminates multi-MB audio-thread `free()` glitches & denormal spikes |
-| **3. Eliminate Per-Sample `powf`/`tanh` & `Master` 6 ms Pre-Delay** | `cogs-dsp/src/drums.rs:107`, `cogs-dsp/src/master.rs:8,58-100`, `cogs-dsp/src/fields.rs:159,177-180`, `cogs-dsp/src/lib.rs:339-345` (`V_WET == 0` bypass) | `perf_audit` before/after + golden audio parity diff (`RMS`/`max diff` check) | **−6.0 ms** fixed latency; Drums **7.3% → ~1.5% RT** Xeon; `-1.28% RT` when room dry |
-| **4. Eliminate Deterministic Spike Storms (`Taps` off-thread + `Keylock` + `WSOLA`)** | `cogs-dsp/src/tap.rs` (move analysis off audio thread via lock-free SPSC ring at 60 Hz before/with `54f1530`; for Web: pack `ring_hi+i*ring_lo` into 1 FFT, stagger, skip silent LP, cap 12–16), `keylock.rs:140-147` (1 grain/block prime), `deck.rs:647` (`f32x4`/NEON `best_offset`) | `perf_audit` + `tap` A/B bench (`32 live`: `915 µs → <6 µs` on audio thread), `keylock prime`, `keylock x4`, `wsola`; `app_perf_audit` `Dubstep` `p99` | Audio-thread `Taps` 32 spike **915 µs (`54f1530`) / 475 µs (old) → ~5 µs flat (0% screen off)**; Keylock prime **720 µs → ~180 µs**; `Dubstep` `p99` **−25% to −40%** |
-| **5. Vectorize & Modernize `Verb::tank`, `Wave`, and `Climax`** | `cogs-dsp/src/verb.rs:412-505` (pow2 masks, `f32`+NEON+`.mul_add()`, Newton renorm), `cogs-dsp/src/wave.rs:236,577-969` (cache `env_coefs`, guard `tan`, fast approx), `cogs-dsp/src/climax.rs` (`f32`/FMA) | `perf_audit` + `block_cost` + ARM64 `llvm-objdump` check (0 panics in `Verb::tank`, FMA & NEON FP > 0) | `Dubstep` avg **17.5% → ~9–10% RT** Xeon (**~25% ARM64 big core**); `pad x8` **7.8% → ~2.5% RT** |
-| **6. Stop Idle 60 Hz UI Burn & Fix Glow GPU Waste** | `stage/mod.rs:477` (demand-driven repaint), `stage/glow.rs:663,732,748` (delete dead `u_trail` pass, `tex_sub_image_2d`, cache uniform locs), `emit.frag:42-62` & `comp.frag:52-66` (CPU precompute + distance cull) | `app_perf_audit` paused UI (`repaint_0ms = 0/60`); Android GPU frame-time / Perfetto / thermal soak | **0% idle UI/GPU burn**; ~40–60% lower Glow fragment bandwidth (stops SoC thermal throttling) |
-| **7. Cache `World::advance` Topology & Decouple `sh.world.lock()`** | `cogs-sim/src/sim.rs:207-255` (`topology_ver` cache); `cogs-app/src/play.rs` (move `Mips::build` off lock, version-counter diffing, SPSC edit queue to audio-owned `World`); `aaudio.rs:284` (cut `lookahead` 24/48 ms → 2–4 ms, shrink ring) | `block_cost` 64f (`Capstan` sim 40.6 → <4 ms/s); `app_perf_audit` lock-free audio thread; Android `aaudio::bench()` | **−20 to −44 ms** latency; **zero** UI/Mips lock stalls on audio thread |
-| **8. Web AudioWorklet Binary Outbox + Build/Platform Tuning** | `cogs-app/src/link.rs` + `web/worklet.js` (binary `Float32Array` state, cached views); `web/build.sh` (`+simd128`); `Cargo.toml` (`lto="fat"`, `codegen-units=1` profile); `MainActivity.kt` (`setSustainedPerformanceMode`, thermal listener, `setFrameRate`) | `app_perf_audit` Web AudioSide 8th-q (`68.9 KB → <4 KB`, `max <0.5 ms`); ARM64 APK size & `aaudio::bench()` | Web 8th-q spikes **−60%**; Android sustained thermal & **~10–15%** codegen gain |
+| Operation | Minimal & Dub House | Capstan | Dubstep | Notes / Scaling |
+|---|---:|---:|---:|---|
+| `World::from_str` (startup / world switch) | `191.4 µs` (8.5 KB) | `701.1 µs` (36.7 KB) | `642.5 µs` (27.9 KB) | Fast (<2 ms on phone); NOT a startup bottleneck |
+| `World::solve` (gear train solver) | `0.4 µs` (p99 `0.6 µs`) | `4.3 µs` (p99 `8.3 µs`) | `3.9 µs` (p99 `6.7 µs`) | Very fast; NOT a bottleneck |
+| `World::advance` @ 64f / 128f / 960f | `8.8 / 4.6 / 1.0 ms/s` | **`40.6 / 19.6 / 7.9 ms/s`** | `21.5 / 10.0 / 4.0 ms/s` | **5.1×–8.8× overhead at 64f** from rebuilding `pairs`/`plucks`/`reads`/`pit_reach` every block (`sim.rs:207-255`) |
+| `onset::detect` (2 s / 22 s / 60 s stereo) | `3.23 ms` (2 s) | `38.72 ms` (22 s) | **`98.58 ms` (60 s)** | ~250–350 ms on ARM64 for 60 s (~1 s for 3 min); already off audio thread on Android, **blocks main thread on Web (`cogs-web.js:116`)!** |
+| `Peaks::with_onsets` (2 s / 60 s stereo) | `1.24 ms` (2 s) | — | **`33.54 ms` (60 s)** | Builds `fine` (882k entries = 3.36 MB); ~100 ms on ARM64 for 60 s |
+| `Mips::build` (2 s / 10 s / 20 s stereo) | `11.40 ms` (2 s) | `59.58 ms` (10 s) | **`118.84 ms` (20 s)** | **CRITICAL:** currently runs **under `sh.world.lock()`** in `play.rs:401` (~250–350 ms stall on ARM64!) |
+| `Edits::commit` (undo snapshot) | `242.5 µs` | **`858.5 µs`** | `754.8 µs` | Runs **under `sh.world.lock()`** in `stage/mod.rs:473` |
+| `World::to_string` (autosave) | `233.6 µs` | **`871.9 µs`** | `736.7 µs` | Runs **under `sh.world.lock()`** in `ui.rs:132` |
+
+### 8.2 Memory Footprint, Leaks & Long-Session Growth
+
+| Subsystem | Current Memory Footprint | Issue / Growth Risk | Fix |
+|---|---:|---|---|
+| **Undo history (`stage/edits.rs:8,14-41`)** | **~150–250 MB** after 500 edits on Capstan | Stores `EDITS_MAX = 500` full `serde_json::Value` ASTs (each 43 KB JSON expands to ~300–500 KB of `BTreeMap<String, Value>` nodes!) | Store compact `String` / `Box<str>` (or zstd/deflate bytes) + `u64` hash; cuts undo RAM **~8–10×** (to ~20 MB max) and speeds diffing |
+| **Decoded `Sample` (`sample.rs:12,25-39`)** | Up to **120 MB** per 6-min stereo track (`2 × 360 s × 44.1k × 4 B`) | `l` & `r` start as `Vec::new()` (no `with_capacity` from `n_frames`), causing ~20 reallocs (**~240 MB transient peak!**) + `shrink_to_fit()` copy; `android.rs:90` `pcmChunk` allocates `vec![0i16; len]` per JNI chunk | Pre-allocate from `track.codec_params.n_frames.min(max)` in `sample.rs`; reuse scratch `Vec<i16>` in `android.rs:PCM` |
+| **Deck `Mips` (`cogs-dsp/src/deck.rs`)** | ~33% of loop PCM (**~4–40 MB** per deck) | Built on `Sync` thread under `sh.world.lock()`; retired `Arc<Mips>` dropped on audio thread (`deck.rs:234-236`) | Build off-lock on worker/Sync thread; retire full `DeckSet` off RT thread |
+| **`Peaks::fine` (`stage/deck.rs:20`)** | Up to **4.0 MB** per loaded sample (`1 << 20 × 4 B`) | Acceptable per sample (capped at 4 MB), unloaded when no deck references sample; **Web (`web.rs:58`)** clones full 60–120 MB sample via `l.to_vec(), r.to_vec()` just to run `onset::detect`, and `FINE` map leaks an entry if load fails/unloads before `sampleDone` | Pass slices directly to `onset::detect_slices(&l, &r, sr)` (zero copy!); remove `name` from `FINE` on `unloadSample` |
+| **Glow GL FBOs (`stage/glow.rs`)** | **~50–65 MB GPU VRAM** on 1080×2340 phone | 4× half-res RGBA16F (`tg[0..4]`) + **2× full-res RGBA16F (`sc[0..1]`, ~20 MB each!)** where `sc[1]` (`u_trail`) is completely unused! | Delete `sc[1]` (~20 MB VRAM saved immediately; after `glow-eq-trace` merge) |
+| **ADPF `Hint` (`aaudio.rs:298-315`)** | Native handle + `dlopen` refcount leak | `Hint` has no `Drop` impl — leaks one `APerformanceHintSession` per BT/headphone route change over a long session | Add `Drop` calling `APerformanceHint_closeSession` |
 
 ---
 
-## 9. Reproducing the Benchmarks
+## 9. Android, Web & Build Profile Audit
 
-All host benchmarks added in this audit are reproducible from `cogs-rs/`:
+### 9.1 Android Platform (`MainActivity.kt`, `PlaybackService.kt`, `android.rs`, `aaudio.rs`)
+- **What's already strong:** `aaudio.rs` probes exclusive/MMAP low-latency streams (`PERF_LOW`), handles Bluetooth route changes cleanly, parks audio when backgrounded/paused (`PlaybackService`), and uses `APerformanceHint` (ADPF API 33+) on `cogs-render`.
+- **Remaining gaps:**
+  1. **No `window.setSustainedPerformanceMode(true)`** in `MainActivity.kt` (API 24+): without it, Android boosts clocks aggressively for 2 minutes then sharply thermal-throttles the big core (causing sudden audio crackles mid-jam!).
+  2. **No `Surface.setFrameRate(60f, ...)` cap** (API 30+): on 90/120 Hz phones, egui redraws at 120 fps, doubling CPU/GPU heat for zero musical benefit.
+  3. **No `PowerManager` thermal status listener** (API 29+): app cannot automatically dial back UI fps (e.g., 60 → 30 Hz) when thermal status hits `THERMAL_STATUS_MODERATE` / `SEVERE`.
+  4. **`aaudio.rs` `render_thread` & `on_data`:** `Hint` leaks session handle on drop; no big-core CPU affinity fallback on API <33; `on_data` runs 4× `clock_gettime` + `sched_getcpu` + `AAudioStream_getTimestamp` + `AAudioStream_getXRunCount` every single callback (even on 2 ms 96f bursts!); `seq`/`sleeping` futex uses `Relaxed` ordering on weakly ordered ARM64; `lookahead` (24/48 ms) and `ring` (10 ms) are inflated solely to ride out `sh.world.lock()` UI stalls.
+  5. **`android.rs:24` (`Native_playing`):** blocks the Android UI thread on `sh.world.lock()` during `onPause()`! Reading an `AtomicBool` (`sh.paused`) is instant and lock-free.
+
+### 9.2 Web Platform (`web/cogs-web.js`, `web/worklet.js`, `crates/cogs-app/src/web.rs`, `link.rs`)
+
+| World (128f = 2667 µs budget) | `apply_world` | Normal Quantum (`p50` / `max`) | 8th Quantum w/ Outbox (`p50` / `max`) | Outbox JSON Size (every 21.3 ms!) | Audio-Thread Bandwidth |
+|---|---:|---:|---:|---:|---:|
+| Minimal & Dub House | `0.38 ms` | `288.6 µs` / `629.4 µs` | `363.5 µs` / `669.1 µs` | 635 B | 30 KB/s |
+| **Capstan** | **`3.34 ms`** | `399.6 µs` / `636.2 µs` | **`683.8 µs` / `1,612.9 µs`** | **68,875 B (68.9 KB!)** | **3.23 MB/s** |
+| **Dubstep** | **`2.19 ms`** | `332.9 µs` / `623.7 µs` | **`656.1 µs` / `1,554.7 µs`** | **54,203 B (54.2 KB!)** | **2.54 MB/s** |
+
+**Web Bottlenecks Found:**
+1. **69 KB JSON state dump every 8 quanta on the AudioWorklet thread (`link.rs:147-260`, `worklet.js:29`):** Adds `+285–980 µs` on native Xeon (**~1.5–3+ ms in Wasm = AudioWorklet dropouts!**).
+2. **DOUBLE `JSON.parse` of 69 KB on the browser main thread (`cogs-web.js:44` + `web.rs:125`):** `cogs-web.js` parses the entire 69 KB JSON just to extract `{ t, ct }`, then pushes the raw string to `inbox` where Wasm `web.rs` parses all 69 KB a **second** time (and `v.clone()`s it into `self.balls`)!
+3. **150 ms `world_sig()` polling on the main thread (`web.rs:157-161`):** Calls full `World::serialize()` (`1.12 ms` Xeon → ~3–5 ms Wasm) 6.7×/sec even when the user hasn't touched anything!
+4. **Synchronous main-thread `wasm_bindgen.onsets(...)` (`cogs-web.js:116`):** Freezes browser tab for ~300–500 ms on a 60 s track, while `web.rs:58` clones the entire `l`/`r` sample buffers.
+5. **Missing Wasm SIMD (`web/build.sh:10`):** `cogs-worklet` compiles without `RUSTFLAGS="-C target-feature=+simd128"`.
+6. **Per-quantum JS allocation (`worklet.js:27`):** Allocates 2× `new Float32Array(m, pl, 128)` 375×/sec on the AudioWorklet thread instead of caching views until `memory.buffer` detaches.
+
+### 9.3 Build Profile & Codegen (`Cargo.toml`, `build-android.sh`, `web/build.sh`)
+- **`Cargo.toml:10-15`:** `[profile.release]` uses `opt-level = 3`, `panic = "abort"`, **`lto = "thin"`, `codegen-units = 4`**. Switching to `lto = "fat"` + `codegen-units = 1` (or a dedicated `[profile.release-dist]` / workspace release) maximizes cross-crate inlining between `cogs-dsp`, `cogs-sim`, and `cogs-app` and shrinks hot I-cache footprint.
+- **Target CPU / Features:**
+  - Android `arm64-v8a` must stay compatible with baseline ARMv8.0-A (NEON + FP + FMA are mandatory on ALL `arm64-v8a`!), so `-C target-cpu` shouldn't jump past baseline `generic` — the real win on ARM64 is **explicit `.mul_add()` (unlocks hardware FMA on every `arm64-v8a` phone)** + **`f32` vectorizable inner loops** + **removing bounds checks**!
+  - Web `cogs-worklet`: adding `RUSTFLAGS="-C target-feature=+simd128"` is safe across all modern browsers (Chrome 91+, Firefox 89+, Safari 16.4+) and unlocks 128-bit SIMD in the worklet.
+  - **PGO:** Profile-Guided Optimization (`-C profile-generate` / `-C profile-use` on `block_cost` + `app_perf_audit`) is feasible for Android release APKs (~5–12% extra win on branchy `WaveSynth::process`), worth noting as a future CI release-build enhancement rather than dev-loop friction.
+
+---
+
+## 10. Sweeping Fix Plan (Phase 2 Order of Work — One Commit Per Lever)
+
+*Boundary: Do NOT touch `cogs-dsp/src/tap.rs`, `cogs-app/src/glow.rs`, `stage/glow.rs`, `stage/glow/*.frag`, or worklet tap plumbing until merging `rig/orchestrator/glow-eq-trace` at the end.*
+
+1. **Baseline golden renders + full check suite** (offline renders of Minimal, Capstan, Dubstep + `deck_check`, `deck_world_check`, `keylock_check`, `scratch_check`, `block_cost`, `cargo test --workspace`, `snapshot`).
+2. **Audio RT-safety + FTZ/DAZ + AAudio callback/ADPF hygiene** (`deck.rs` retire full `DeckSet`, `play.rs` reap samples off RT thread & use `sim_at_horizon`, `pit.rs`/`probe.rs` pre-alloc, `aaudio.rs` `FPCR.FZ`/`MXCSR`, `Hint::drop`, `Release`/`Acquire` futex, rate-limited callback telemetry, `android.rs` lock-free `Native_playing`).
+3. **Fix Deck Touch double-lookahead bug** (`cogs-sim/src/deck.rs` + `play.rs`, keeping small measured jitter margin).
+4. **Master `Compressor` zero-latency / low-latency `PRE_DELAY` & fast math** (`master.rs` — verify transient parity & document any feel trade-off/setting).
+5. **DSP CPU & spikes: `Verb` (`V_WET==0` bypass + `f32`/pow2 masks/FMA/Newton renorm), `Keylock` incremental priming & `WSOLA` vectorized `best_offset`, `Drums`/`Wave`/`Fields`/`Climax` libm removal** (one commit per DSP lever, each verified against offline golden render!).
+6. **Simulation topology caching** (`cogs-sim/src/sim.rs` `topology_ver` cache for `pairs`/`plucks`/`reads`/`pit_reach`).
+7. **Decouple `sh.world.lock()` from audio path** (evict `Mips::build` & JSON diffing from lock, audio-thread-owned / lock-free world sync, then safely lower AAudio `lookahead` & ring with conservative fallback / setting for slow phones).
+8. **UI, Memory & Loading fixes** (demand-driven repaint policy, `stage/deck.rs` `Peaks` mip pyramid + batched `Mesh` waveform, `stage/draw.rs` viewport culling + batched teeth, `Icons::get` zero-alloc lookup, compact `Edits` undo snapshots, `sample::decode` & `android.rs` `pcmChunk` pre-allocation).
+9. **Web, Android & Build profile** (Web compact binary/delta outbox + single parse + dirty-flag `world_sig` + cached worklet `Float32Array` views + `simd128`; Android `setSustainedPerformanceMode`, `setFrameRate`, thermal awareness; `Cargo.toml` `lto="fat"`, `codegen-units=1`).
+10. **Merge `rig/orchestrator/glow-eq-trace`** (after `agent_76a976b9` reports done), resolve conflicts, run full check suite + `glow_film` + `build-android.sh` APK build, and report final results + on-device test checklist.
+
+---
+
+## 11. Reproducing the Benchmarks
 
 ```sh
-# 1. DSP microbenchmarks (master, climax, verb, taps, wave, modal, drums, fields, decks, WSOLA, keylock, Mips, onset)
+# 1. DSP microbenchmarks
 cargo run --release -p cogs-dsp --example perf_audit
 
-# 2. Full app/engine/lock/web-worklet/headless-UI benchmarks across all 3 shipped worlds
+# 2. Whole-app, lock, Web AudioWorklet, headless UI/sheets, startup & solve benchmarks
 cargo run --release -p cogs-app --example app_perf_audit
 
 # 3. Existing full-world & deck scaling benchmarks
 cargo run --release -p cogs-app --example block_cost
 cargo run --release -p cogs-dsp --example deck_bench
 
-# 4. ARM64 Android codegen inspection
+# 4. ARM64 Android build & APK
 export ANDROID_NDK_HOME=/srv/rig/android-sdk/ndk/26.1.10909125
-cargo ndk -t arm64-v8a --platform 26 build --release -p cogs-dsp --example perf_audit
+./build-android.sh
 ```

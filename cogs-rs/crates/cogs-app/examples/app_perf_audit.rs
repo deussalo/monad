@@ -154,11 +154,20 @@ fn bench_web_worklet(name: &str, src: &str) {
     );
 }
 
-fn bench_ui_stage(label: &str, src: &str, open_deck: bool, paused: bool) {
-    let mut text = src.to_string();
-    let mut deck_id = None;
+#[derive(Clone, Copy)]
+enum UiMode {
+    Plain,
+    DeckSheet { secs: f64, loop_len: f64 },
+    NotesRoll,
+    Bezel,
+    Panel,
+}
+
+fn bench_ui_stage(label: &str, world_src: &str, mode: UiMode, paused: bool) {
+    let mut text = world_src.to_string();
+    let mut deck_id: Option<u32> = None;
     let mut lib = SampleLib::default();
-    if open_deck {
+    if let UiMode::DeckSheet { secs, loop_len } = mode {
         let mut j: serde_json::Value = serde_json::from_str(&text).unwrap();
         let probe = World::from_str(&text).unwrap();
         if let Some(on) = probe.readers.first().and_then(|r| r.on) {
@@ -166,20 +175,26 @@ fn bench_ui_stage(label: &str, src: &str, open_deck: bool, paused: bool) {
                 if c["id"].as_u64() == Some(on as u64) {
                     c["track"]["dots"] = serde_json::json!([]);
                     c["track"]["deck"] = serde_json::json!({
-                        "sample": "beat.wav", "start": 1.0, "len": 2.0, "level": 0.8,
-                        "cues": [[0.0, 2.0], [4.0, 1.0]], "snap": true
+                        "sample": "beat.wav", "start": 1.0, "len": loop_len, "level": 0.8,
+                        "cues": [[0.0, loop_len], [4.0, 1.0]], "snap": true
                     });
                 }
             }
             j["readers"].as_array_mut().unwrap().retain(|r| r["on"].as_u64() != Some(on as u64));
             text = j.to_string();
             deck_id = Some(on);
-            // build synthetic 8 s sample peaks
-            let n = (8.0 * 44100.0) as usize;
+            let n = (44100.0 * secs) as usize;
             let s_l: Vec<f32> = (0..n).map(|i| ((i as f64 * 0.05).sin() * 0.4) as f32).collect();
             let smp = Sample { r: s_l.clone(), l: s_l, sr: 44100.0 };
+            let t_ons = Instant::now();
             let ons = onset::detect(&smp);
-            lib.peaks.insert("beat.wav".into(), Peaks::with_onsets(&smp, &ons));
+            let ons_ms = t_ons.elapsed().as_secs_f64() * 1000.0;
+            let t_pk = Instant::now();
+            let pk = Peaks::with_onsets(&smp, &ons);
+            let pk_ms = t_pk.elapsed().as_secs_f64() * 1000.0;
+            println!("    [setup {secs:.0}s stereo] onset={ons_ms:.2}ms | Peaks::with_onsets={pk_ms:.2}ms | fine={} ({:.2} MB) | bins={}",
+                pk.fine.len(), (pk.fine.len() * 4) as f64 / (1024.0 * 1024.0), pk.bins.len());
+            lib.peaks.insert("beat.wav".into(), pk);
         }
     }
     let mut w = World::from_str(&text).unwrap();
@@ -190,10 +205,29 @@ fn bench_ui_stage(label: &str, src: &str, open_deck: bool, paused: bool) {
     let mut io = StageIo { heard: 0.0, safe_top: 28.0, safe_bottom: 16.0, busy: false, recording: false, can_record: false, midi_label: Some("MIDI"), midi_connected: false };
     stage.loaded(&w);
     stage.fit_now(&mut w, size, &io);
-    if let Some(id) = deck_id {
-        stage.lib = Arc::new(lib);
-        stage.sel = Some(Sel::Cog(id));
-        stage.open_deck(&w);
+    match mode {
+        UiMode::Plain => {}
+        UiMode::DeckSheet { .. } => {
+            if let Some(id) = deck_id {
+                stage.lib = Arc::new(lib);
+                stage.sel = Some(Sel::Cog(id));
+                stage.open_deck(&w);
+            }
+        }
+        UiMode::NotesRoll => {
+            if let Some(c) = w.cogs.iter().find(|c| c.track.is_some()) {
+                stage.sel = Some(Sel::Cog(c.id));
+                stage.open_notes(&w);
+            }
+        }
+        UiMode::Bezel => {
+            if let Some(c) = w.cogs.first() {
+                stage.sel = Some(Sel::Cog(c.id));
+            }
+        }
+        UiMode::Panel => {
+            stage.toggle_panel();
+        }
     }
 
     let ctx = egui::Context::default();
@@ -243,9 +277,46 @@ fn bench_ui_stage(label: &str, src: &str, open_deck: bool, paused: bool) {
     show_us.sort_by(f64::total_cmp);
     tess_us.sort_by(f64::total_cmp);
     println!(
-        "  {label:<28} Stage::show p50={:6.1}us p99={:6.1}us | tess p50={:6.1}us | shapes={shapes_cnt:4} verts={verts_cnt:5} tris={tris_cnt:5} | repaint_0ms={repaint_requested}/60",
+        "  {label:<32} show p50={:6.1}us p99={:6.1}us | tess p50={:6.1}us | shapes={shapes_cnt:4} verts={verts_cnt:5} tris={tris_cnt:5} | repaint={repaint_requested}/60",
         pct_sorted(&show_us, 0.5), pct_sorted(&show_us, 0.99), pct_sorted(&tess_us, 0.5)
     );
+}
+
+fn bench_startup_and_sim() {
+    println!("\n[5] Startup, Loading, Solve & Icon Rasterization");
+    for (name, src) in cogs::WORLDS {
+        let mut load_us = Vec::new();
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let w = World::from_str(src).unwrap();
+            load_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+            std::hint::black_box(w);
+        }
+        load_us.sort_by(f64::total_cmp);
+
+        let mut w = World::from_str(src).unwrap();
+        let mut solve_us = Vec::new();
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            w.solve();
+            solve_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+        }
+        solve_us.sort_by(f64::total_cmp);
+        println!(
+            "  {name:<20} World::from_str p50={:6.1}us ({:5} B) | World::solve p50={:5.1}us p99={:5.1}us",
+            pct_sorted(&load_us, 0.5), src.len(), pct_sorted(&solve_us, 0.5), pct_sorted(&solve_us, 0.99)
+        );
+    }
+    let ctx = egui::Context::default();
+    let mut icons = cogs::stage::icons::Icons::default();
+    let sample_icons = ["play", "pause", "undo", "redo", "cog", "arm", "pad", "reader", "belt", "string", "cam", "pit", "probe", "field", "deck", "notes", "trash", "menu", "share", "link"];
+    let t0 = Instant::now();
+    let mut hit = 0usize;
+    for name in sample_icons {
+        if icons.get(&ctx, name, false).is_some() { hit += 1; }
+    }
+    let ic_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("  Icons cold raster ({hit} icons @ 72x72 4x4 SS): {ic_ms:.2} ms total ({:.2} ms/icon)", ic_ms / hit.max(1) as f64);
 }
 
 fn main() {
@@ -270,8 +341,14 @@ fn main() {
 
     println!("\n[4] Headless UI CPU cost (1080x2340 @ ppp=3, Stage::show runs UNDER sh.world.lock()!)");
     for (name, src) in cogs::WORLDS {
-        bench_ui_stage(name, src, false, false);
+        bench_ui_stage(name, src, UiMode::Plain, false);
     }
-    bench_ui_stage("Minimal + Deck Sheet open", cogs::WORLDS[0].1, true, false);
-    bench_ui_stage("Capstan (PAUSED, idle!)", cogs::WORLDS[1].1, false, true);
+    bench_ui_stage("Minimal + Deck Sheet (2s smp)", cogs::WORLDS[0].1, UiMode::DeckSheet { secs: 2.0, loop_len: 1.0 }, false);
+    bench_ui_stage("Minimal + Deck Sheet (60s/8s!)", cogs::WORLDS[0].1, UiMode::DeckSheet { secs: 60.0, loop_len: 8.0 }, false);
+    bench_ui_stage("Capstan + Notes Roll Sheet", cogs::WORLDS[1].1, UiMode::NotesRoll, false);
+    bench_ui_stage("Capstan + Bezel Selected", cogs::WORLDS[1].1, UiMode::Bezel, false);
+    bench_ui_stage("Capstan + Panel Sheet", cogs::WORLDS[1].1, UiMode::Panel, false);
+    bench_ui_stage("Capstan (PAUSED, idle!)", cogs::WORLDS[1].1, UiMode::Plain, true);
+
+    bench_startup_and_sim();
 }
