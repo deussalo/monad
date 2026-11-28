@@ -365,14 +365,15 @@ impl World {
         let Some(cg) = self.cogs.get(c) else { return };
         let Some(d) = cg.deck() else { return };
         let (id, dir, n, w) = (cg.id, d.dir(), d.roll_n(), cg.w);
+        let ahead = if self.clock.ahead.is_finite() { self.clock.ahead.max(0.0) } else { 0.0 };
         if release {
-            // the audio reaches the finger's last place a touch delay from now, and runs on from there as thrown: the
-            // disc now is that far short of it, so its program, sent from here on, picks up where the audio is
+            // the audio reaches the finger's last place TOUCH_AHEAD past the rendering frame (`sim_t - ahead`), and
+            // runs on from there as thrown: set the disc's phase at `sim_t` so its program meets `a` at that frame.
             let lead = self.clock.sim_t - self.clock.view;
             let lead = if lead.is_finite() { lead } else { 0.0 };
-            self.set_phase(c, crate::wrap(a - w * (TOUCH_AHEAD + lead)));
+            self.set_phase(c, crate::wrap(a - w * (TOUCH_AHEAD - ahead + lead)));
         }
-        let t = self.clock.sim_t + TOUCH_AHEAD;
+        let t = self.clock.sim_t - ahead + TOUCH_AHEAD;
         for (k, phi) in d.styluses.iter().enumerate() {
             if self.touches.len() >= TOUCH_QUEUE { self.touches.remove(0); }
             self.touches.push(DeckTouch { stylus: stylus_id(id, k), t, ph: n * dir * (a - phi) / TAU, release });
@@ -400,5 +401,36 @@ mod cue_mods_tests {
         // a new loop on the pad drops its settings
         d.set_cue(1, Some((2.0, 0.5)));
         assert!(!d.cue_mods(1).any());
+    }
+
+    #[test]
+    fn deck_touch_does_not_double_count_lookahead() {
+        let mut w = World::demo();
+        let ci = 0;
+        w.cogs[ci].track = Some(deck_track());
+        w.solve();
+        let omega = w.cogs[ci].w;
+        assert!(omega.abs() > 0.0);
+        let sr = 48_000.0;
+        let f0 = 4800.0;
+        let look_s = 0.024;
+        let h = f0 + look_s * sr;
+        w.clock.sim_t = 1.0;
+        w.clock.view = 1.0 - look_s - 0.010;
+        w.clock.ahead = look_s;
+
+        // Touch point lands at f0 + TOUCH_AHEAD * sr, NOT h + TOUCH_AHEAD * sr
+        let a = 1.234;
+        w.deck_touch(ci, a, false);
+        let pt = w.touches.pop().unwrap();
+        let f_touch = h + (pt.t - w.clock.sim_t) * sr;
+        assert!((f_touch - (f0 + TOUCH_AHEAD * sr)).abs() < 1e-6, "got {f_touch}, want {}", f0 + TOUCH_AHEAD * sr);
+
+        // Release sets phase so DeckProg evaluated at f_touch meets `a` seamlessly
+        w.deck_touch(ci, a, true);
+        let pt_rel = w.touches.pop().unwrap();
+        let f_rel = h + (pt_rel.t - w.clock.sim_t) * sr;
+        let prog_at_rel = crate::wrap(w.cogs[ci].th + omega * (f_rel - h) / sr);
+        assert!(apart(prog_at_rel, a) < 1e-9, "release phase mismatch: {prog_at_rel} vs {a}");
     }
 }

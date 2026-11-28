@@ -593,6 +593,9 @@ pub struct Clock {
     pub paused: bool,
     /// Paused on the start by `to_start`, with nothing played since: plates turned now set their start.
     pub at_start: bool,
+    /// How far ahead of the rendering audio frame `sim_t` sits (`horizon - f0` in seconds): updated by the audio
+    /// thread so `deck_touch` stamps touch points relative to `f0` instead of adding lookahead twice.
+    pub ahead: f64,
 }
 
 #[derive(Clone, Debug, Default)]

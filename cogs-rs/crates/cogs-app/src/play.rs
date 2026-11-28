@@ -621,6 +621,7 @@ impl Render {
                     if frames > 0 { w.advance(t1, &mut |e: Event| buf.push(e)) }
                     self.sim_at_horizon = w.clock.sim_t;
                     let ahead = want.max(self.horizon) - end;
+                    w.clock.ahead = ahead as f64 / self.sr;
                     let heard = (w.clock.sim_t - ahead as f64 / self.sr - latency - dt).max(0.);
                     self.sh.meters.heard.store(heard.to_bits(), Relaxed);
                     Some((buf, t0, t1, frames))
@@ -628,6 +629,7 @@ impl Render {
                     let h = w.clock.view;
                     self.sim_at_horizon = w.clock.sim_t;
                     self.horizon = self.horizon.max(want);
+                    w.clock.ahead = self.horizon.saturating_sub(end) as f64 / self.sr;
                     self.sh.paused.store(true, Relaxed);
                     self.sh.meters.heard.store(h.to_bits(), Relaxed);
                     None
