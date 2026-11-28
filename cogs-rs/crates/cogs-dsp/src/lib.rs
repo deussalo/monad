@@ -50,6 +50,102 @@ pub(crate) fn fmadd(a: f64, b: f64, c: f64) -> f64 {
     { a * b + c }
 }
 
+/// Zero-LUT, zero-libm `2^x` (<3e-10 relative error across [-1020, 1020]).
+#[inline(always)]
+pub(crate) fn fast_exp2(x: f64) -> f64 {
+    const MAGIC: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
+    if x < -1020.0 { return 0.0; }
+    let x = if x > 1020.0 { 1020.0 } else { x };
+    let kf = (x + MAGIC) - MAGIC;
+    let k = kf as i64;
+    let r = (x - kf) * std::f64::consts::LN_2;
+    let p = fmadd(1.0 / 40_320.0, r, 1.0 / 5_040.0);
+    let p = fmadd(p, r, 1.0 / 720.0);
+    let p = fmadd(p, r, 1.0 / 120.0);
+    let p = fmadd(p, r, 1.0 / 24.0);
+    let p = fmadd(p, r, 1.0 / 6.0);
+    let p = fmadd(p, r, 0.5);
+    let p = fmadd(p, r, 1.0);
+    let p = fmadd(p, r, 1.0);
+    let scale = f64::from_bits(((k + 1023) as u64) << 52);
+    p * scale
+}
+
+/// Zero-LUT, zero-libm `e^x` (<3e-10 relative error).
+#[inline(always)]
+pub(crate) fn fast_exp(x: f64) -> f64 { fast_exp2(x * std::f64::consts::LOG2_E) }
+
+/// Zero-LUT, zero-libm `10^x` (<3e-10 relative error).
+#[inline(always)]
+pub(crate) fn fast_exp10(x: f64) -> f64 { fast_exp2(x * std::f64::consts::LOG2_10) }
+
+/// Zero-LUT, zero-libm `log2(x)` for positive finite `x` (<2e-9 abs error).
+#[inline(always)]
+pub(crate) fn fast_log2(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let mut e = (((bits >> 52) & 0x7ff) as i64) - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    if m >= std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let p = fmadd(1.0 / 9.0, u2, 1.0 / 7.0);
+    let p = fmadd(p, u2, 1.0 / 5.0);
+    let p = fmadd(p, u2, 1.0 / 3.0);
+    let ln_m = 2.0 * u * fmadd(p, u2, 1.0);
+    fmadd(ln_m, std::f64::consts::LOG2_E, e as f64)
+}
+
+/// Zero-LUT, zero-libm `sin(2*pi*t)` for any finite `|t| < 2^51` (<1e-9 abs error).
+#[inline(always)]
+pub(crate) fn fast_sin_turns(t: f64) -> f64 {
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    let kf = (t + MAGIC) - MAGIC;
+    let mut u = t - kf;
+    if u > 0.25 { u = 0.5 - u; } else if u < -0.25 { u = -0.5 - u; }
+    let x = std::f64::consts::TAU * u;
+    let x2 = x * x;
+    let p = fmadd(1.0 / 6_227_020_800.0, x2, -1.0 / 39_916_800.0);
+    let p = fmadd(p, x2, 1.0 / 362_880.0);
+    let p = fmadd(p, x2, -1.0 / 5_040.0);
+    let p = fmadd(p, x2, 1.0 / 120.0);
+    let p = fmadd(p, x2, -1.0 / 6.0);
+    x * fmadd(p, x2, 1.0)
+}
+
+/// Zero-LUT, zero-libm `cos(2*pi*t)` (<1e-9 abs error).
+#[inline(always)]
+pub(crate) fn fast_cos_turns(t: f64) -> f64 { fast_sin_turns(t + 0.25) }
+
+/// Zero-LUT, zero-libm `sin(x)` in radians (<1e-9 abs error).
+#[inline(always)]
+pub(crate) fn fast_sin_rad(x: f64) -> f64 { fast_sin_turns(x * (1.0 / std::f64::consts::TAU)) }
+
+/// Zero-LUT, zero-libm `tan(2*pi*t)` for `|t| < 0.245` (<1e-8 abs error).
+#[inline(always)]
+pub(crate) fn fast_tan_turns(t: f64) -> f64 { fast_sin_turns(t) / fast_cos_turns(t) }
+
+#[inline(always)]
+fn pade76_tanh(x: f64) -> f64 {
+    let x2 = x * x;
+    let num = x * fmadd(fmadd(fmadd(1.0, x2, 378.0), x2, 17_325.0), x2, 135_135.0);
+    let den = fmadd(fmadd(fmadd(28.0, x2, 3_150.0), x2, 62_370.0), x2, 135_135.0);
+    num / den
+}
+
+/// Zero-LUT, zero-libm `tanh(x)` (<1.5e-7 abs error across all finite reals).
+#[inline(always)]
+pub(crate) fn fast_tanh(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= 2.5 { return pade76_tanh(x); }
+    if ax >= 10.0 { return 1.0_f64.copysign(x); }
+    let t = pade76_tanh(0.25 * x);
+    let t = (2.0 * t) / fmadd(t, t, 1.0);
+    (2.0 * t) / fmadd(t, t, 1.0)
+}
+
 /// Enable hardware flush-to-zero (FTZ) and denormals-are-zero (DAZ) on the current audio thread
 /// so decaying filter tails never trigger denormal microcode traps.
 #[inline]

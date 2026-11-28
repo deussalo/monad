@@ -64,7 +64,10 @@ struct Slot {
     verb: Option<Box<Verb>>, verb_fresh: bool, dz: [f64; 4], crush: [f64; 2], crush_n: u64, tl: Vec<f32>, tr: Vec<f32>,
 }
 
-pub struct Fields { fs: f64, slots: Vec<Slot>, verbs: Vec<Box<Verb>>, hits: Vec<(u64, usize, f64, f64)>, zero: Vec<f32>, pub bpm: f64 }
+pub struct Fields {
+    fs: f64, slots: Vec<Slot>, verbs: Vec<Box<Verb>>, hits: Vec<(u64, usize, f64, f64)>, zero: Vec<f32>, pub bpm: f64,
+    gq_n: usize, gq: f64, d_hc: f64, d_gt: f64, dist_hc: f64,
+}
 impl Fields {
     pub fn new(fs: f64, verbs: usize, max_block: usize) -> Self {
         let n = (fs * 3.2).ceil() as usize;
@@ -74,11 +77,12 @@ impl Fields {
                 dlp: [0.; 2], dhp: [0.; 2], verb: None, verb_fresh: false, dz: [0.; 4], crush: [0.; 2], crush_n: 0, tl: vec![0.; max_block], tr: vec![0.; max_block] }).collect(),
             verbs: (0..verbs).map(|_| Box::new(Verb::new(fs, &VerbParams::default()))).collect(),
             hits: Vec::with_capacity(512), zero: vec![0.; max_block], bpm: 120.,
+            gq_n: 0, gq: 0., d_hc: 1. - (-TAU * 90. / fs).exp(), d_gt: 1. - (-1. / (fs * 0.12)).exp(), dist_hc: 1. - (-TAU * 25. / fs).exp(),
         }
     }
     fn verb_params(p: &FieldParams, k: f64) -> [(usize, f64); 6] {
         [(V_MODE, p.verb_mode as f64), (V_COLOR, p.verb_color as f64), (V_WET, 1.), (V_SIZE, (p.size + 0.35 * k).clamp(0., 1.)),
-            (V_DECAY, (p.decay * 2f64.powf(1.3 * k)).max(0.2)), (V_PREDELAY, (p.predelay * (1. - 0.6 * k)).max(0.))]
+            (V_DECAY, (p.decay * crate::fast_exp2(1.3 * k)).max(0.2)), (V_PREDELAY, (p.predelay * (1. - 0.6 * k)).max(0.))]
     }
     /// A field's effect for a slot, or None: the slot is free.
     pub fn set(&mut self, slot: usize, p: Option<FieldParams>) {
@@ -108,6 +112,8 @@ impl Fields {
             if at < end { if let Some(s) = self.slots.get_mut(k) { s.tq += a.clamp(0.35, 1.) * (q - s.tq); } self.hits.swap_remove(i); } else { i += 1; }
         }
         let fs = self.fs; let bpm = self.bpm;
+        if self.gq_n != n { self.gq_n = n; self.gq = 1. - crate::fast_exp(-(n as f64) / (fs * 0.06)); }
+        let gq = self.gq; let (d_hc, d_gt, dist_hc) = (self.d_hc, self.d_gt, self.dist_hc);
         for k in 0..FIELD_SLOTS {
             let s = &mut self.slots[k];
             let Some(p) = s.p else { continue };
@@ -121,10 +127,10 @@ impl Fields {
                 _ => 0.05 * fs,
             };
             if s.quiet > tail { continue; }
-            let gq = 1. - (-(n as f64) / (fs * 0.06)).exp(); s.q += (s.tq - s.q) * gq;
+            s.q += (s.tq - s.q) * gq;
             let d = p.diffuse.clamp(0., 1.); let kk = d * (2. * s.q - 1.); s.k = kk; let lv = p.level;
             match s.mode {
-                0 => delay(s, &p, kk, inl, inr, out_l, out_r, n, bpm, lv, fs),
+                0 => delay(s, &p, kk, inl, inr, out_l, out_r, n, bpm, lv, fs, d_hc, d_gt),
                 1 => {
                     if s.verb.is_none() { s.verb = self.verbs.pop(); s.verb_fresh = true; }
                     let Some(v) = s.verb.as_mut() else { continue };
@@ -133,56 +139,107 @@ impl Fields {
                     else { for (i, x) in vp { v.set_one(i, x); } }
                     s.tl[..n].fill(0.); s.tr[..n].fill(0.);
                     v.process(inl, inr, &mut s.tl[..n], &mut s.tr[..n], n);
-                    for j in 0..n { out_l[j] += s.tl[j] * lv as f32; out_r[j] += s.tr[j] * lv as f32; }
+                    let lvf = lv as f32;
+                    for j in 0..n { out_l[j] += s.tl[j] * lvf; out_r[j] += s.tr[j] * lvf; }
                 }
-                _ => dist(s, &p, kk, inl, inr, out_l, out_r, n, lv, fs),
+                _ => dist(s, &p, kk, inl, inr, out_l, out_r, n, lv, fs, dist_hc),
             }
         }
     }
 }
 /// A tape-ish delay: its length glides, so where the strikes fall bends the echoes' pitch as they move.
 #[allow(clippy::too_many_arguments)]
-fn delay(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, bpm: f64, lv: f64, fs: f64) {
+fn delay(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, bpm: f64, lv: f64, fs: f64, hc: f64, g_t: f64) {
     let nn = s.dl.len();
+    let nnf = nn as f64;
     s.d_dirty = true;
     let t0 = match p.sync { Some(b) if b > 0. => 60. / bpm * b, _ => (if p.time != 0. { p.time } else { 0.375 }).max(0.02) };
-    let t = (t0 * 2f64.powf(0.5 * k) * fs).max(8.).min((nn - 4) as f64);
+    let t = (t0 * crate::fast_exp2(0.5 * k) * fs).max(8.).min((nn - 4) as f64);
     if s.d_t < 0. { s.d_t = t; }
     let fb = (p.fb + 0.25 * k).clamp(0., 0.95); let tone = (p.tone - 0.25 * k).clamp(0., 1.);
-    let lc = 1. - (-TAU * (0.45 * fs).min(500. * 2f64.powf(tone * 5.)) / fs).exp(); let hc = 1. - (-TAU * 90. / fs).exp(); let g_t = 1. - (-1. / (fs * 0.12)).exp();
+    let lc = 1. - crate::fast_exp(-TAU * (0.45 * fs).min(500. * crate::fast_exp2(tone * 5.)) / fs);
     let (mut w, mut d_t) = (s.dw, s.d_t); let [mut l1, mut l2] = s.dlp; let [mut h1, mut h2] = s.dhp;
+    let ping = p.ping;
+    let dl = &mut s.dl; let dr = &mut s.dr;
     for j in 0..n {
-        d_t += (t - d_t) * g_t;
-        let pos = w as f64 - d_t; let i = pos.floor() as i64; let f = pos - i as f64; let a = i.rem_euclid(nn as i64) as usize; let b = if a + 1 == nn { 0 } else { a + 1 };
-        let yl = s.dl[a] as f64 + (s.dl[b] - s.dl[a]) as f64 * f; let yr = s.dr[a] as f64 + (s.dr[b] - s.dr[a]) as f64 * f;
-        l1 += (yl - l1) * lc; l2 += (yr - l2) * lc; h1 += (l1 - h1) * hc; h2 += (l2 - h2) * hc;
-        let el = ((l1 - h1) * fb).tanh(); let er = ((l2 - h2) * fb).tanh();
-        if p.ping { let m = (inl[j] + inr[j]) as f64 * 0.5; s.dl[w] = (m + er) as f32; s.dr[w] = el as f32; }
-        else { s.dl[w] = (inl[j] as f64 + el) as f32; s.dr[w] = (inr[j] as f64 + er) as f32; }
-        l[j] += (yl * lv) as f32; r[j] += (yr * lv) as f32; w = if w + 1 == nn { 0 } else { w + 1 };
+        d_t = crate::fmadd(t - d_t, g_t, d_t);
+        let mut pos = w as f64 - d_t;
+        if pos < 0. { pos += nnf; }
+        let mut a = pos as usize;
+        let f = pos - a as f64;
+        if a >= nn { a = 0; }
+        let b = if a + 1 == nn { 0 } else { a + 1 };
+        let d0 = dl[a] as f64; let r0 = dr[a] as f64;
+        let yl = crate::fmadd((dl[b] as f64) - d0, f, d0);
+        let yr = crate::fmadd((dr[b] as f64) - r0, f, r0);
+        l1 = crate::fmadd(yl - l1, lc, l1); l2 = crate::fmadd(yr - l2, lc, l2);
+        h1 = crate::fmadd(l1 - h1, hc, h1); h2 = crate::fmadd(l2 - h2, hc, h2);
+        let el = crate::fast_tanh((l1 - h1) * fb); let er = crate::fast_tanh((l2 - h2) * fb);
+        if ping { let m = (inl[j] + inr[j]) as f64 * 0.5; dl[w] = (m + er) as f32; dr[w] = el as f32; }
+        else { dl[w] = (inl[j] as f64 + el) as f32; dr[w] = (inr[j] as f64 + er) as f32; }
+        l[j] += (yl * lv) as f32; r[j] += (yr * lv) as f32;
+        w = if w + 1 == nn { 0 } else { w + 1 };
     }
     s.dw = w; s.d_t = d_t; s.dlp = [l1, l2]; s.dhp = [h1, h2];
 }
 /// Drive, shaped by its kind, then a tone low-pass and a DC block; nearer the centre drives harder and darker.
 #[allow(clippy::too_many_arguments)]
-fn dist(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, lv: f64, fs: f64) {
-    let kind = p.kind; let dr = (p.drive + 0.35 * k).clamp(0., 1.); let g = 1. + dr * dr * 40.; let inv = 1. / g.powf(if kind == 2 { 0.75 } else { 0.5 });
+fn dist(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, lv: f64, fs: f64, hc: f64) {
+    let kind = p.kind; let dr = (p.drive + 0.35 * k).clamp(0., 1.); let g = 1. + dr * dr * 40.;
+    let inv = if kind == 2 { 1. / (g.sqrt() * g).sqrt() } else { 1. / g.sqrt() };
     let tone = (p.tone - 0.2 * k).clamp(0., 1.);
-    let lc = 1. - (-TAU * (0.45 * fs).min(700. * 2f64.powf(tone * 4.8)) / fs).exp(); let hc = 1. - (-TAU * 25. / fs).exp();
-    let hold = 1 + (dr * 20.).floor() as u64; let bits = 2f64.powf(15. - dr * 12.);
-    for j in 0..n {
-        for ch in 0..2 {
-            let x = (if ch == 1 { inr[j] } else { inl[j] }) as f64 * g;
-            let mut y = match kind {
-                0 => (x + 0.18).tanh() - 0.178,
-                1 => (x * 0.6).sin(),
-                2 => (x * 1.5).clamp(-1., 1.),
-                _ => { if s.crush_n % hold == 0 { s.crush[ch] = crate::params::js_round((x * 0.3).tanh() * bits) / bits; } s.crush[ch] }
-            };
-            y *= if kind == 3 { 0.6 } else { inv };
-            s.dz[ch] += (y - s.dz[ch]) * lc; s.dz[2 + ch] += (s.dz[ch] - s.dz[2 + ch]) * hc; let o = s.dz[ch] - s.dz[2 + ch];
-            if ch == 1 { r[j] += (o * lv) as f32 } else { l[j] += (o * lv) as f32 }
+    let lc = 1. - crate::fast_exp(-TAU * (0.45 * fs).min(700. * crate::fast_exp2(tone * 4.8)) / fs);
+    let [mut z0, mut z1, mut z2, mut z3] = s.dz;
+    match kind {
+        0 => {
+            for j in 0..n {
+                let yl = (crate::fast_tanh(inl[j] as f64 * g + 0.18) - 0.178) * inv;
+                let yr = (crate::fast_tanh(inr[j] as f64 * g + 0.18) - 0.178) * inv;
+                z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
+                z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
+                l[j] += ((z0 - z2) * lv) as f32; r[j] += ((z1 - z3) * lv) as f32;
+            }
+            s.crush_n += n as u64;
         }
-        s.crush_n += 1;
+        1 => {
+            let g6 = g * 0.6;
+            for j in 0..n {
+                let yl = crate::fast_sin_rad(inl[j] as f64 * g6) * inv;
+                let yr = crate::fast_sin_rad(inr[j] as f64 * g6) * inv;
+                z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
+                z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
+                l[j] += ((z0 - z2) * lv) as f32; r[j] += ((z1 - z3) * lv) as f32;
+            }
+            s.crush_n += n as u64;
+        }
+        2 => {
+            let g15 = g * 1.5;
+            for j in 0..n {
+                let yl = (inl[j] as f64 * g15).clamp(-1., 1.) * inv;
+                let yr = (inr[j] as f64 * g15).clamp(-1., 1.) * inv;
+                z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
+                z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
+                l[j] += ((z0 - z2) * lv) as f32; r[j] += ((z1 - z3) * lv) as f32;
+            }
+            s.crush_n += n as u64;
+        }
+        _ => {
+            let hold = 1 + (dr * 20.) as u64;
+            let bits = crate::fast_exp2(15. - dr * 12.);
+            let inv_bits = 1. / bits;
+            let g3 = g * 0.3;
+            for j in 0..n {
+                if s.crush_n % hold == 0 {
+                    s.crush[0] = crate::params::js_round(crate::fast_tanh(inl[j] as f64 * g3) * bits) * inv_bits;
+                    s.crush[1] = crate::params::js_round(crate::fast_tanh(inr[j] as f64 * g3) * bits) * inv_bits;
+                }
+                let yl = s.crush[0] * 0.6; let yr = s.crush[1] * 0.6;
+                z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
+                z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
+                l[j] += ((z0 - z2) * lv) as f32; r[j] += ((z1 - z3) * lv) as f32;
+                s.crush_n += 1;
+            }
+        }
     }
+    s.dz = [z0, z1, z2, z3];
 }

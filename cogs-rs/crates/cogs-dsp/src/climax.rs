@@ -35,8 +35,10 @@ pub(crate) struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z: [f64;
 pub(crate) enum Bq { Lp, Hp, Ls, Hs }
 impl Biquad {
     pub fn new() -> Self { Biquad { b0: 1., ..Default::default() } }
+    #[cold]
+    #[inline(never)]
     pub fn set(&mut self, ty: Bq, fs: f64, f: f64, q: f64, db: f64) {
-        let w = 2. * PI * f.min(0.49 * fs) / fs; let (c, s) = (w.cos(), w.sin()); let a = 10f64.powf(db / 40.);
+        let turns = f.min(0.49 * fs) / fs; let (c, s) = (crate::fast_cos_turns(turns), crate::fast_sin_turns(turns)); let a = crate::fast_exp10(db * 0.025);
         let (b0, b1, b2, a0, a1, a2);
         match ty {
             Bq::Lp => { let al = s / (2. * q); b0 = (1. - c) / 2.; b1 = 1. - c; b2 = b0; a0 = 1. + al; a1 = -2. * c; a2 = 1. - al; }
@@ -54,43 +56,104 @@ impl Biquad {
         }
         self.b0 = b0 / a0; self.b1 = b1 / a0; self.b2 = b2 / a0; self.a1 = a1 / a0; self.a2 = a2 / a0;
     }
-    #[inline]
+    #[inline(always)]
     pub fn run(&mut self, x: f64, ch: usize) -> f64 {
-        let i = ch * 2; let y = self.b0 * x + self.z[i];
-        self.z[i] = self.b1 * x - self.a1 * y + self.z[i + 1]; self.z[i + 1] = self.b2 * x - self.a2 * y; y
+        let i = ch * 2;
+        let y = crate::fmadd(self.b0, x, self.z[i]);
+        self.z[i] = crate::fmadd(self.b1, x, crate::fmadd(-self.a1, y, self.z[i + 1]));
+        self.z[i + 1] = crate::fmadd(self.b2, x, -self.a2 * y);
+        y
+    }
+    #[inline(always)]
+    pub fn run_zero(&mut self, ch: usize) -> f64 {
+        let i = ch * 2;
+        let y = self.z[i];
+        self.z[i] = crate::fmadd(-self.a1, y, self.z[i + 1]);
+        self.z[i + 1] = -self.a2 * y;
+        y
     }
 }
 const SHELF: f64 = 1.;
+const INV_1_4: f64 = 1.0 / 1.4;
+const INV_1_8: f64 = 1.0 / 1.8;
 /// tanh, as a rational: within 2% and a fraction of the cost, flat at ±1 past 3.
-#[inline]
-fn ctanh(x: f64) -> f64 { if x > 3. { 1. } else if x < -3. { -1. } else { x * (27. + x * x) / (27. + 9. * x * x) } }
+#[inline(always)]
+fn ctanh(x: f64) -> f64 {
+    if x > 3. { 1. } else if x < -3. { -1. } else {
+        let x2 = x * x;
+        x * (27. + x2) / crate::fmadd(9., x2, 27.)
+    }
+}
+
+struct WetParams {
+    g: f64, inv_g: f64,
+    ca_on: bool, ca_k: f64,
+    sat_on: bool, sat_k: f64, sat_inv: f64,
+    low_on: bool, high_on: bool, air_on: bool,
+    ex_on: bool, ex_k: f64,
+}
 
 pub struct Climax {
     f2: f64, up: [Biquad; 2], dn: [Biquad; 2], low_s: Biquad, high_s: Biquad, air_s: Biquad, ex1: Biquad, ex2: Biquad, ex3: Biquad,
     tf_a: f64, tf: [f64; 2], env_a: f64, env_r: f64, env: [f64; 2], dc_a: f64, dc: [f64; 2], gc_a: f64, ms_in: f64, ms_out: f64, gc: f64,
-    p: [f64; 13], cur: [f64; 13], started: bool, byp: f64,
+    p: [f64; 13], t: [f64; 13], cur: [f64; 13], started: bool, moving: bool, glide_n: usize, glide_k: f64, byp: f64,
 }
 impl Climax {
+    fn target_from(p: &[f64; 13]) -> [f64; 13] {
+        let mut t = *p;
+        t[DRIVE] = crate::fast_exp10(p[DRIVE] * 0.05);
+        t[SAT] = p[SAT] * 0.01;
+        t[OUT] = crate::fast_exp10(p[OUT] * 0.05);
+        t[ON] = if p[ON] != 0. { 1. } else { 0. };
+        t
+    }
     pub fn new(fs: f64) -> Self {
         let f2 = fs * 2.;
         let mut up = [Biquad::new(); 2]; let mut dn = [Biquad::new(); 2];
         // 2x: a 4th-order Butterworth low-pass at 0.45 of the base rate, each way
         for (k, q) in [(0, 0.5412), (1, 1.3066)] { up[k].set(Bq::Lp, f2, 0.45 * fs, q, 0.); dn[k].set(Bq::Lp, f2, 0.45 * fs, q, 0.); }
+        let t = Self::target_from(&CLIMAX_DEFAULT);
         Climax { f2, up, dn, low_s: Biquad::new(), high_s: Biquad::new(), air_s: Biquad::new(), ex1: Biquad::new(), ex2: Biquad::new(), ex3: Biquad::new(),
             tf_a: 1. - (-2. * PI * 150. / f2).exp(), tf: [0.; 2], env_a: 1. - (-1. / (0.004 * f2)).exp(), env_r: 1. - (-1. / (0.06 * f2)).exp(), env: [0.; 2],
             dc_a: 1. - (-2. * PI * 8. / fs).exp(), dc: [0.; 2], gc_a: 1. - (-1. / (0.3 * f2)).exp(), ms_in: 1e-9, ms_out: 1e-9, gc: 1.,
-            p: CLIMAX_DEFAULT, cur: [0.; 13], started: false, byp: 1. }
+            p: CLIMAX_DEFAULT, t, cur: [0.; 13], started: false, moving: true, glide_n: 0, glide_k: 0., byp: 1. }
     }
-    pub fn set(&mut self, p: &ClimaxParams) { for i in 0..13 { if p.0[i].is_finite() { self.p[i] = p.0[i].clamp(CLIMAX_DEFS[i].2, CLIMAX_DEFS[i].3); } } }
+    pub fn set(&mut self, p: &ClimaxParams) {
+        let mut changed = false;
+        for i in 0..13 {
+            if p.0[i].is_finite() {
+                let v = p.0[i].clamp(CLIMAX_DEFS[i].2, CLIMAX_DEFS[i].3);
+                if v != self.p[i] { self.p[i] = v; changed = true; }
+            }
+        }
+        if changed {
+            self.t = Self::target_from(&self.p);
+            self.moving = true;
+        }
+    }
     /// Gains glide a block at a time toward their targets; the filters follow the same glide.
-    fn glide(&mut self, n: usize) {
-        let p = &self.p;
-        let mut t = *p; t[DRIVE] = 10f64.powf(p[DRIVE] / 20.); t[SAT] = p[SAT] / 100.; t[OUT] = 10f64.powf(p[OUT] / 20.); t[ON] = if p[ON] != 0. { 1. } else { 0. };
+    #[cold]
+    #[inline(never)]
+    fn glide_slow(&mut self, n: usize) {
+        let t = self.t;
         let first = !self.started;
         if first { self.started = true; self.cur = t; self.byp = t[ON]; }
-        let k = 1. - 0.75f64.powf(n as f64 / 128.);
+        if self.glide_n != n {
+            self.glide_n = n;
+            self.glide_k = 1. - crate::fast_exp2((0.75f64.log2()) * (n as f64 * (1.0 / 128.0)));
+        }
+        let k = self.glide_k;
         let mut moved = false;
-        for i in 0..13 { let d = t[i] - self.cur[i]; if d.abs() > 1e-6 { self.cur[i] += if d.abs() < 1e-4 { d } else { d * k }; moved = true; } }
+        let mut still_moving = false;
+        for i in 0..13 {
+            let d = t[i] - self.cur[i];
+            let ad = d.abs();
+            if ad > 1e-6 {
+                if ad < 1e-4 { self.cur[i] = t[i]; } else { self.cur[i] += d * k; still_moving = true; }
+                moved = true;
+            }
+        }
+        self.moving = still_moving;
         if moved || first {
             let (f2, c) = (self.f2, self.cur);
             // boost-only 0..10 as 0..+12 dB for the shelves, 0..+9 dB for Air
@@ -100,53 +163,73 @@ impl Climax {
         }
     }
     /// One sample of the wet path at 2x, channel ch.
-    #[inline]
-    fn wet(&mut self, x: f64, ch: usize) -> f64 {
-        let c = &self.cur;
-        let g = c[DRIVE]; let x0 = x; let mut y = x * g;
+    #[inline(always)]
+    fn wet(&mut self, x: f64, ch: usize, wp: &WetParams) -> f64 {
+        let x0 = x;
+        let mut y = x * wp.g;
         // the transformer: its low band saturates first and hardest
-        self.tf[ch] += (y - self.tf[ch]) * self.tf_a; let lo = self.tf[ch];
-        y += ctanh(lo * 1.4) / 1.4 - lo;
+        self.tf[ch] = crate::fmadd(y - self.tf[ch], self.tf_a, self.tf[ch]);
+        let lo = self.tf[ch];
+        y += crate::fmadd(ctanh(lo * 1.4), INV_1_4, -lo);
         // Class A: a little second harmonic, more as it is driven
-        if c[CLASSA] > 0.001 { y += c[CLASSA] * 0.12 * y * y / (1. + 0.25 * y * y); }
+        if wp.ca_on { let y2 = y * y; y += wp.ca_k * y2 / crate::fmadd(0.25, y2, 1.); }
         // saturation: tanh(k y)/k is unity when quiet and rounds the peaks
-        if c[SAT] > 0.001 { let k = c[SAT] * 2.2; y = ctanh(k * y) / k; }
-        y /= g;
+        if wp.sat_on { y = ctanh(wp.sat_k * y) * wp.sat_inv; }
+        y *= wp.inv_g;
         // matched in level to what came in, so drive and saturation change the colour and not the loudness
-        self.ms_in += (x0 * x0 - self.ms_in) * self.gc_a; self.ms_out += (y * y - self.ms_out) * self.gc_a; y *= self.gc;
-        if c[LOW] > 0.01 { y = self.low_s.run(y, ch); }
-        if c[HIGH] > 0.01 { y = self.high_s.run(y, ch); }
+        self.ms_in = crate::fmadd(x0 * x0 - self.ms_in, self.gc_a, self.ms_in);
+        self.ms_out = crate::fmadd(y * y - self.ms_out, self.gc_a, self.ms_out);
+        y *= self.gc;
+        if wp.low_on { y = self.low_s.run(y, ch); }
+        if wp.high_on { y = self.high_s.run(y, ch); }
         // the exciter: the band above Air, at unit level against its own envelope, bent, then only what is new kept
-        if c[EXCITE] > 0.001 {
+        if wp.ex_on {
             let u = self.ex1.run(y, ch); let h = self.ex2.run(u, ch); let a = h.abs();
-            self.env[ch] += (a - self.env[ch]) * if a > self.env[ch] { self.env_a } else { self.env_r };
-            let u = (h / (self.env[ch] + 1e-5)).clamp(-4., 4.);
-            let bent = (ctanh(1.8 * u) / 1.8 - u + 0.3 * u * u) * self.env[ch];
-            y += self.ex3.run(bent, ch) * c[EXCITE] * 0.25;
+            let env = crate::fmadd(a - self.env[ch], if a > self.env[ch] { self.env_a } else { self.env_r }, self.env[ch]);
+            self.env[ch] = env;
+            let u = (h / (env + 1e-5)).clamp(-4., 4.);
+            let bent = (crate::fmadd(ctanh(1.8 * u), INV_1_8, crate::fmadd(0.3 * u, u, -u))) * env;
+            y = crate::fmadd(self.ex3.run(bent, ch), wp.ex_k, y);
         }
-        if c[AIR] > 0.01 { self.air_s.run(y, ch) } else { y }
+        if wp.air_on { self.air_s.run(y, ch) } else { y }
     }
     /// In place, on a stereo block.
     pub fn run(&mut self, l: &mut [f32], r: &mut [f32]) {
         let n = l.len();
-        self.glide(n);
+        if self.moving { self.glide_slow(n); }
         let on = self.cur[ON];
         if on < 0.001 && self.byp < 0.001 { return; }
         let (mix, out) = (self.cur[MIX], self.cur[OUT]);
+        let c = self.cur;
+        let sat_on = c[SAT] > 0.001;
+        let sat_k = c[SAT] * 2.2;
+        let wp = WetParams {
+            g: c[DRIVE], inv_g: 1. / c[DRIVE],
+            ca_on: c[CLASSA] > 0.001, ca_k: c[CLASSA] * 0.12,
+            sat_on, sat_k, sat_inv: if sat_on { 1. / sat_k } else { 0. },
+            low_on: c[LOW] > 0.01, high_on: c[HIGH] > 0.01, air_on: c[AIR] > 0.01,
+            ex_on: c[EXCITE] > 0.001, ex_k: c[EXCITE] * 0.25,
+        };
         for s in 0..n {
-            self.byp += (on - self.byp) * 0.004; let b = self.byp;
-            if s & 15 == 0 { let m = if self.ms_in > 1e-8 { (self.ms_in / self.ms_out.max(1e-12)).sqrt() } else { 1. }; self.gc += (m.clamp(0.25, 4.) - self.gc) * 0.05; }
+            self.byp = crate::fmadd(on - self.byp, 0.004, self.byp); let b = self.byp;
+            if s & 15 == 0 {
+                let m = if self.ms_in > 1e-8 { (self.ms_in / self.ms_out.max(1e-12)).sqrt() } else { 1. };
+                self.gc = crate::fmadd(m.clamp(0.25, 4.) - self.gc, 0.05, self.gc);
+            }
             for ch in 0..2 {
                 let x = if ch == 1 { r[s] } else { l[s] } as f64;
-                let mut o = 0.;
-                for k in 0..2 {
-                    let u = self.up[0].run(if k == 1 { 0. } else { 2. * x }, ch); let v = self.up[1].run(u, ch);
-                    let m = v + (self.wet(v, ch) - v) * mix;
-                    let u = self.dn[0].run(m, ch); let d = self.dn[1].run(u, ch); if k == 0 { o = d; }
-                }
+                // k = 0
+                let u0 = self.up[0].run(2. * x, ch); let v0 = self.up[1].run(u0, ch);
+                let m0 = crate::fmadd(self.wet(v0, ch, &wp) - v0, mix, v0);
+                let d0 = self.dn[0].run(m0, ch); let o = self.dn[1].run(d0, ch);
+                // k = 1 (zero-stuffed)
+                let u1 = self.up[0].run_zero(ch); let v1 = self.up[1].run(u1, ch);
+                let m1 = crate::fmadd(self.wet(v1, ch, &wp) - v1, mix, v1);
+                let d1 = self.dn[0].run(m1, ch); let _ = self.dn[1].run(d1, ch);
                 // the DC the even harmonics leave, taken off
-                self.dc[ch] += (o - self.dc[ch]) * self.dc_a; o = (o - self.dc[ch]) * out;
-                let y = (x + (o - x) * b) as f32;
+                self.dc[ch] = crate::fmadd(o - self.dc[ch], self.dc_a, self.dc[ch]);
+                let oo = (o - self.dc[ch]) * out;
+                let y = crate::fmadd(oo - x, b, x) as f32;
                 if ch == 1 { r[s] = y } else { l[s] = y }
             }
         }
