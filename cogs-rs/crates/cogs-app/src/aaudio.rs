@@ -280,9 +280,9 @@ impl Source for Live {
     }
 }
 
-/// How far the machine runs ahead of the sound on this stream: enough to ride out the UI holding the world (15-20 ms seen
-/// on the phone on the fast path's 5 ms chunks, up to 40 ms in the normal stream's long blocks). It delays edits, not notes.
-fn lookahead(o: &Options, s: &Stream) -> u64 { o.look.unwrap_or((s.info.rate as f64 * if s.fast() { 0.024 } else { 0.048 }) as u64) }
+/// How far the machine runs ahead of the sound on this stream: enough to ride out UI/sync world locks without late notes.
+/// With Mips::build and Sync::step off the lock, 12 ms (fast) / 24 ms (normal) keeps safe margin while halving edit latency.
+fn lookahead(o: &Options, s: &Stream) -> u64 { o.look.unwrap_or((s.info.rate as f64 * if s.fast() { 0.012 } else { 0.024 }) as u64) }
 
 impl Feed {
     fn set_normal(&self, v: u32) { self.normal.store(v, Relaxed); self.target.store(v, Relaxed); self.low.store(v, Relaxed) }
@@ -381,7 +381,8 @@ fn machine(render: Render, sh: &Arc<Shared>, o: &Options, rate: i32) -> (Box<Liv
     if o.direct {
         return (Box::new(Live { machine: Machine::Here(render), sh: sh.clone() }), None);
     }
-    let chunk = o.chunk.unwrap_or((sr * 0.005) as u32);
+    // 4 ms = 192 frames @ 48 kHz: aligns cleanly with AAudio 96f/192f fast bursts (avoids 240-vs-192 beating)
+    let chunk = o.chunk.unwrap_or((sr * 0.004) as u32);
     let target = o.ring.unwrap_or(chunk * 2).max(chunk);
     let (tx, rx) = RingBuffer::<f32>::new(2 * (sr * 0.2) as usize);
     let feed = Arc::new(Feed::default());

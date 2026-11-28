@@ -291,14 +291,46 @@ fn num_m(j: &serde_json::Map<String, Value>, k: &str) -> f64 { j.get(k).and_then
 
 /// The sync step: what changed in the world since the last step goes to the audio thread, ready to use. On a thread
 /// every 20 ms (`start`), or called by the audio side where there are no threads.
+/// Direct zero-allocation conversion of a sim `Field` to DSP `FieldParams` (matches `FieldParams::from_json(&field_out(f))`).
+fn field_params_of(f: &cogs_sim::model::Field) -> FieldParams {
+    let mut p = FieldParams::default();
+    if let Some(m) = cogs_dsp::fields::FIELD_MODES.iter().position(|&x| x == f.mode) { p.mode = m as u8; }
+    p.sync = cogs_dsp::fields::FIELD_SYNCS.iter().find(|(k, _)| *k == f.sync).map(|&(_, v)| v);
+    if f.diffuse.is_finite() { p.diffuse = f.diffuse; }
+    if f.level.is_finite() { p.level = f.level; }
+    if f.time.is_finite() { p.time = f.time; }
+    if f.fb.is_finite() { p.fb = f.fb; }
+    if f.tone.is_finite() { p.tone = f.tone; }
+    p.ping = f.ping != 0.0 && !f.ping.is_nan();
+    if f.size.is_finite() { p.size = f.size; }
+    if f.decay.is_finite() { p.decay = f.decay; }
+    if f.predelay.is_finite() { p.predelay = f.predelay; }
+    if f.drive.is_finite() { p.drive = f.drive; }
+    if let Some(k) = cogs_dsp::fields::FIELD_DIST_KINDS.iter().position(|&x| x == f.kind) { p.kind = k as u8; }
+    if f.verb_mode.is_finite() { p.verb_mode = f.verb_mode.clamp(0., 19.) as u8; }
+    if f.verb_color.is_finite() { p.verb_color = f.verb_color.clamp(0., 2.) as u8; }
+    p
+}
+
+/// Compare two `Deck` configs ignoring stylus positions (zero allocations).
+fn deck_same_audio(a: &Deck, b: &Deck) -> bool {
+    a.sample == b.sample && a.start == b.start && a.len == b.len && a.hold == b.hold && a.flip == b.flip
+        && a.level == b.level && a.oct == b.oct && a.semi == b.semi && a.cues == b.cues
+        && a.filter == b.filter && a.res == b.res && a.eq == b.eq && a.kill == b.kill
+        && a.snap == b.snap && a.keylock == b.keylock && a.roll == b.roll
+        && a.mods == b.mods && a.cue_mods == b.cue_mods
+}
+
 pub struct Sync {
     tx: Producer<Ctl>,
     dead: Consumer<Arc<CompiledPatch>>,
     dead_decks: Consumer<DeckSet>,
     vers: HashMap<u32, (u32, VoiceKind)>,
     compiled: HashMap<u32, Arc<CompiledPatch>>,
-    space: String, climax: String, master: f64, bpm: f64, listen_e: f32,
-    fields: HashMap<i32, String>,
+    space: Option<serde_json::Map<String, Value>>,
+    climax: Option<serde_json::Map<String, Value>>,
+    master: f64, bpm: f64, listen_e: f32,
+    fields: HashMap<i32, FieldParams>,
     motions: HashMap<(u32, u8), (u64, f64, f64, f64, f64, f64)>,
     /// turntables: the settings sent (and the sample registry's version then), and the motion sent
     decks: HashMap<u32, (Deck, f64, u32)>,
@@ -309,28 +341,41 @@ pub struct Sync {
     deck_sends: HashMap<u32, Sends>,
     /// what did not fit in the ring last step
     backlog: std::collections::VecDeque<Ctl>,
+    /// reusable scratch buffers (avoid per-tick heap allocations inside sh.world.lock())
+    sc_present: Vec<u32>,
+    sc_seen: Vec<(u32, u8)>,
+    sc_on_deck: Vec<u32>,
+    sc_sends_at: Vec<(u32, f64, f64)>,
+    sc_got: Vec<cogs_sim::sim::Send>,
+    sc_pending_decks: Vec<(u32, Deck, f64, u32)>,
 }
 impl Sync {
     fn new(tx: Producer<Ctl>, dead: Consumer<Arc<CompiledPatch>>, dead_decks: Consumer<DeckSet>) -> Self {
-        Sync { tx, dead, dead_decks, vers: HashMap::new(), compiled: HashMap::new(), space: String::new(), climax: String::new(), master: f64::NAN, bpm: f64::NAN,
-            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), deck_sends: HashMap::new(), backlog: Default::default() }
+        Sync { tx, dead, dead_decks, vers: HashMap::new(), compiled: HashMap::new(), space: None, climax: None, master: f64::NAN, bpm: f64::NAN,
+            listen_e: f32::NAN, fields: HashMap::new(), motions: HashMap::new(), decks: HashMap::new(), deck_pos: HashMap::new(), mips: Vec::new(), deck_sends: HashMap::new(), backlog: Default::default(),
+            sc_present: Vec::new(), sc_seen: Vec::new(), sc_on_deck: Vec::new(), sc_sends_at: Vec::new(), sc_got: Vec::new(), sc_pending_decks: Vec::new() }
     }
     /// Forget what was sent, so the next step sends everything again (a world replaced whole, whose voices' `ver`
     /// counts start over).
     pub fn forget(&mut self) {
-        self.vers.clear(); self.space.clear(); self.climax.clear(); self.master = f64::NAN; self.bpm = f64::NAN; self.listen_e = f32::NAN;
+        self.vers.clear(); self.space = None; self.climax = None; self.master = f64::NAN; self.bpm = f64::NAN; self.listen_e = f32::NAN;
         self.fields.clear(); self.motions.clear(); self.decks.clear(); self.deck_pos.clear(); self.deck_sends.clear();
     }
     pub fn step(&mut self, sh: &Shared) {
-        let Sync { tx, dead, dead_decks, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, deck_sends, backlog } = self;
-        let (vers, compiled, space, climax, master, bpm, listen_e, fields, motions) = (vers, compiled, space, climax, master, bpm, listen_e, fields, motions);
+        let Sync { tx, dead, dead_decks, vers, compiled, space, climax, master, bpm, listen_e, fields, motions, decks, deck_pos, mips, deck_sends, backlog,
+            sc_present, sc_seen, sc_on_deck, sc_sends_at, sc_got, sc_pending_decks } = self;
         {
         while dead.pop().is_ok() {}
         while dead_decks.pop().is_ok() {}
-        // Copy what changed under the lock; compile after letting go.
+        // Copy what changed under the lock; compile patches and build Mips after letting go.
         let mut voices: Vec<(u32, VoiceKind, serde_json::Map<String, Value>, f64, f64, Option<(bool, f64, f64, f64)>)> = Vec::new();
         let mut cmds: Vec<Ctl> = Vec::new();
-        let mut present: Vec<u32> = Vec::new();
+        sc_present.clear();
+        sc_seen.clear();
+        sc_on_deck.clear();
+        sc_sends_at.clear();
+        sc_pending_decks.clear();
+        let present = sc_present;
         if let Ok(w) = sh.world.lock() {
             sh.paused.store(w.clock.paused, Relaxed);
             let mut look = |id: u32, v: &cogs_sim::model::Voice, strs: Option<(bool, f64, f64, f64)>| {
@@ -348,18 +393,27 @@ impl Sync {
                 if vers.get(&s.id).map(|x| x.0) != Some(ver) { vers.insert(s.id, (ver, VoiceKind::Synth));
                     cmds.push(Ctl::Prep(s.id, Prep::Str { bar: s.kind == "bar", decay: s.decay, damp: s.damp, hard: s.hard, level: s.level as f32, vel_sense: s.vel_sense as f32 })) }
             }
-            let sp = serde_json::to_string(&w.space).unwrap_or_default();
-            if sp != *space { cmds.push(Ctl::Cmd(Cmd::Space(cogs_dsp::SpaceParams::from_json(&Value::Object(w.space.clone()))))); *space = sp }
-            let cl = serde_json::to_string(&w.climax).unwrap_or_default();
-            if cl != *climax { cmds.push(Ctl::Cmd(Cmd::Climax(ClimaxParams::from_json(&Value::Object(w.climax.clone()))))); *climax = cl }
+            if space.as_ref() != Some(&w.space) {
+                let sp_map = w.space.clone();
+                cmds.push(Ctl::Cmd(Cmd::Space(cogs_dsp::SpaceParams::from_json(&Value::Object(sp_map.clone())))));
+                *space = Some(sp_map);
+            }
+            if climax.as_ref() != Some(&w.climax) {
+                let cl_map = w.climax.clone();
+                cmds.push(Ctl::Cmd(Cmd::Climax(ClimaxParams::from_json(&Value::Object(cl_map.clone())))));
+                *climax = Some(cl_map);
+            }
             if w.s.master != *master { *master = w.s.master; cmds.push(Ctl::Cmd(Cmd::Master { level: *master as f32 })) }
             if w.s.bpm != *bpm { *bpm = w.s.bpm; cmds.push(Ctl::Cmd(Cmd::Tempo { bpm: *bpm as f32 })) }
             for f in &w.fields {
                 if f.slot < 0 { continue }
-                let j = cogs_sim::field::field_out(f); let s = j.to_string();
-                if fields.get(&f.slot) != Some(&s) { cmds.push(Ctl::Cmd(Cmd::Field { slot: f.slot as u8, params: Some(FieldParams::from_json(&j)) })); fields.insert(f.slot, s); }
+                let fp = field_params_of(f);
+                if fields.get(&f.slot) != Some(&fp) {
+                    cmds.push(Ctl::Cmd(Cmd::Field { slot: f.slot as u8, params: Some(fp) }));
+                    fields.insert(f.slot, fp);
+                }
             }
-            let mut seen = Vec::new();
+            let seen = sc_seen;
             w.motions(&mut |m| {
                 // a deck's macro: each of its styluses is an audio deck of its own (stylus_id), each takes the motion
                 let n_styl = match m.target { cogs_sim::Part::Deck(c) => w.cog(c).and_then(|c| c.deck()).map_or(0, |d| d.styluses.len()), _ => 1 };
@@ -380,58 +434,31 @@ impl Sync {
             // turntables: a sample, loop or mode changed (or a sample named was just loaded), and where the disc is
             let sv = sh.samples_ver.load(Relaxed);
             // each deck's styluses: one audio deck each (stylus_id), the same record
-            let mut on_deck = Vec::new();
-            let mut sends_at = Vec::new();
+            let on_deck = sc_on_deck;
+            let sends_at = sc_sends_at;
             for c in &w.cogs {
                 let Some(dv) = c.deck() else { continue };
+                let level = dv.heard_level();
+                let rr = c.radius() * cogs_sim::deck::GROOVE;
                 for (k, &a) in dv.styluses.iter().enumerate() {
                     let sid = cogs_sim::stylus_id(c.id, k);
                     on_deck.push(sid);
                     // the stylus's point on the groove, where its sound is sent from
-                    let rr = c.radius() * cogs_sim::deck::GROOVE;
                     sends_at.push((sid, c.x + a.cos() * rr, c.y + a.sin() * rr));
-                    let level = dv.heard_level();
                     // (the styluses' place is not the record's: only DeckPos says it)
-                    let mut same = dv.clone();
-                    if let Some((d, _, _)) = decks.get(&sid) { same.styluses = d.styluses.clone() }
-                    if decks.get(&sid).map_or(false, |(d, l, v)| *d == same && *l == level && *v == sv) { continue }
-                    let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
-                    let set = smp.map(|sample| {
-                        let secs = sample.secs();
-                        let start = dv.start.min((secs - 0.02).max(0.));
-                        // a roll: the audio loops the slice (the disc's phase comes n times faster, deck.rs)
-                        let len = dv.heard_len().min(secs - start).max(0.02);
-                        // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
-                        let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
-                        // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)
-                        let m = if len > MIPS_MAX_LEN { None } else { Some(match mips.iter().find(|(k, _)| *k == key) {
-                            Some((_, m)) => m.clone(),
-                            None => {
-                                let m = Arc::new(cogs_dsp::Mips::build(&sample, start - 0.05 * len - 0.01, start + len + 0.05));
-                                mips.push((key, m.clone()));
-                                // the oldest go first, past the budget (seconds of loop kept); never the one just made
-                                while mips.len() > 1 && mips.iter().map(|(_, m)| m.to - m.from).sum::<f64>() > MIPS_BUDGET { mips.remove(0); }
-                                m
-                            }
-                        }) };
-                        // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
-                        let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
-                        DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.heard_pitch() as f32, sample, mips: m,
-                            filter: dv.heard_filter() as f32, res: dv.heard_res() as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons, md: deck_mod(&dv) }
-                    });
-                    cmds.push(Ctl::Cmd(Cmd::Deck { part: sid, set }));
-                    decks.insert(sid, (dv.clone(), level, sv));
+                    if decks.get(&sid).map_or(false, |(d, l, v)| *l == level && *v == sv && deck_same_audio(d, &dv)) { continue }
+                    sc_pending_decks.push((sid, dv.clone(), level, sv));
                 }
             }
             decks.retain(|id, _| { let keep = on_deck.contains(id); if !keep { cmds.push(Ctl::Cmd(Cmd::Deck { part: *id, set: None })); deck_pos.remove(id); deck_sends.remove(id); } keep });
             // the fields each stylus stands in (at its needle): sent when they change
-            let mut got = Vec::new();
-            for &(sid, x, y) in &sends_at {
-                let dry = w.field_sends_at(x, y, &mut got);
+            let got = sc_got;
+            for &(sid, x, y) in sends_at.iter() {
+                let dry = w.field_sends_at(x, y, got);
                 let mut sd = Sends { dry: dry as f32, ..Sends::default() };
-                for x in &got { if (x.slot as usize) < sd.amt.len() { sd.amt[x.slot as usize] = x.amount } }
+                for x in got.iter() { if (x.slot as usize) < sd.amt.len() { sd.amt[x.slot as usize] = x.amount } }
                 if deck_sends.get(&sid) == Some(&sd) { continue }
-                for x in &got { cmds.push(Ctl::Cmd(Cmd::FieldHit { at: 0, slot: x.slot, q: x.q, amt: x.amount })) }
+                for x in got.iter() { cmds.push(Ctl::Cmd(Cmd::FieldHit { at: 0, slot: x.slot, q: x.q, amt: x.amount })) }
                 deck_sends.insert(sid, sd);
                 cmds.push(Ctl::Cmd(Cmd::DeckSends { part: sid, sends: sd }));
             }
@@ -447,6 +474,35 @@ impl Sync {
                 deck_pos.insert(m.stylus, (m.t0, m.ph0, m.rate));
                 cmds.push(Ctl::DeckPos(m.stylus, Some(DeckProg { f0: m.t0, ph0: m.ph0, rate: m.rate })));
             });
+        }
+        // Build DeckSet + Mips OFF sh.world.lock() so heavy decimation never stalls the audio thread!
+        for (sid, dv, level, sv) in sc_pending_decks.drain(..) {
+            let smp = sh.samples.lock().ok().and_then(|m| m.get(&dv.sample).cloned());
+            let set = smp.map(|sample| {
+                let secs = sample.secs();
+                let start = dv.start.min((secs - 0.02).max(0.));
+                // a roll: the audio loops the slice (the disc's phase comes n times faster, deck.rs)
+                let len = dv.heard_len().min(secs - start).max(0.02);
+                // the loop's levels for playing fast: the loop and its seam's run-in, and a little either side
+                let key = (Arc::as_ptr(&sample) as usize, start.to_bits(), len.to_bits());
+                // (none past MIPS_MAX_LEN: a long loop is a song, hardly scratched fast, and costs too much memory)
+                let m = if len > MIPS_MAX_LEN { None } else { Some(match mips.iter().find(|(k, _)| *k == key) {
+                    Some((_, m)) => m.clone(),
+                    None => {
+                        let m = Arc::new(cogs_dsp::Mips::build(&sample, start - 0.05 * len - 0.01, start + len + 0.05));
+                        mips.push((key, m.clone()));
+                        // the oldest go first, past the budget (seconds of loop kept); never the one just made
+                        while mips.len() > 1 && mips.iter().map(|(_, m)| m.to - m.from).sum::<f64>() > MIPS_BUDGET { mips.remove(0); }
+                        m
+                    }
+                }) };
+                // keylocked: the sample's attacks, found as it loaded (keylock keeps them crisp)
+                let ons = if dv.keylock { sh.onsets.lock().ok().and_then(|m| m.get(&dv.sample).cloned()) } else { None };
+                DeckSet { start, len, hold: dv.hold, level: level as f32, pan: 0., pitch: dv.heard_pitch() as f32, sample, mips: m,
+                    filter: dv.heard_filter() as f32, res: dv.heard_res() as f32, eq: dv.eq_gains().map(|g| g as f32), keylock: dv.keylock, onsets: ons, md: deck_mod(&dv) }
+            });
+            cmds.push(Ctl::Cmd(Cmd::Deck { part: sid, set }));
+            decks.insert(sid, (dv, level, sv));
         }
         if let Ok(l) = sh.listen.lock() { if l.e != *listen_e { *listen_e = l.e; cmds.push(Ctl::Cmd(Cmd::Listen { e: l.e })) } }
         let gone: Vec<u32> = vers.keys().copied().filter(|id| !present.contains(id)).collect();
