@@ -6,7 +6,37 @@
 //! 1970s runs the tank at half the sample rate, band-limited, with noisy modulation; 1980s is full band with the noisy
 //! modulation; now is full band and clean. All memory is allocated in `Verb::new`.
 
-use crate::Rng;
+use crate::{fmadd, Rng};
+
+/// Exact sin(pi * p) for p in [0, 1), 13th-order polynomial (<7e-10 error, zero LUT, zero libm).
+#[inline(always)]
+fn fast_sin_pi(p: f64) -> f64 {
+    let u = if p > 0.5 { 1.0 - p } else { p };
+    let x = PI * u;
+    let x2 = x * x;
+    let q = fmadd(1.0 / 6_227_020_800.0_f64, x2, -1.0 / 39_916_800.0);
+    let q = fmadd(q, x2, 1.0 / 362_880.0);
+    let q = fmadd(q, x2, -1.0 / 5_040.0);
+    let q = fmadd(q, x2, 1.0 / 120.0);
+    let q = fmadd(q, x2, -1.0 / 6.0);
+    x * fmadd(q, x2, 1.0)
+}
+#[inline(always)]
+unsafe fn mem_rd(mem: &[f32], oo: usize, kk: usize, idx: usize) -> f64 {
+    *mem.get_unchecked(oo + (idx & kk)) as f64
+}
+#[inline(always)]
+unsafe fn mem_wr(mem: &mut [f32], oo: usize, kk: usize, idx: usize, v: f64) {
+    *mem.get_unchecked_mut(oo + (idx & kk)) = v as f32;
+}
+#[inline(always)]
+unsafe fn mem_lerp(mem: &[f32], oo: usize, kk: usize, pos: f64) -> f64 {
+    let i = pos as usize;
+    let fr = pos - i as f64;
+    let a = *mem.get_unchecked(oo + (i & kk)) as f64;
+    let b = *mem.get_unchecked(oo + ((i + 1) & kk)) as f64;
+    fmadd(b - a, fr, a)
+}
 use std::f64::consts::{PI, SQRT_2};
 
 pub const VERB_MODES: [&str; 20] = ["concert hall", "bright hall", "plate", "room", "chamber", "random space", "chorus space", "ambience", "sanctuary",
@@ -197,6 +227,8 @@ impl Verb {
         v
     }
     /// Silence everything and take params at once, without a glide.
+    #[cold]
+    #[inline(never)]
     pub fn clear(&mut self, params: &VerbParams) {
         if self.dirty { self.mem.fill(0.); self.sh_buf.fill(0.); self.dirty = false; }
         self.target = params.0;
@@ -221,6 +253,8 @@ impl Verb {
         } else if self.target[k] != x { self.target[k] = x; self.moving = true; }
     }
     /// The structure of the current mode and color: lengths, taps and how the input enters the ring.
+    #[cold]
+    #[inline(never)]
     fn build(&mut self) {
         let c = self.cur;
         let a = algos()[c[V_MODE] as usize];
@@ -347,56 +381,132 @@ impl Verb {
             self.glide = 1. - (-b / (fs * 0.05)).exp(); self.size_glide = 1. - (-b / (fs * 0.35)).exp(); self.pre_glide = 1. - (-b / (fs * 0.12)).exp(); }
         self.retune(false);
         let c = self.cur; let decim = self.decim;
-        // predelay, then the input's low cut and 2-pole high cut, at the full rate
-        let (p_l, p_r, p_m) = (self.off[self.l_pre[0]], self.off[self.l_pre[1]], self.mask[self.l_pre[0]]);
+        let (p_l, p_r, p_m) = (self.off[self.l_pre[0]] as usize, self.off[self.l_pre[1]] as usize, self.mask[self.l_pre[0]] as usize);
         let pre = self.pre_len; let (a_lc, a_hc) = (self.a_lc, self.a_hc);
         let ph0 = self.ph; let mut pw = self.pw; let [mut lc_l, mut lc_r, mut h1_l, mut h1_r, mut h2_l, mut h2_r] = self.fz;
-        let mut m = 0; let mut ph = self.ph;
+        let mut m = 0usize; let mut ph = self.ph;
         let ig = self.in_gain; let ig_t = if c[V_FREEZE] >= 0.5 { 0. } else { 1. }; let ig_s = (ig_t - ig) / n as f64; let mut g = ig;
         let [b0, b1, b2, a1, a2] = self.bqc;
+        let in_l = &in_l[..n]; let in_r = &in_r[..n];
+        let out_l = &mut out_l[..n]; let out_r = &mut out_r[..n];
+        assert!(n <= self.tin_l.len() && n <= self.tout_l.len());
+        assert!(p_l + p_m < self.mem.len() && p_r + p_m < self.mem.len());
         let mem = &mut self.mem;
-        for s in 0..n {
-            mem[(p_l + (pw & p_m)) as usize] = in_l[s]; mem[(p_r + (pw & p_m)) as usize] = in_r[s];
-            let (mut xl, mut xr);
-            if pre < 1. { xl = in_l[s] as f64; xr = in_r[s] as f64; } else {
-                let pos = pw as f64 - pre; let i = pos.floor() as i64; let fr = pos - i as f64; let (i0, i1) = (i & p_m, (i + 1) & p_m);
-                let (l0, l1, r0, r1) = (mem[(p_l + i0) as usize] as f64, mem[(p_l + i1) as usize] as f64, mem[(p_r + i0) as usize] as f64, mem[(p_r + i1) as usize] as f64);
-                xl = l0 + (l1 - l0) * fr; xr = r0 + (r1 - r0) * fr;
+        if decim == 1 {
+            if pre < 1. {
+                for s in 0..n {
+                    let wi = (pw as usize) & p_m;
+                    let (il, ir) = (in_l[s], in_r[s]);
+                    unsafe { *mem.get_unchecked_mut(p_l + wi) = il; *mem.get_unchecked_mut(p_r + wi) = ir; }
+                    pw = (pw + 1) & 0x3fffffff; g += ig_s;
+                    let (mut xl, mut xr) = (il as f64, ir as f64);
+                    lc_l = fmadd(a_lc, xl - lc_l, lc_l); lc_r = fmadd(a_lc, xr - lc_r, lc_r);
+                    xl = (xl - lc_l) * g; xr = (xr - lc_r) * g;
+                    h1_l = fmadd(a_hc, xl - h1_l, h1_l); h1_r = fmadd(a_hc, xr - h1_r, h1_r);
+                    h2_l = fmadd(a_hc, h1_l - h2_l, h2_l); h2_r = fmadd(a_hc, h1_r - h2_r, h2_r);
+                    self.tin_l[s] = h2_l; self.tin_r[s] = h2_r;
+                }
+            } else {
+                for s in 0..n {
+                    let wi = (pw as usize) & p_m;
+                    let (il, ir) = (in_l[s], in_r[s]);
+                    unsafe { *mem.get_unchecked_mut(p_l + wi) = il; *mem.get_unchecked_mut(p_r + wi) = ir; }
+                    let pos = pw as f64 - pre; let i = pos.floor() as i64; let fr = pos - i as f64;
+                    let (i0, i1) = ((i as usize) & p_m, ((i + 1) as usize) & p_m);
+                    let (l0, l1, r0, r1) = unsafe { (
+                        *mem.get_unchecked(p_l + i0) as f64, *mem.get_unchecked(p_l + i1) as f64,
+                        *mem.get_unchecked(p_r + i0) as f64, *mem.get_unchecked(p_r + i1) as f64,
+                    ) };
+                    let (mut xl, mut xr) = (fmadd(l1 - l0, fr, l0), fmadd(r1 - r0, fr, r0));
+                    pw = (pw + 1) & 0x3fffffff; g += ig_s;
+                    lc_l = fmadd(a_lc, xl - lc_l, lc_l); lc_r = fmadd(a_lc, xr - lc_r, lc_r);
+                    xl = (xl - lc_l) * g; xr = (xr - lc_r) * g;
+                    h1_l = fmadd(a_hc, xl - h1_l, h1_l); h1_r = fmadd(a_hc, xr - h1_r, h1_r);
+                    h2_l = fmadd(a_hc, h1_l - h2_l, h2_l); h2_r = fmadd(a_hc, h1_r - h2_r, h2_r);
+                    self.tin_l[s] = h2_l; self.tin_r[s] = h2_r;
+                }
             }
-            pw = (pw + 1) & 0x3fffffff; g += ig_s;
-            lc_l += a_lc * (xl - lc_l); lc_r += a_lc * (xr - lc_r); xl = (xl - lc_l) * g; xr = (xr - lc_r) * g;
-            h1_l += a_hc * (xl - h1_l); h1_r += a_hc * (xr - h1_r); h2_l += a_hc * (h1_l - h2_l); h2_r += a_hc * (h1_r - h2_r); xl = h2_l; xr = h2_r;
-            if decim == 1 { self.tin_l[s] = xl; self.tin_r[s] = xr; m += 1; } else {
-                let zl = &mut self.bq[0];
-                let yl = b0 * xl + b1 * zl[0] + b2 * zl[1] - a1 * zl[2] - a2 * zl[3]; zl[1] = zl[0]; zl[0] = xl; zl[3] = zl[2]; zl[2] = yl;
-                let zr = &mut self.bq[1];
-                let yr = b0 * xr + b1 * zr[0] + b2 * zr[1] - a1 * zr[2] - a2 * zr[3]; zr[1] = zr[0]; zr[0] = xr; zr[3] = zr[2]; zr[2] = yr;
+            m = n;
+        } else {
+            let mut zl = self.bq[0]; let mut zr = self.bq[1];
+            for s in 0..n {
+                let wi = (pw as usize) & p_m;
+                let (il, ir) = (in_l[s], in_r[s]);
+                unsafe { *mem.get_unchecked_mut(p_l + wi) = il; *mem.get_unchecked_mut(p_r + wi) = ir; }
+                let (mut xl, mut xr);
+                if pre < 1. { xl = il as f64; xr = ir as f64; } else {
+                    let pos = pw as f64 - pre; let i = pos.floor() as i64; let fr = pos - i as f64;
+                    let (i0, i1) = ((i as usize) & p_m, ((i + 1) as usize) & p_m);
+                    let (l0, l1, r0, r1) = unsafe { (
+                        *mem.get_unchecked(p_l + i0) as f64, *mem.get_unchecked(p_l + i1) as f64,
+                        *mem.get_unchecked(p_r + i0) as f64, *mem.get_unchecked(p_r + i1) as f64,
+                    ) };
+                    xl = fmadd(l1 - l0, fr, l0); xr = fmadd(r1 - r0, fr, r0);
+                }
+                pw = (pw + 1) & 0x3fffffff; g += ig_s;
+                lc_l = fmadd(a_lc, xl - lc_l, lc_l); lc_r = fmadd(a_lc, xr - lc_r, lc_r);
+                xl = (xl - lc_l) * g; xr = (xr - lc_r) * g;
+                h1_l = fmadd(a_hc, xl - h1_l, h1_l); h1_r = fmadd(a_hc, xr - h1_r, h1_r);
+                h2_l = fmadd(a_hc, h1_l - h2_l, h2_l); h2_r = fmadd(a_hc, h1_r - h2_r, h2_r);
+                xl = h2_l; xr = h2_r;
+                let yl = fmadd(-a1, zl[2], fmadd(b0, xl, fmadd(b1, zl[0], fmadd(b2, zl[1], -a2 * zl[3]))));
+                zl[1] = zl[0]; zl[0] = xl; zl[3] = zl[2]; zl[2] = yl;
+                let yr = fmadd(-a1, zr[2], fmadd(b0, xr, fmadd(b1, zr[0], fmadd(b2, zr[1], -a2 * zr[3]))));
+                zr[1] = zr[0]; zr[0] = xr; zr[3] = zr[2]; zr[2] = yr;
                 ph ^= 1; if ph == 1 { self.tin_l[m] = yl; self.tin_r[m] = yr; m += 1; }
             }
+            self.bq[0] = zl; self.bq[1] = zr;
         }
         self.in_gain = ig_t; self.pw = pw; self.fz = [lc_l, lc_r, h1_l, h1_r, h2_l, h2_r];
         self.tank(m);
         // back to the full rate (the 1970s hold and lowpass), width, the switch fade, wet
         let wet = c[V_WET]; let wd = c[V_WIDTH];
         let mut e = 0.; let mut fade = self.fade; let f_step = if switching { -1. / n as f64 } else if fade < 1. { 1. / n as f64 } else { 0. };
-        let mut t = 0; let (mut hl, mut hr) = (self.hold[0], self.hold[1]); ph = ph0;
-        for s in 0..n {
-            let (mut l, mut r);
-            if decim == 1 { l = self.tout_l[s]; r = self.tout_r[s]; } else {
-                ph ^= 1;
-                if ph == 1 { let (nl, nr) = (self.tout_l[t], self.tout_r[t]); t += 1; l = 0.5 * (hl + nl); r = 0.5 * (hr + nr); hl = nl; hr = nr; } else { l = hl; r = hr; }
-                let yl = &mut self.bq[2];
-                let ol = b0 * l + b1 * yl[0] + b2 * yl[1] - a1 * yl[2] - a2 * yl[3]; yl[1] = yl[0]; yl[0] = l; yl[3] = yl[2]; yl[2] = ol;
-                let yr = &mut self.bq[3];
-                let or = b0 * r + b1 * yr[0] + b2 * yr[1] - a1 * yr[2] - a2 * yr[3]; yr[1] = yr[0]; yr[0] = r; yr[3] = yr[2]; yr[2] = or;
-                l = ol; r = or;
+        let w_pos = 0.5 * (1. + wd); let w_neg = 0.5 * (1. - wd);
+        if decim == 1 {
+            let tout_l = &self.tout_l[..n]; let tout_r = &self.tout_r[..n];
+            if f_step == 0. {
+                let k = wet * fade;
+                for s in 0..n {
+                    let (tl, tr) = (tout_l[s], tout_r[s]);
+                    let l = fmadd(tl, w_pos, tr * w_neg);
+                    let r = fmadd(tr, w_pos, tl * w_neg);
+                    e = fmadd(l, l, fmadd(r, r, e));
+                    out_l[s] += (l * k) as f32; out_r[s] += (r * k) as f32;
+                }
+            } else {
+                for s in 0..n {
+                    let (tl, tr) = (tout_l[s], tout_r[s]);
+                    let l = fmadd(tl, w_pos, tr * w_neg);
+                    let r = fmadd(tr, w_pos, tl * w_neg);
+                    e = fmadd(l, l, fmadd(r, r, e));
+                    fade = (fade + f_step).clamp(0., 1.); let k = wet * fade;
+                    out_l[s] += (l * k) as f32; out_r[s] += (r * k) as f32;
+                }
             }
-            let mid = (l + r) * 0.5; let sd = (l - r) * 0.5 * wd; l = mid + sd; r = mid - sd;
-            e += l * l + r * r;
-            fade = (fade + f_step).clamp(0., 1.); let k = wet * fade;
-            out_l[s] += (l * k) as f32; out_r[s] += (r * k) as f32;
+        } else {
+            let mut t = 0usize; let (mut hl, mut hr) = (self.hold[0], self.hold[1]); ph = ph0;
+            let mut yl = self.bq[2]; let mut yr = self.bq[3];
+            for s in 0..n {
+                ph ^= 1;
+                let (l0, r0) = if ph == 1 {
+                    let (nl, nr) = (self.tout_l[t], self.tout_r[t]); t += 1;
+                    let res = (0.5 * (hl + nl), 0.5 * (hr + nr)); hl = nl; hr = nr; res
+                } else { (hl, hr) };
+                let ol = fmadd(-a1, yl[2], fmadd(b0, l0, fmadd(b1, yl[0], fmadd(b2, yl[1], -a2 * yl[3]))));
+                yl[1] = yl[0]; yl[0] = l0; yl[3] = yl[2]; yl[2] = ol;
+                let or = fmadd(-a1, yr[2], fmadd(b0, r0, fmadd(b1, yr[0], fmadd(b2, yr[1], -a2 * yr[3]))));
+                yr[1] = yr[0]; yr[0] = r0; yr[3] = yr[2]; yr[2] = or;
+                let l = fmadd(ol, w_pos, or * w_neg);
+                let r = fmadd(or, w_pos, ol * w_neg);
+                e = fmadd(l, l, fmadd(r, r, e));
+                fade = (fade + f_step).clamp(0., 1.); let k = wet * fade;
+                out_l[s] += (l * k) as f32; out_r[s] += (r * k) as f32;
+            }
+            self.bq[2] = yl; self.bq[3] = yr;
+            self.hold = [hl, hr];
         }
-        self.hold = [hl, hr]; self.ph = ph; self.fade = fade;
+        self.ph = ph; self.fade = fade;
         self.energy = e / n as f64;
         // a new mode or color: the old tail has faded out over this block; rebuild in silence and fade in on the next
         if switching {
@@ -411,99 +521,186 @@ impl Verb {
     #[inline(never)]
     fn tank(&mut self, m: usize) {
         let k = self.kk;
-        let (e_ol, e_or, e_mk) = (self.off[self.l_er[0]], self.off[self.l_er[1]], self.mask[self.l_er[0]]);
+        let mem_len = self.mem.len();
+        assert!(m <= self.tin_l.len() && m <= self.tout_l.len() && k <= S && self.n_e <= 128 && self.n_t <= 64);
+        let (e_ol, e_or, e_mk) = (self.off[self.l_er[0]] as usize, self.off[self.l_er[1]] as usize, self.mask[self.l_er[0]] as usize);
+        assert!(e_ol + e_mk < mem_len && e_or + e_mk < mem_len);
         let n_e = self.n_e; let n_e2 = n_e >> 1; let (e_g, l_g) = (self.e_g, self.l_g);
         let n_t = self.n_t; let n_t2 = n_t >> 1; let hk = k >> 1;
-        let i_o: [i64; 12] = std::array::from_fn(|j| self.off[self.l_ind[j]]); let i_m: [i64; 12] = std::array::from_fn(|j| self.mask[self.l_ind[j]]);
-        let s_o: [i64; 4] = std::array::from_fn(|j| self.off[self.l_sw[j]]); let s_m: [i64; 4] = std::array::from_fn(|j| self.mask[self.l_sw[j]]);
-        let a1_o: [i64; 6] = std::array::from_fn(|j| self.off[self.l_a1[j]]); let a1_m: [i64; 6] = std::array::from_fn(|j| self.mask[self.l_a1[j]]);
-        let a2_o: [i64; 6] = std::array::from_fn(|j| self.off[self.l_a2[j]]); let a2_m: [i64; 6] = std::array::from_fn(|j| self.mask[self.l_a2[j]]);
-        let d_o: [i64; 6] = std::array::from_fn(|j| self.off[self.l_d[j]]); let d_m: [i64; 6] = std::array::from_fn(|j| self.mask[self.l_d[j]]);
+        let i_o: [usize; 12] = std::array::from_fn(|j| self.off[self.l_ind[j]] as usize);
+        let i_m: [usize; 12] = std::array::from_fn(|j| self.mask[self.l_ind[j]] as usize);
+        let s_o: [usize; 4] = std::array::from_fn(|j| self.off[self.l_sw[j]] as usize);
+        let s_m: [usize; 4] = std::array::from_fn(|j| self.mask[self.l_sw[j]] as usize);
+        let a1_o: [usize; 6] = std::array::from_fn(|j| self.off[self.l_a1[j]] as usize);
+        let a1_m: [usize; 6] = std::array::from_fn(|j| self.mask[self.l_a1[j]] as usize);
+        let a2_o: [usize; 6] = std::array::from_fn(|j| self.off[self.l_a2[j]] as usize);
+        let a2_m: [usize; 6] = std::array::from_fn(|j| self.mask[self.l_a2[j]] as usize);
+        let d_o: [usize; 6] = std::array::from_fn(|j| self.off[self.l_d[j]] as usize);
+        let d_m: [usize; 6] = std::array::from_fn(|j| self.mask[self.l_d[j]] as usize);
+        // Validate every delay-line region once per block so the inner loop needs zero bounds checks.
+        for j in 0..12 { assert!(i_o[j] + i_m[j] < mem_len); }
+        for j in 0..4 { assert!(s_o[j] + s_m[j] < mem_len); }
+        for i in 0..k {
+            assert!(a1_o[i] + a1_m[i] < mem_len && a2_o[i] + a2_m[i] < mem_len && d_o[i] + d_m[i] < mem_len);
+        }
+        let mut e_o_u = [0usize; 128]; let mut e_d_u = [0usize; 128];
+        for j in 0..n_e {
+            let oo = self.e_o[j] as usize;
+            assert!(oo + e_mk < mem_len);
+            e_o_u[j] = oo; e_d_u[j] = self.e_d[j] as usize;
+        }
+        let mut t_o_u = [0usize; 64]; let mut t_m_u = [0usize; 64]; let mut t_d_u = [0usize; 64];
+        for j in 0..n_t {
+            let oo = self.t_o[j] as usize; let mk = self.t_m[j] as usize;
+            assert!(oo + mk < mem_len);
+            t_o_u[j] = oo; t_m_u[j] = mk; t_d_u[j] = self.t_d[j] as usize;
+        }
+        let ind_d: [usize; 12] = std::array::from_fn(|j| self.ind_d[j] as usize);
+        let g_in = self.g_in; let sw_d = self.sw_d;
+        let d_len = self.d_len; let a1_len = self.a1_len; let a2_len = self.a2_len;
+        let gl = self.gl; let gm = self.gm; let gh = self.gh;
+        let rc = self.rc; let rs = self.rs;
+        let inj_l = self.inj_l; let inj_r = self.inj_r;
+        let inj_k: [usize; S] = std::array::from_fn(|i| self.inj_k[i] as usize);
         let kn = 1. / (self.k_s + self.k_r).max(1.); let (k_s, k_r, k_d) = (self.k_s * kn, self.k_r * kn, self.k_d);
         let (d_a, d_d, ra, chaotic) = (self.d_a, self.d_d, self.ra, self.chaotic);
+        let dd_kd = d_d * k_d;
         let period = self.fs_t / (self.rate * if chaotic { 3. } else { 2. });
         let (g1, g2, a_lo, a_hi, sat, shim) = (-self.g_l1, self.g_l2, self.a_lo, self.a_hi, self.sat, self.shim);
         let (blend, att, g_sw) = (self.blend, self.att, self.g_sw);
-        let mut w = self.w; let mut dn = self.dn;
+        let mut w = self.w as usize; let mut dn = self.dn;
+        let mut rng = self.rng.clone();
+        let mut mc = self.mc; let mut ms = self.ms;
+        let mut cnt = self.cnt; let mut chaos = self.chaos; let mut tg = self.tg;
+        let mut r1 = self.r1; let mut r2 = self.r2; let mut m_a = self.m_a;
+        let mut lo = self.lo; let mut hp = self.hp; let mut o = self.o;
         for t in 0..m {
             let (mut xl, mut xr) = (self.tin_l[t], self.tin_r[t]);
             let mem = &mut self.mem;
             // early diffusion: six allpasses a side, blended in from the raw input (sparse) to all of it (dense)
             let (mut yl, mut yr) = (xl, xr);
-            for j in 0..6 {
-                let g = self.g_in[j];
-                let (kk, oo) = (i_m[j], i_o[j]); let d = mem[(oo + ((w - self.ind_d[j]) & kk)) as usize] as f64; let v = yl - g * d; mem[(oo + (w & kk)) as usize] = v as f32; yl = d + g * v;
-                let (kk, oo) = (i_m[j + 6], i_o[j + 6]); let d = mem[(oo + ((w - self.ind_d[j + 6]) & kk)) as usize] as f64; let v = yr - g * d; mem[(oo + (w & kk)) as usize] = v as f32; yr = d + g * v;
-            }
-            xl += (yl - xl) * blend; xr += (yr - xr) * blend;
-            mem[(e_ol + (w & e_mk)) as usize] = xl as f32; mem[(e_or + (w & e_mk)) as usize] = xr as f32;
-            let (mut el, mut er) = (0., 0.);
-            for j in 0..n_e2 { el += mem[(self.e_o[j] + ((w - self.e_d[j]) & e_mk)) as usize] as f64 * self.e_ga[j]; }
-            for j in n_e2..n_e { er += mem[(self.e_o[j] + ((w - self.e_d[j]) & e_mk)) as usize] as f64 * self.e_ga[j]; }
-            if k == 0 { self.tout_l[t] = el * e_g; self.tout_r[t] = er * e_g; w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 }; continue; }
-            // the swell: two long allpasses a side, blended in by the attack
-            let (mut sl, mut sr) = (xl, xr);
-            for j in 0..2 {
-                let rd = |mem: &Vec<f32>, oo: i64, kk: i64, pos: f64| { let i = pos as i64; let fr = pos - i as f64; let a = mem[(oo + (i & kk)) as usize] as f64; a + (mem[(oo + ((i + 1) & kk)) as usize] as f64 - a) * fr };
-                let d = rd(mem, s_o[j], s_m[j], w as f64 - self.sw_d[j]); let v = sl - g_sw * d; mem[(s_o[j] + (w & s_m[j])) as usize] = v as f32; sl = d + g_sw * v;
-                let d = rd(mem, s_o[j + 2], s_m[j + 2], w as f64 - self.sw_d[j + 2]); let v = sr - g_sw * d; mem[(s_o[j + 2] + (w & s_m[j + 2])) as usize] = v as f32; sr = d + g_sw * v;
-            }
-            sl = xl + (sl - xl) * att; sr = xr + (sr - xr) * att;
-            if shim > 0. { sl += self.sh_out * shim; sr += self.sh_out * shim; }
-            // the ring: read every stage's delay (randomised for the random modes), its three-band decay and saturation
-            for i in 0..k {
-                let (cc, ss) = (self.mc[i], self.ms[i]); self.mc[i] = cc * self.rc[i] - ss * self.rs[i]; self.ms[i] = ss * self.rc[i] + cc * self.rs[i];
-                self.cnt[i] -= 1.;
-                if self.cnt[i] <= 0. {
-                    self.cnt[i] = period * (0.75 + 0.5 * self.rng.next());
-                    if chaotic { let mut x = self.chaos[i]; x = 3.97 * x * (1. - x); if x <= 0. || x >= 1. { x = 0.37; } self.chaos[i] = x; self.tg[i] = 2. * x - 1.; }
-                    else { self.tg[i] = self.rng.next() * 2. - 1.; }
+            unsafe {
+                for j in 0..6 {
+                    let g = g_in[j];
+                    let (kk, oo) = (i_m[j], i_o[j]);
+                    let d = mem_rd(mem, oo, kk, w.wrapping_sub(ind_d[j]));
+                    let v = fmadd(-g, d, yl);
+                    mem_wr(mem, oo, kk, w, v);
+                    yl = fmadd(g, v, d);
+                    let (kk, oo) = (i_m[j + 6], i_o[j + 6]);
+                    let d = mem_rd(mem, oo, kk, w.wrapping_sub(ind_d[j + 6]));
+                    let v = fmadd(-g, d, yr);
+                    mem_wr(mem, oo, kk, w, v);
+                    yr = fmadd(g, v, d);
                 }
-                let q1 = self.r1[i] + ra * (self.tg[i] - self.r1[i]); let q2 = self.r2[i] + ra * (q1 - self.r2[i]); self.r1[i] = q1; self.r2[i] = q2;
-                self.m_a[i] = d_a * (1. + k_s * self.ms[i] + k_r * q2);
-                let mem = &self.mem;
-                let (kk, oo) = (d_m[i], d_o[i]); let pos = w as f64 - self.d_len[i] - d_d * k_d * (1. + q2); let ii = pos as i64; let fr = pos - ii as f64;
-                let a = mem[(oo + (ii & kk)) as usize] as f64; let r = a + (mem[(oo + ((ii + 1) & kk)) as usize] as f64 - a) * fr;
-                let l = self.lo[i] + a_lo * (r - self.lo[i]); let h = self.hp[i] + a_hi * (r - self.hp[i]); self.lo[i] = l; self.hp[i] = h;
-                let mut y = self.gl[i] * l + self.gm[i] * (h - l) + self.gh[i] * (r - h);
-                if sat > 0. { y /= 1. + sat * y.abs(); }
-                self.o[i] = y;
+                xl = fmadd(yl - xl, blend, xl); xr = fmadd(yr - xr, blend, xr);
+                mem_wr(mem, e_ol, e_mk, w, xl); mem_wr(mem, e_or, e_mk, w, xr);
+                let (mut el, mut er) = (0., 0.);
+                for j in 0..n_e2 { el = fmadd(mem_rd(mem, e_o_u[j], e_mk, w.wrapping_sub(e_d_u[j])), self.e_ga[j], el); }
+                for j in n_e2..n_e { er = fmadd(mem_rd(mem, e_o_u[j], e_mk, w.wrapping_sub(e_d_u[j])), self.e_ga[j], er); }
+                if k == 0 {
+                    self.tout_l[t] = el * e_g; self.tout_r[t] = er * e_g;
+                    w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
+                    continue;
+                }
+                let wf = w as f64;
+                // the swell: two long allpasses a side, blended in by the attack
+                let (mut sl, mut sr) = (xl, xr);
+                for j in 0..2 {
+                    let d = mem_lerp(mem, s_o[j], s_m[j], wf - sw_d[j]);
+                    let v = fmadd(-g_sw, d, sl); mem_wr(mem, s_o[j], s_m[j], w, v); sl = fmadd(g_sw, v, d);
+                    let d = mem_lerp(mem, s_o[j + 2], s_m[j + 2], wf - sw_d[j + 2]);
+                    let v = fmadd(-g_sw, d, sr); mem_wr(mem, s_o[j + 2], s_m[j + 2], w, v); sr = fmadd(g_sw, v, d);
+                }
+                sl = fmadd(sl - xl, att, xl); sr = fmadd(sr - xr, att, xr);
+                if shim > 0. { sl = fmadd(self.sh_out, shim, sl); sr = fmadd(self.sh_out, shim, sr); }
+                // the ring: read every stage's delay, three-band decay and saturation
+                for i in 0..k {
+                    let (cc, ss) = (mc[i], ms[i]);
+                    mc[i] = fmadd(cc, rc[i], -ss * rs[i]);
+                    ms[i] = fmadd(ss, rc[i], cc * rs[i]);
+                    cnt[i] -= 1.;
+                    if cnt[i] <= 0. {
+                        cnt[i] = period * fmadd(0.5, rng.next(), 0.75);
+                        if chaotic {
+                            let mut x = chaos[i]; x = 3.97 * x * (1. - x); if x <= 0. || x >= 1. { x = 0.37; }
+                            chaos[i] = x; tg[i] = fmadd(2., x, -1.);
+                        } else { tg[i] = fmadd(2., rng.next(), -1.); }
+                    }
+                    let q1 = fmadd(ra, tg[i] - r1[i], r1[i]);
+                    let q2 = fmadd(ra, q1 - r2[i], r2[i]);
+                    r1[i] = q1; r2[i] = q2;
+                    m_a[i] = d_a * fmadd(k_s, ms[i], fmadd(k_r, q2, 1.));
+                    let pos = wf - d_len[i] - dd_kd * (1. + q2);
+                    let r = mem_lerp(mem, d_o[i], d_m[i], pos);
+                    let l = fmadd(a_lo, r - lo[i], lo[i]);
+                    let h = fmadd(a_hi, r - hp[i], hp[i]);
+                    lo[i] = l; hp[i] = h;
+                    let mut y = fmadd(gl[i], l, fmadd(gm[i], h - l, gh[i] * (r - h)));
+                    if sat > 0. { y /= fmadd(sat, y.abs(), 1.); }
+                    o[i] = y;
+                }
+                // write each stage from the one before: the modulated allpass, the second allpass, the delay
+                for i in 0..k {
+                    let mut x = o[if i == 0 { k - 1 } else { i - 1 }] + if i == 0 { sl } else if i == hk { sr } else { 0. };
+                    let (kk, oo) = (a1_m[i], a1_o[i]);
+                    let d = mem_lerp(mem, oo, kk, wf - a1_len[i] - m_a[i]);
+                    let v = fmadd(-g1, d, x); mem_wr(mem, oo, kk, w, v); x = fmadd(g1, v, d);
+                    let (kk, oo) = (a2_m[i], a2_o[i]);
+                    let d = mem_lerp(mem, oo, kk, wf - a2_len[i]);
+                    let v = fmadd(-g2, d, x); mem_wr(mem, oo, kk, w, v); x = fmadd(g2, v, d);
+                    mem_wr(mem, d_o[i], d_m[i], w, x + dn);
+                }
+                for i in 1..k {
+                    if i != hk {
+                        let idx = d_o[i] + (w.wrapping_add(inj_k[i]) & d_m[i]);
+                        *mem.get_unchecked_mut(idx) += fmadd(sl, inj_l[i], sr * inj_r[i]) as f32;
+                    }
+                }
+                dn = -dn;
+                let (mut ll, mut lr) = (0., 0.);
+                for j in 0..n_t2 { ll = fmadd(mem_rd(mem, t_o_u[j], t_m_u[j], w.wrapping_sub(t_d_u[j])), self.t_ga[j], ll); }
+                for j in n_t2..n_t { lr = fmadd(mem_rd(mem, t_o_u[j], t_m_u[j], w.wrapping_sub(t_d_u[j])), self.t_ga[j], lr); }
+                ll *= l_g; lr *= l_g;
+                if shim > 0. { self.shift((ll + lr) * 0.5); }
+                self.tout_l[t] = fmadd(el, e_g, ll); self.tout_r[t] = fmadd(er, e_g, lr);
             }
-            let mem = &mut self.mem;
-            // and write each stage from the one before: the modulated allpass, the second allpass, the delay
-            for i in 0..k {
-                let mut x = self.o[if i == 0 { k - 1 } else { i - 1 }] + if i == 0 { sl } else if i == hk { sr } else { 0. };
-                let (kk, oo) = (a1_m[i], a1_o[i]); let pos = w as f64 - self.a1_len[i] - self.m_a[i]; let ii = pos as i64; let fr = pos - ii as f64;
-                let a = mem[(oo + (ii & kk)) as usize] as f64; let d = a + (mem[(oo + ((ii + 1) & kk)) as usize] as f64 - a) * fr; let v = x - g1 * d;
-                mem[(oo + (w & kk)) as usize] = v as f32; x = d + g1 * v;
-                let (kk, oo) = (a2_m[i], a2_o[i]); let pos = w as f64 - self.a2_len[i]; let ii = pos as i64; let fr = pos - ii as f64;
-                let a = mem[(oo + (ii & kk)) as usize] as f64; let d = a + (mem[(oo + ((ii + 1) & kk)) as usize] as f64 - a) * fr; let v = x - g2 * d;
-                mem[(oo + (w & kk)) as usize] = v as f32; x = d + g2 * v;
-                mem[(d_o[i] + (w & d_m[i])) as usize] = (x + dn) as f32;
-            }
-            for i in 1..k { if i != hk { let kk = d_m[i]; let idx = (d_o[i] + ((w + self.inj_k[i]) & kk)) as usize; mem[idx] += (sl * self.inj_l[i] + sr * self.inj_r[i]) as f32; } }
-            dn = -dn;
-            let (mut ll, mut lr) = (0., 0.);
-            for j in 0..n_t2 { ll += mem[(self.t_o[j] + ((w - self.t_d[j]) & self.t_m[j])) as usize] as f64 * self.t_ga[j]; }
-            for j in n_t2..n_t { lr += mem[(self.t_o[j] + ((w - self.t_d[j]) & self.t_m[j])) as usize] as f64 * self.t_ga[j]; }
-            ll *= l_g; lr *= l_g;
-            if shim > 0. { self.shift((ll + lr) * 0.5); }
-            self.tout_l[t] = el * e_g + ll; self.tout_r[t] = er * e_g + lr;
             w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
         }
-        self.w = w; self.dn = dn;
-        for i in 0..k { let n = self.mc[i].hypot(self.ms[i]); self.mc[i] /= n; self.ms[i] /= n; }
+        // 1-step Newton-Raphson renorm (zero libm::hypot, exact to <1e-16)
+        for i in 0..k {
+            let inv = 0.5 * (3.0 - fmadd(mc[i], mc[i], ms[i] * ms[i]));
+            mc[i] *= inv; ms[i] *= inv;
+        }
+        self.mc = mc; self.ms = ms; self.cnt = cnt; self.chaos = chaos; self.tg = tg;
+        self.r1 = r1; self.r2 = r2; self.m_a = m_a; self.lo = lo; self.hp = hp; self.o = o;
+        self.rng = rng; self.w = w as i64; self.dn = dn;
     }
     /// shimmer: two crossfaded grains read at the pitch ratio, lowpassed and soft-limited, fed back into the ring
     fn shift(&mut self, x: f64) {
-        let b = &mut self.sh_buf; let mm = self.sh_size as i64 - 1; let ww = self.sh_win; let w = self.sh_w;
-        b[(w & mm) as usize] = x as f32;
+        let b = &mut self.sh_buf; let mm = self.sh_size - 1; let ww = self.sh_win; let w = self.sh_w as usize;
+        assert!(b.len() == self.sh_size);
+        unsafe { *b.get_unchecked_mut(w & mm) = x as f32; }
         let mut p = self.sh_p + (1. - self.sh_ratio) / ww; p -= p.floor(); self.sh_p = p;
         let mut q = p + 0.5; if q >= 1. { q -= 1.; }
-        let rd = |pos: f64| { let i = pos.floor() as i64; let f = pos - i as f64; b[(i & mm) as usize] as f64 * (1. - f) + b[((i + 1) & mm) as usize] as f64 * f };
-        let ya = rd(w as f64 - p * ww - 1.); let yb = rd(w as f64 - q * ww - 1.);
-        let (sa, sb) = ((PI * p).sin(), (PI * q).sin()); let y = ya * sa * sa + yb * sb * sb;
-        self.sh_w = (self.sh_w + 1) & 0x3fffffff; self.sh_lp += self.sh_a * (y - self.sh_lp); self.sh_out = self.sh_lp / (1. + self.sh_lp.abs());
+        let wf = w as f64;
+        let (ya, yb) = unsafe {
+            let pa = wf - p * ww - 1.; let ia = pa.floor() as i64; let fa = pa - ia as f64;
+            let a0 = *b.get_unchecked((ia as usize) & mm) as f64;
+            let a1 = *b.get_unchecked(((ia + 1) as usize) & mm) as f64;
+            let ya = fmadd(a1 - a0, fa, a0);
+            let pb = wf - q * ww - 1.; let ib = pb.floor() as i64; let fb = pb - ib as f64;
+            let b0 = *b.get_unchecked((ib as usize) & mm) as f64;
+            let b1 = *b.get_unchecked(((ib + 1) as usize) & mm) as f64;
+            let yb = fmadd(b1 - b0, fb, b0);
+            (ya, yb)
+        };
+        // sin^2(pi*p) + sin^2(pi*(p+0.5)) = sin^2 + cos^2 = 1: one polynomial sin, zero libm
+        let sa = fast_sin_pi(p); let wa = sa * sa; let wb = 1.0 - wa;
+        let y = fmadd(ya, wa, yb * wb);
+        self.sh_w = (self.sh_w + 1) & 0x3fffffff;
+        self.sh_lp = fmadd(self.sh_a, y - self.sh_lp, self.sh_lp);
+        self.sh_out = self.sh_lp / (1. + self.sh_lp.abs());
     }
 }
 #[allow(dead_code)]

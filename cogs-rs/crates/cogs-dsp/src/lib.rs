@@ -366,12 +366,20 @@ impl Engine {
         // the room: the dry at its level and the reverb's wet; idle once the tail has outlived its input
         let (ol, or) = (&mut self.ol[..n], &mut self.or[..n]);
         ol.fill(0.); or.fill(0.);
-        let quiet = voices == 0 && in_e < 1e-12 && self.room.energy < 1e-14 && self.room.cur[verb::V_FREEZE] < 0.5 && !self.room.pending;
-        self.quiet_frames = if quiet { self.quiet_frames + n as u64 } else { 0 };
-        if self.quiet_frames <= (self.room.hold_blocks * BLOCK) as u64 {
+        let verb_off = self.room.cur[verb::V_WET] < 1e-5 && self.room.target[verb::V_WET] < 1e-5 && !self.room.pending;
+        if verb_off {
             let d = self.dry as f32;
             for s in 0..n { ol[s] = dl[s] * d; or[s] = dr[s] * d; }
-            self.room.process(dl, dr, ol, or, n);
+            self.room.energy = 0.;
+            self.quiet_frames = 0;
+        } else {
+            let quiet = voices == 0 && in_e < 1e-12 && self.room.energy < 1e-14 && self.room.cur[verb::V_FREEZE] < 0.5 && !self.room.pending;
+            self.quiet_frames = if quiet { self.quiet_frames + n as u64 } else { 0 };
+            if self.quiet_frames <= (self.room.hold_blocks * BLOCK) as u64 {
+                let d = self.dry as f32;
+                for s in 0..n { ol[s] = dl[s] * d; or[s] = dr[s] * d; }
+                self.room.process(dl, dr, ol, or, n);
+            }
         }
         // the fields' return, beside the room
         self.fields.process(frame, n, &self.aux, ol, or);
