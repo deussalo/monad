@@ -59,6 +59,8 @@ pub struct CompiledPatch {
     lfo_rate_modded: u8,
     fx_routes: Vec<Route>,
     fx_dests: Vec<ModDest>,
+    fx_active: [bool; 9],
+    fx_has_tail: bool,
     any_fx: bool,
     tabs: [Arc<WaveTable>; WAVE_OSCS],
     harm: [[f64; WAVE_HARMS]; WAVE_OSCS],
@@ -135,7 +137,24 @@ impl CompiledPatch {
         let voice_dests: Vec<ModDest> = voice_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
         let all_dests: Vec<ModDest> = modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
         let fx_dests: Vec<ModDest> = fx_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
-        let any_fx = p.fx_on.iter().any(|&x| x);
+        let is_fx_mod = |idx: usize| fx_modded.contains(&(idx as u16));
+        let mut fx_active = p.fx_on;
+        if fx_active[FX_HYPER] && val[HYPER_MIX] <= 0. && val[HYPER_DIM] <= 0. && !is_fx_mod(HYPER_MIX) && !is_fx_mod(HYPER_DIM) { fx_active[FX_HYPER] = false; }
+        if fx_active[FX_DIST] && ((val[DIST_MIX] <= 0. && !is_fx_mod(DIST_MIX)) || (p.dist_mode != 3 && val[DIST_DRIVE] <= 0. && !is_fx_mod(DIST_DRIVE))) { fx_active[FX_DIST] = false; }
+        if fx_active[FX_FLANGER] && val[FLANGER_MIX] <= 0. && !is_fx_mod(FLANGER_MIX) { fx_active[FX_FLANGER] = false; }
+        if fx_active[FX_PHASER] && val[PHASER_MIX] <= 0. && !is_fx_mod(PHASER_MIX) { fx_active[FX_PHASER] = false; }
+        if fx_active[FX_CHORUS] && val[CHORUS_MIX] <= 0. && !is_fx_mod(CHORUS_MIX) { fx_active[FX_CHORUS] = false; }
+        if fx_active[FX_DELAY] && val[DELAY_MIX] <= 0. && val[DELAY_FB] <= 0. && !is_fx_mod(DELAY_MIX) && !is_fx_mod(DELAY_FB) { fx_active[FX_DELAY] = false; }
+        if fx_active[FX_REVERB] && val[REVERB_MIX] <= 0. && !is_fx_mod(REVERB_MIX) { fx_active[FX_REVERB] = false; }
+        if fx_active[FX_COMP] && val[COMP_RATIO] <= 1.0 && val[COMP_GAIN] == 0.0 && !is_fx_mod(COMP_RATIO) && !is_fx_mod(COMP_GAIN) { fx_active[FX_COMP] = false; }
+        if fx_active[FX_EQ]
+            && val[EQ_LOW] == 0. && val[EQ_M1] == 0. && val[EQ_M2] == 0. && val[EQ_HIGH] == 0.
+            && !is_fx_mod(EQ_LOW) && !is_fx_mod(EQ_M1) && !is_fx_mod(EQ_M2) && !is_fx_mod(EQ_HIGH)
+        {
+            fx_active[FX_EQ] = false;
+        }
+        let any_fx = fx_active.iter().any(|&x| x);
+        let fx_has_tail = fx_active[FX_HYPER] || fx_active[FX_FLANGER] || fx_active[FX_PHASER] || fx_active[FX_CHORUS] || fx_active[FX_DELAY] || fx_active[FX_REVERB];
         let fenv_needed = std::array::from_fn(|i| p.osc[i].filter != 0 && (val[i * OSC_N + O_FAMT] != 0. || modded.contains(&((i * OSC_N + O_FAMT) as u16))));
         let tabs = std::array::from_fn(|i| {
             let o = &p.osc[i];
@@ -145,7 +164,7 @@ impl CompiledPatch {
             } else { builtin()[o.table as usize].clone() }
         });
         CompiledPatch {
-            base, val, routes, modded, voice_routes, voice_dests, all_dests, used_src, voice_used_src, voice_dyn_src, lfo_rate_modded, fx_routes, fx_dests, any_fx, tabs,
+            base, val, routes, modded, voice_routes, voice_dests, all_dests, used_src, voice_used_src, voice_dyn_src, lfo_rate_modded, fx_routes, fx_dests, fx_active, fx_has_tail, any_fx, tabs,
             harm: std::array::from_fn(|i| if p.osc[i].table == 1 { p.osc[i].harm } else { [f64::NAN; WAVE_HARMS] }),
             on: std::array::from_fn(|i| p.osc[i].on), warp_mode: std::array::from_fn(|i| p.osc[i].warp_mode),
             warp_mode2: std::array::from_fn(|i| p.osc[i].warp2_mode), ftype: std::array::from_fn(|i| p.osc[i].filter),
@@ -161,9 +180,10 @@ impl CompiledPatch {
     pub fn modded(&self) -> &[u16] { &self.modded }
     /// how long the rack rings on after its last note: the delay's echoes, the reverb's tail, or a short while
     fn fx_tail(&self, fxv: &[f64; NP]) -> f64 {
-        let d = if self.fx_on[FX_DELAY] { 2. + 12. * self.val[DELAY_FB] } else { 0. };
-        let r = if self.fx_on[FX_REVERB] { 1. + self.val[REVERB_PREDELAY] + 2.4 * self.val[REVERB_DECAY].max(fxv[REVERB_DECAY]) } else { 0. };
-        d.max(r).max(if self.fx_on.iter().any(|x| *x) { 0.3 } else { 0. })
+        if !self.fx_has_tail { return 0.; }
+        let d = if self.fx_active[FX_DELAY] { 2. + 12. * self.val[DELAY_FB] } else { 0. };
+        let r = if self.fx_active[FX_REVERB] { 1. + self.val[REVERB_PREDELAY] + 2.4 * self.val[REVERB_DECAY].max(fxv[REVERB_DECAY]) } else { 0. };
+        d.max(r).max(0.3)
     }
 }
 
@@ -296,6 +316,7 @@ pub struct WaveSynth {
     inv_fs: f64,
     pub bpm: f64,
     voices: Vec<Voice>,
+    active_mask: u32,
     slots: Vec<PartSlot>,
     sc: Scratch,
     queue: Vec<NoteMsg>,
@@ -474,7 +495,7 @@ impl WaveSynth {
     pub fn new(fs: f64, parts: usize, delays: usize, verbs: usize) -> Self {
         builtin();
         WaveSynth {
-            fs, inv_fs: 1. / fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(),
+            fs, inv_fs: 1. / fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(), active_mask: 0,
             slots: (0..parts).map(|_| PartSlot { used: false, has_motions: false, id: 0, cp: None, ver: 0, fx_ver: 0, mac: [0.; 8], motions: [None; 8], lfo_rates: [0.; WAVE_LFOS], last: None,
                 bus_l: [0.; BLOCK], bus_r: [0.; BLOCK], fx: FxState::new(), fxv: [0.; NP], quiet: 1e9, live: false }).collect(),
             sc: Scratch { ol: [0.; WSLICE], or: [0.; WSLICE], mix_l: [0.; WSLICE], mix_r: [0.; WSLICE], bws: [0.; 8] },
@@ -513,7 +534,7 @@ impl WaveSynth {
     #[inline(never)]
     pub fn remove_part(&mut self, part: u32) -> Option<Arc<CompiledPatch>> {
         let i = self.slot_of(part)?;
-        for v in &mut self.voices { if v.on && v.slot == i { v.on = false; } }
+        for (vi, v) in self.voices.iter_mut().enumerate() { if v.on && v.slot == i { v.on = false; self.active_mask &= !(1u32 << vi); } }
         let s = &mut self.slots[i];
         s.used = false;
         if let Some(d) = s.fx.db.take() { self.delays.push(d); }
@@ -539,8 +560,8 @@ impl WaveSynth {
     }
     pub fn note(&mut self, m: NoteMsg) { if self.queue.len() < self.queue.capacity() { self.queue.push(m) } else { self.dropped += 1 } }
     pub fn off(&mut self, at: f64, key: u32) { if self.offs.len() < self.offs.capacity() { self.offs.push((at, key)) } else { self.dropped += 1 } }
-    pub fn panic(&mut self) { for v in &mut self.voices { v.on = false; } self.queue.clear(); self.offs.clear(); }
-    pub fn voices(&self) -> usize { self.voices.iter().filter(|v| v.on).count() }
+    pub fn panic(&mut self) { for v in &mut self.voices { v.on = false; } self.active_mask = 0; self.queue.clear(); self.offs.clear(); }
+    pub fn voices(&self) -> usize { self.active_mask.count_ones() as usize }
     /// Where the watched part's newest note had each routed knob (normalised) in the last block: (knob, position)
     /// pairs into out; returns how many.
     pub fn watched_into(&self, out: &mut [(u16, f64)]) -> usize {
@@ -590,7 +611,7 @@ impl WaveSynth {
         for x in &mut r { *x = self.rng.next(); }
         let frame = self.frame;
         let v = &mut self.voices[vi];
-        v.on = true; v.mod_dirty = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
+        v.on = true; self.active_mask |= 1u32 << vi; v.mod_dirty = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
         v.glide_t = glide_time(&cp, from, m.midi);
         v.amp = m.amp; v.pan = m.pan; v.dark = m.dark;
         let p_turns = (v.pan.clamp(-1., 1.) + 1.) * 0.125;
@@ -622,53 +643,71 @@ impl WaveSynth {
         self.streams = 0.;
         self.w_age = -1;
         self.w_slot = self.watch.and_then(|p| self.slot_of(p));
-        // Hoist block-constant LFO rates per used slot
-        let bpm_hz = self.bpm * (1. / 60.);
-        for s in self.slots.iter_mut() {
-            if !s.used { continue; }
-            if let Some(cp) = &s.cp {
-                for i in 0..WAVE_LFOS {
-                    let b = cp.lfo_sync[i];
-                    s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
+        let any_motions = self.slots.iter().any(|s| s.used && s.has_motions);
+        if self.active_mask != 0 || !self.queue.is_empty() || !self.offs.is_empty() || any_motions {
+            // Hoist block-constant LFO rates per used slot
+            let bpm_hz = self.bpm * (1. / 60.);
+            for s in self.slots.iter_mut() {
+                if !s.used { continue; }
+                if let Some(cp) = &s.cp {
+                    for i in 0..WAVE_LFOS {
+                        let b = cp.lfo_sync[i];
+                        s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
+                    }
                 }
             }
-        }
-        let mut at = 0;
-        while at < n {
-            let sl = WSLICE.min(n - at);
-            let t = (frame + (at + sl) as u64) as f64;
-            // motions (skip slots without active motions)
-            let fnow = (frame + at as u64) as f64;
-            for s in self.slots.iter_mut() {
-                if !s.used || !s.has_motions { continue; }
-                for k in 0..WAVE_MACROS { if let Some(mo) = &mut s.motions[k] { let x = motion_at(&mo.p, fnow, fs); mo.y += (x - mo.y) * mo.g; if s.cp.is_some() { s.mac[k] = mo.y; } } }
+            let mut at = 0;
+            while at < n {
+                let sl = WSLICE.min(n - at);
+                let t = (frame + (at + sl) as u64) as f64;
+                if any_motions {
+                    let fnow = (frame + at as u64) as f64;
+                    for s in self.slots.iter_mut() {
+                        if !s.used || !s.has_motions { continue; }
+                        for k in 0..WAVE_MACROS { if let Some(mo) = &mut s.motions[k] { let x = motion_at(&mo.p, fnow, fs); mo.y += (x - mo.y) * mo.g; if s.cp.is_some() { s.mac[k] = mo.y; } } }
+                    }
+                }
+                if !self.queue.is_empty() {
+                    let mut i = 0;
+                    while i < self.queue.len() { if self.queue[i].at < t { let m = self.queue.remove(i); self.start(&m); } else { i += 1; } }
+                }
+                if !self.offs.is_empty() {
+                    let mut i = 0;
+                    while i < self.offs.len() {
+                        if self.offs[i].0 < t {
+                            let key = self.offs.remove(i).1;
+                            let mut om = self.active_mask;
+                            while om != 0 {
+                                let vi = om.trailing_zeros() as usize;
+                                om &= om - 1;
+                                let v = &mut self.voices[vi];
+                                if v.key == key && !v.released { release(v); }
+                            }
+                        } else { i += 1; }
+                    }
+                }
+                let mut vm = self.active_mask;
+                while vm != 0 {
+                    let vi = vm.trailing_zeros() as usize;
+                    vm &= vm - 1;
+                    let si = self.voices[vi].slot;
+                    let s = &mut self.slots[si];
+                    if !s.live { s.live = true; s.bus_l[..n].fill(0.); s.bus_r[..n].fill(0.); }
+                    self.sc.mix_l[..sl].fill(0.); self.sc.mix_r[..sl].fill(0.);
+                    self.render(vi, sl, at, aux);
+                    if !self.voices[vi].on { self.active_mask &= !(1u32 << vi); }
+                }
+                at += sl;
             }
-            let mut i = 0;
-            while i < self.queue.len() { if self.queue[i].at < t { let m = self.queue.remove(i); self.start(&m); } else { i += 1; } }
-            let mut i = 0;
-            while i < self.offs.len() {
-                if self.offs[i].0 < t {
-                    let key = self.offs.remove(i).1;
-                    for v in &mut self.voices { if v.on && v.key == key && !v.released { release(v); } }
-                } else { i += 1; }
-            }
-            for vi in 0..self.voices.len() {
-                if !self.voices[vi].on { continue; }
-                let si = self.voices[vi].slot;
-                let s = &mut self.slots[si];
-                if !s.live { s.live = true; s.bus_l.fill(0.); s.bus_r.fill(0.); }
-                self.sc.mix_l[..sl].fill(0.); self.sc.mix_r[..sl].fill(0.);
-                self.render(vi, sl, at, aux);
-            }
-            at += sl;
         }
         // each patch's voices are summed on its bus and go through its FX rack; a rack with a tail keeps running
         let bpm = self.bpm;
         for s in self.slots.iter_mut() {
+            if !s.used { continue; }
             let Some(cp) = &s.cp else { continue };
             if s.live { s.quiet = 0.; } else {
-                if !cp.any_fx || s.quiet > cp.fx_tail(&s.fxv) * fs { continue; }
-                s.quiet += n as f64; s.bus_l.fill(0.); s.bus_r.fill(0.);
+                if !cp.fx_has_tail || s.quiet > cp.fx_tail(&s.fxv) * fs { continue; }
+                s.quiet += n as f64; s.bus_l[..n].fill(0.); s.bus_r[..n].fill(0.);
             }
             if cp.any_fx {
                 run_fx(cp, s.ver, &mut s.fx_ver, &mut s.fxv, &s.mac, &mut s.fx, &mut s.bus_l[..n], &mut s.bus_r[..n], bpm, fs);
@@ -688,6 +727,7 @@ impl WaveSynth {
         let s = &mut self.slots[v.slot];
         let Some(cp) = s.cp.as_deref() else { v.on = false; return };
         if !v.released && now >= v.off_at { release(v); }
+        if cp.amp_on && v.aenv.st == 0 { v.on = false; return; }
         if v.ver != s.ver {
             v.vals = cp.val;
             v.ver = s.ver;
@@ -880,6 +920,8 @@ impl WaveSynth {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn release(v: &mut Voice) {
     if v.released { return; }
     v.released = true;
@@ -1211,6 +1253,41 @@ fn osc_plain(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn update_unison(o: &mut OscState, bws: &mut [f64; 8], nu: usize, span: f64, pan0: f64, spread: f64, blend: f64, level: f64) {
+    o.uni_nu = nu; o.uni_span = span; o.uni_pan = pan0; o.uni_spread = spread; o.uni_blend = blend; o.uni_level = level;
+    let norm_lvl = level * SQRT_2 / (nu as f64).sqrt();
+    let mut sw = 0.;
+    let inv_nm1 = if nu > 1 { 1. / (nu - 1) as f64 } else { 0. };
+    for j in 0..nu {
+        bws[j] = if nu > 1 { (1. + (blend - 0.5) * 2. * ((j as f64 * inv_nm1 - 0.5).abs() * 4. - 1.)).max(0.) } else { 1. };
+        sw += bws[j] * bws[j];
+    }
+    let bn = if sw > 1e-9 { (nu as f64 / sw).sqrt() } else { 1. };
+    if sw <= 1e-9 { bws.fill(1.); }
+    for j in 0..nu {
+        let frac = j as f64 * inv_nm1;
+        let off = if nu > 1 { (frac - 0.5) * span } else { 0. };
+        o.uni_det[j] = if off != 0. { crate::fast_exp2(off * (1. / 12.)) } else { 1. };
+        let p = (pan0 + if nu > 1 { spread * (frac * 2. - 1.) } else { 0. }).clamp(-1., 1.);
+        let turns = (p + 1.) * 0.125;
+        let g = norm_lvl * bws[j] * bn;
+        o.uni_gl[j] = crate::fast_cos_turns(turns) * g;
+        o.uni_gr[j] = crate::fast_sin_turns(turns) * g;
+    }
+}
+
+#[inline(never)]
+fn update_svf(o: &mut OscState, cut: f64, res: f64, inv_fs: f64) {
+    o.flt_cut = cut; o.flt_res = res;
+    let g = crate::fast_tan_turns(0.5 * cut * inv_fs);
+    let fk = 2. - 1.96 * res;
+    let fa1 = 1. / (1. + g * (g + fk)); let fa2 = g * fa1; let fa3 = g * fa2;
+    o.flt_a1 = fa1 as f32; o.flt_a2 = fa2 as f32; o.flt_a3 = fa3 as f32; o.flt_k = fk as f32;
+}
+
 /// One oscillator of one voice for one slice, into the voice's mix; false once its envelope has finished.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1230,7 +1307,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
         lv
     } else { 0. };
     // a silent oscillator (level at 0, as B and C start) costs only its envelope
-    if level < 1e-4 { env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs); return true; }
+    if level < 1e-4 { env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs); return o.env.st != 0; }
     let inv_fs = 1. / fs;
     let f = hz(midi + 12. * vals[b + O_OCT] + vals[b + O_SEMI] + vals[b + O_FINE] * 0.01);
     // unison under a budget: past WSTREAMS table reads per sample across all voices, every oscillator's unison thins
@@ -1249,27 +1326,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     let (ta, tb) = (tab.frame(mip, f0), tab.frame(mip, f1));
     let (pan0, spread, blend) = (vals[b + O_PAN], vals[b + O_SPREAD], vals[b + O_BLEND]);
     if o.uni_nu != nu || o.uni_span != span || o.uni_pan != pan0 || o.uni_spread != spread || o.uni_blend != blend || o.uni_level != level {
-        o.uni_nu = nu; o.uni_span = span; o.uni_pan = pan0; o.uni_spread = spread; o.uni_blend = blend; o.uni_level = level;
-        let norm_lvl = level * SQRT_2 / (nu as f64).sqrt();
-        let bws = &mut sc.bws;
-        let mut sw = 0.;
-        let inv_nm1 = if nu > 1 { 1. / (nu - 1) as f64 } else { 0. };
-        for j in 0..nu {
-            bws[j] = if nu > 1 { (1. + (blend - 0.5) * 2. * ((j as f64 * inv_nm1 - 0.5).abs() * 4. - 1.)).max(0.) } else { 1. };
-            sw += bws[j] * bws[j];
-        }
-        let bn = if sw > 1e-9 { (nu as f64 / sw).sqrt() } else { 1. };
-        if sw <= 1e-9 { bws.fill(1.); }
-        for j in 0..nu {
-            let frac = j as f64 * inv_nm1;
-            let off = if nu > 1 { (frac - 0.5) * span } else { 0. };
-            o.uni_det[j] = if off != 0. { crate::fast_exp2(off * (1. / 12.)) } else { 1. };
-            let p = (pan0 + if nu > 1 { spread * (frac * 2. - 1.) } else { 0. }).clamp(-1., 1.);
-            let turns = (p + 1.) * 0.125;
-            let g = norm_lvl * bws[j] * bn;
-            o.uni_gl[j] = crate::fast_cos_turns(turns) * g;
-            o.uni_gr[j] = crate::fast_sin_turns(turns) * g;
-        }
+        update_unison(o, &mut sc.bws, nu, span, pan0, spread, blend, level);
     }
     // the filter: cutoff from the knob, the key and the filter envelope (±6 octaves), set once per slice; a low-pass
     // left wide open (above 18 kHz, little resonance) is skipped
@@ -1282,11 +1339,7 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
             ft = 0;
         } else {
             if o.flt_cut != cut || o.flt_res != res {
-                o.flt_cut = cut; o.flt_res = res;
-                let g = crate::fast_tan_turns(0.5 * cut * inv_fs);
-                let fk = 2. - 1.96 * res;
-                let fa1 = 1. / (1. + g * (g + fk)); let fa2 = g * fa1; let fa3 = g * fa2;
-                o.flt_a1 = fa1 as f32; o.flt_a2 = fa2 as f32; o.flt_a3 = fa3 as f32; o.flt_k = fk as f32;
+                update_svf(o, cut, res, inv_fs);
             }
             a1 = o.flt_a1; a2 = o.flt_a2; a3 = o.flt_a3; k = o.flt_k;
         }
@@ -1500,6 +1553,7 @@ fn svf_other(
 }
 
 /* the FX rack: run in the patch's order on its summed voices */
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_fx(cp: &CompiledPatch, ver: u64, fx_ver: &mut u64, v: &mut [f64; NP], mac: &[f64; WAVE_MACROS], st: &mut FxState, l: &mut [f32], r: &mut [f32], bpm: f64, fs: f64) {
     // FX knobs take the macros' routes (a rack is shared by every voice, so per-note sources do not reach it)
@@ -1519,7 +1573,7 @@ fn run_fx(cp: &CompiledPatch, ver: u64, fx_ver: &mut u64, v: &mut [f64; NP], mac
     }
     for &k in &cp.fx_order {
         let k = k as usize;
-        if !cp.fx_on[k] { continue; }
+        if !cp.fx_active[k] { continue; }
         match k {
             FX_HYPER => fx_hyper(v, st, l, r, fs),
             FX_DIST => fx_dist(cp, v, st, l, r),
@@ -1585,57 +1639,107 @@ fn fx_dist(cp: &CompiledPatch, v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: 
     }
 }
 fn fx_chorus(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64) {
-    let dph = v[CHORUS_RATE] / fs; let dep = v[CHORUS_DEPTH] * 0.006 * fs; let mix = v[CHORUS_MIX]; let dry = 1. - mix * 0.5; let base = 0.012 * fs; const M: i64 = 4095;
-    for s in 0..l.len() {
-        st.cph = wrap_pos1(st.cph + dph);
-        let cw = st.cw;
-        for c in 0..2 {
-            let x = if c == 1 { r[s] } else { l[s] } as f64;
-            let b = &mut st.cb[c];
-            b[(cw & M) as usize] = x as f32;
-            let d = base + dep * (0.5 + 0.5 * crate::fast_sin_turns(st.cph + c as f64 * 0.25));
-            let p = cw as f64 - d; let i = floor_i64(p); let f = p - i as f64;
-            let b0 = b[(i & M) as usize] as f64; let b1 = b[((i + 1) & M) as usize] as f64;
-            let w = crate::fmadd(b1 - b0, f, b0);
-            let o = crate::fmadd(w, mix, x * dry) as f32;
-            if c == 1 { r[s] = o } else { l[s] = o }
-        }
-        st.cw = cw + 1;
+    let n = l.len();
+    let dph = v[CHORUS_RATE] / fs;
+    let half_dep = v[CHORUS_DEPTH] * 0.003 * fs;
+    let base_mid = 0.012 * fs + half_dep;
+    let mix = v[CHORUS_MIX] as f32;
+    let dry = 1. - mix * 0.5;
+    const M: usize = 4095;
+    let [cb_l, cb_r] = &mut st.cb;
+    let cb_l: &mut [f32; 4096] = cb_l.as_mut_slice().try_into().unwrap();
+    let cb_r: &mut [f32; 4096] = cb_r.as_mut_slice().try_into().unwrap();
+    // Quadrature oscillator: sn = sin(2*pi*cph), cs = cos(2*pi*cph) = sin(2*pi*(cph + 0.25))
+    let (dsn, dcs) = (crate::fast_sin_turns(dph), crate::fast_cos_turns(dph));
+    let (mut sn, mut cs) = (crate::fast_sin_turns(st.cph), crate::fast_cos_turns(st.cph));
+    let mut cw = st.cw;
+    for s in 0..n {
+        let nsn = crate::fmadd(sn, dcs, cs * dsn);
+        let ncs = crate::fmadd(cs, dcs, -sn * dsn);
+        sn = nsn; cs = ncs;
+        let widx = (cw as usize) & M;
+        let xl = l[s]; let xr = r[s];
+        cb_l[widx] = xl;
+        cb_r[widx] = xr;
+        let cwf = cw as f64;
+        let pl = cwf - crate::fmadd(half_dep, sn, base_mid);
+        let il = floor_i64(pl);
+        let fl = (pl - il as f64) as f32;
+        let i0l = (il as usize) & M;
+        let b0l = cb_l[i0l];
+        let wl = crate::fmadd32(cb_l[(i0l + 1) & M] - b0l, fl, b0l);
+        l[s] = crate::fmadd32(wl, mix, xl * dry);
+
+        let pr = cwf - crate::fmadd(half_dep, cs, base_mid);
+        let ir = floor_i64(pr);
+        let fr = (pr - ir as f64) as f32;
+        let i0r = (ir as usize) & M;
+        let b0r = cb_r[i0r];
+        let wr = crate::fmadd32(cb_r[(i0r + 1) & M] - b0r, fr, b0r);
+        r[s] = crate::fmadd32(wr, mix, xr * dry);
+        cw += 1;
     }
+    st.cw = cw;
+    st.cph = wrap_pos1(st.cph + dph * n as f64);
 }
 fn fx_delay(cp: &CompiledPatch, v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, bpm: f64, fs: f64) {
     let Some(db) = st.db.as_mut() else { return };
     db.dirty = true;
     let dlen = db.l.len();
-    let dlenf = dlen as f64;
     let t = ((if cp.delay_sync != 0. { 60. / bpm * cp.delay_sync } else { v[DELAY_TIME] }) * fs).max(1.).min((dlen - 2) as f64);
-    let fb = v[DELAY_FB]; let mix = v[DELAY_MIX];
+    let fb = v[DELAY_FB] as f32; let mix = v[DELAY_MIX] as f32;
     let tone = v[DELAY_TONE];
     if st.d_tone != tone {
         st.d_tone = tone;
         st.d_tc = 1. - crate::fast_exp(-TAU * (0.45 * fs).min(400. * crate::fast_exp2(tone * 5.5)) / fs);
     }
-    let tc = st.d_tc;
-    let ping = cp.ping;
+    let tc = st.d_tc as f32;
+    let ti = t.floor() as usize;
+    let tf = t - ti as f64;
+    let (r_off, f) = if tf == 0. { (ti, 0f32) } else { (ti + 1, (1. - tf) as f32) };
     let mut dw = st.dw;
-    let [mut dlp0, mut dlp1] = st.dlp;
-    for s in 0..l.len() {
-        let mut p = dw as f64 - t; if p < 0. { p += dlenf; }
-        let mut i = p as usize; let f = p - i as f64; if i >= dlen { i = 0; }
-        let j = if i + 1 == dlen { 0 } else { i + 1 };
-        let l0 = db.l[i] as f64; let r0 = db.r[i] as f64;
-        let dl = crate::fmadd(db.l[j] as f64 - l0, f, l0);
-        let dr = crate::fmadd(db.r[j] as f64 - r0, f, r0);
-        dlp0 = crate::fmadd(dl - dlp0, tc, dlp0); dlp1 = crate::fmadd(dr - dlp1, tc, dlp1);
-        let (xl, xr) = (l[s] as f64, r[s] as f64);
-        if ping { db.l[dw] = crate::fmadd(fb, dlp1, (xl + xr) * 0.5) as f32; db.r[dw] = (fb * dlp0) as f32; }
-        else { db.l[dw] = crate::fmadd(fb, dlp0, xl) as f32; db.r[dw] = crate::fmadd(fb, dlp1, xr) as f32; }
-        l[s] = crate::fmadd(dl, mix, xl) as f32; r[s] = crate::fmadd(dr, mix, xr) as f32;
-        dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+    let mut ri = if dw >= r_off { dw - r_off } else { dw + dlen - r_off };
+    let mut dlp0 = st.dlp[0] as f32;
+    let mut dlp1 = st.dlp[1] as f32;
+    let dbl = &mut db.l;
+    let dbr = &mut db.r;
+    if cp.ping {
+        for s in 0..l.len() {
+            let rj = if ri + 1 == dlen { 0 } else { ri + 1 };
+            let l0 = dbl[ri]; let r0 = dbr[ri];
+            let dl = crate::fmadd32(dbl[rj] - l0, f, l0);
+            let dr = crate::fmadd32(dbr[rj] - r0, f, r0);
+            dlp0 = crate::fmadd32(dl - dlp0, tc, dlp0);
+            dlp1 = crate::fmadd32(dr - dlp1, tc, dlp1);
+            let (xl, xr) = (l[s], r[s]);
+            dbl[dw] = crate::fmadd32(fb, dlp1, (xl + xr) * 0.5);
+            dbr[dw] = fb * dlp0;
+            l[s] = crate::fmadd32(dl, mix, xl);
+            r[s] = crate::fmadd32(dr, mix, xr);
+            dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+            ri = rj;
+        }
+    } else {
+        for s in 0..l.len() {
+            let rj = if ri + 1 == dlen { 0 } else { ri + 1 };
+            let l0 = dbl[ri]; let r0 = dbr[ri];
+            let dl = crate::fmadd32(dbl[rj] - l0, f, l0);
+            let dr = crate::fmadd32(dbr[rj] - r0, f, r0);
+            dlp0 = crate::fmadd32(dl - dlp0, tc, dlp0);
+            dlp1 = crate::fmadd32(dr - dlp1, tc, dlp1);
+            let (xl, xr) = (l[s], r[s]);
+            dbl[dw] = crate::fmadd32(fb, dlp0, xl);
+            dbr[dw] = crate::fmadd32(fb, dlp1, xr);
+            l[s] = crate::fmadd32(dl, mix, xl);
+            r[s] = crate::fmadd32(dr, mix, xr);
+            dw = if dw + 1 == dlen { 0 } else { dw + 1 };
+            ri = rj;
+        }
     }
-    st.dw = dw; st.dlp = [dlp0, dlp1];
+    st.dw = dw; st.dlp = [dlp0 as f64, dlp1 as f64];
 }
 fn fx_eq(v: &[f64; NP], st: &mut FxState, l: &mut Buf, r: &mut Buf, fs: f64) {
+    if v[EQ_LOW] == 0. && v[EQ_M1] == 0. && v[EQ_M2] == 0. && v[EQ_HIGH] == 0. { return; }
     const GAINS: [usize; 4] = [EQ_LOW, EQ_M1, EQ_M2, EQ_HIGH];
     let q = |x: f64| (x * 100.).round() as i64;
     let key = [q(v[EQ_LOW]), q(v[EQ_M1]), q(v[EQ_M2]), q(v[EQ_HIGH]), q(v[EQ_LOWF]), q(v[EQ_M1F]), q(v[EQ_M2F]), q(v[EQ_HIGHF]), q(v[EQ_M1Q]), q(v[EQ_M2Q])];
