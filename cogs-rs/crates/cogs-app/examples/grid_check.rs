@@ -103,7 +103,7 @@ fn main() {
         format!("off: {still_off:?}, reported {unplaced:?}"));
     check("the ring's two 10s are reported as unplaced, as they were", unplaced == vec![23, 24] && rep.unplaced.iter().all(|u| u.1 == 10.0),
         format!("{:?}", rep.unplaced));
-    check("the report says so in words", rep.text().contains("OFF THE GRID") && st.hint().map_or(false, |h| h.contains("cog 23")),
+    check("the report says so in words", rep.text().contains("OFF THE LADDER") && st.hint().map_or(false, |h| h.contains("cog 23")),
         format!("{:?}", st.hint()));
     check("  and the first is selected, so it is seen", st.sel == Some(cogs::stage::Sel::Cog(23)), format!("{:?}", st.sel));
     let deck = w.cog(8).unwrap();
@@ -179,7 +179,7 @@ fn main() {
     w2.s.ratios = 1.0;
     let g = w2.resizer(ci);
     w2.set_teeth(&g, 19.0);
-    check("  and the ratio snap still works against its anchor", w2.cogs[ci].n == 21.0, format!("{}", w2.cogs[ci].n));
+    check("  and ratio snap uses the universal ladder (19 -> 16)", w2.cogs[ci].n == 16.0 && w2.on_grid(w2.cogs[ci].n), format!("{}", w2.cogs[ci].n));
     // --- 5. the base made finer, 1/32 -> 1/64: every size doubles (each keeps its musical value), the machine scales
     // with it so every mesh and axle holds, the speeds stay; one step of undo
     let mut w = off_grid();
