@@ -70,7 +70,8 @@ fn main() {
     }
     let sr = 48000.0f32;
     let (sh, mut render) = cogs::play::start(world, sr);
-    if open.as_ref().map_or(false, |o| o.0 == "deck") { sh.add_sample("beat.wav", deck_beat()) }
+    let has_beat = open.as_ref().map_or(false, |o| o.0 == "deck") || sh.world.lock().unwrap().cogs.iter().any(|c| c.deck().is_some_and(|d| d.sample == "beat.wav"));
+    if has_beat { sh.add_sample("beat.wav", deck_beat()) }
     std::thread::sleep(std::time::Duration::from_millis(500));
     sh.world.lock().unwrap().set_paused(false);
     let block = 160usize;
@@ -111,7 +112,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--no-glow") { stage.glow.params.on = false }
     if let Some(th) = arg(&args, "--theme") { stage.glow.params.theme(th); stage.glow.follow_theme = false }
-    if open.as_ref().map_or(false, |o| o.0 == "deck") {
+    if has_beat {
         let mut lib = cogs::stage::deck::SampleLib::default();
         lib.peaks.insert("beat.wav".into(), cogs::stage::deck::Peaks::of(&deck_beat()));
         stage.lib = Arc::new(lib);

@@ -252,10 +252,20 @@ impl GlowLayer {
     pub fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect, w: &World, s: f64, ox: f64, oy: f64, now: f64) {
         self.step(now);
         if !self.params.on { return }
-        let mut srcs: Vec<Src> = self.smooth.iter().filter_map(|(id, e)| {
-            let (x, y, r) = Self::place(w, *id)?;
-            Some(Src { x: (x * s + ox) as f32, y: (y * s + oy) as f32, r: ((r * s) as f32).max(self.params.min_r), level: e.level, bands: e.bands, raw: e.target.bands })
-        }).collect();
+        // merge taps that sound from the same physical place (e.g. several drum readers on one disc, or styluses on
+        // one deck) so the disc wears one combined waveform instead of overlapping rings
+        let mut srcs: Vec<Src> = Vec::new();
+        for (id, e) in &self.smooth {
+            let Some((x, y, r)) = Self::place(w, *id) else { continue };
+            let (sx, sy, sr) = ((x * s + ox) as f32, (y * s + oy) as f32, ((r * s) as f32).max(self.params.min_r));
+            if let Some(m) = srcs.iter_mut().find(|q| (q.x - sx).abs() < 0.5 && (q.y - sy).abs() < 0.5 && (q.r - sr).abs() < 0.5) {
+                m.level = m.level.max(e.level);
+                for (d, v) in m.bands.iter_mut().zip(e.bands) { *d = d.max(v); }
+                for (d, v) in m.raw.iter_mut().zip(e.target.bands) { *d = d.max(v); }
+            } else {
+                srcs.push(Src { x: sx, y: sy, r: sr, level: e.level, bands: e.bands, raw: e.target.bands });
+            }
+        }
         srcs.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         srcs.truncate(MAX_SRC);
         let field = self.field_for(w, rect, s, ox, oy);
@@ -433,7 +443,6 @@ const FS_COMP: &str = r#"
 in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_src;
-uniform sampler2D u_trail;
 uniform float u_exposure;
 uniform float u_x[8];
 void main() {
@@ -445,11 +454,138 @@ void main() {
 
 struct Target { tex: glow::Texture, fbo: glow::Framebuffer }
 
-unsafe fn set_common(gl: &glow::Context, p: glow::Program, w: i32, h: i32, t: f32, dt: f32, scale: f32) {
-    gl.uniform_1_f32(gl.get_uniform_location(p, "u_scale").as_ref(), scale);
-    gl.uniform_2_f32(gl.get_uniform_location(p, "u_size").as_ref(), w as f32, h as f32);
-    gl.uniform_1_f32(gl.get_uniform_location(p, "u_t").as_ref(), t);
-    gl.uniform_1_f32(gl.get_uniform_location(p, "u_dt").as_ref(), dt);
+#[derive(Default)]
+struct CommonLocs {
+    u_scale: Option<glow::UniformLocation>,
+    u_size: Option<glow::UniformLocation>,
+    u_t: Option<glow::UniformLocation>,
+    u_dt: Option<glow::UniformLocation>,
+}
+impl CommonLocs {
+    unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
+        CommonLocs {
+            u_scale: gl.get_uniform_location(p, "u_scale"),
+            u_size: gl.get_uniform_location(p, "u_size"),
+            u_t: gl.get_uniform_location(p, "u_t"),
+            u_dt: gl.get_uniform_location(p, "u_dt"),
+        }
+    }
+    unsafe fn set(&self, gl: &glow::Context, w: i32, h: i32, t: f32, dt: f32, scale: f32) {
+        if self.u_scale.is_some() { gl.uniform_1_f32(self.u_scale.as_ref(), scale); }
+        if self.u_size.is_some() { gl.uniform_2_f32(self.u_size.as_ref(), w as f32, h as f32); }
+        if self.u_t.is_some() { gl.uniform_1_f32(self.u_t.as_ref(), t); }
+        if self.u_dt.is_some() { gl.uniform_1_f32(self.u_dt.as_ref(), dt); }
+    }
+}
+
+#[derive(Default)]
+struct EmitLocs {
+    common: CommonLocs,
+    u_prev: Option<glow::UniformLocation>,
+    u_bands: Option<glow::UniformLocation>,
+    u_n: Option<glow::UniformLocation>,
+    u_src: Option<glow::UniformLocation>,
+    u_spec: Option<glow::UniformLocation>,
+    u_fade: Option<glow::UniformLocation>,
+    u_diffuse: Option<glow::UniformLocation>,
+    u_swirl: Option<glow::UniformLocation>,
+    u_swirl_scale: Option<glow::UniformLocation>,
+    u_drift: Option<glow::UniformLocation>,
+    u_expand: Option<glow::UniformLocation>,
+    u_spread: Option<glow::UniformLocation>,
+    u_gain: Option<glow::UniformLocation>,
+    u_gamma: Option<glow::UniformLocation>,
+    u_core: Option<glow::UniformLocation>,
+    u_low: Option<glow::UniformLocation>,
+    u_mid: Option<glow::UniformLocation>,
+    u_high: Option<glow::UniformLocation>,
+    u_x: Option<glow::UniformLocation>,
+}
+impl EmitLocs {
+    unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
+        let u = |n: &str| gl.get_uniform_location(p, n);
+        EmitLocs {
+            common: CommonLocs::load(gl, p),
+            u_prev: u("u_prev"), u_bands: u("u_bands"), u_n: u("u_n"), u_src: u("u_src"), u_spec: u("u_spec"),
+            u_fade: u("u_fade"), u_diffuse: u("u_diffuse"), u_swirl: u("u_swirl"), u_swirl_scale: u("u_swirl_scale"),
+            u_drift: u("u_drift"), u_expand: u("u_expand"), u_spread: u("u_spread"), u_gain: u("u_gain"),
+            u_gamma: u("u_gamma"), u_core: u("u_core"), u_low: u("u_low"), u_mid: u("u_mid"), u_high: u("u_high"),
+            u_x: u("u_x"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct BlurLocs {
+    common: CommonLocs,
+    u_src: Option<glow::UniformLocation>,
+    u_step: Option<glow::UniformLocation>,
+    u_pass: Option<glow::UniformLocation>,
+    u_x: Option<glow::UniformLocation>,
+}
+impl BlurLocs {
+    unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
+        let u = |n: &str| gl.get_uniform_location(p, n);
+        BlurLocs { common: CommonLocs::load(gl, p), u_src: u("u_src"), u_step: u("u_step"), u_pass: u("u_pass"), u_x: u("u_x") }
+    }
+}
+
+#[derive(Default)]
+struct CompLocs {
+    common: CommonLocs,
+    u_light: Option<glow::UniformLocation>,
+    u_trail: Option<glow::UniformLocation>,
+    u_bands: Option<glow::UniformLocation>,
+    u_n: Option<glow::UniformLocation>,
+    u_src: Option<glow::UniformLocation>,
+    u_cinfo: Option<glow::UniformLocation>,
+    u_exposure: Option<glow::UniformLocation>,
+    u_x: Option<glow::UniformLocation>,
+    u_low: Option<glow::UniformLocation>,
+    u_mid: Option<glow::UniformLocation>,
+    u_high: Option<glow::UniformLocation>,
+    u_gain: Option<glow::UniformLocation>,
+    u_gamma: Option<glow::UniformLocation>,
+    u_spread: Option<glow::UniformLocation>,
+    u_core: Option<glow::UniformLocation>,
+}
+impl CompLocs {
+    unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
+        let u = |n: &str| gl.get_uniform_location(p, n);
+        CompLocs {
+            common: CommonLocs::load(gl, p),
+            u_light: u("u_light"), u_trail: u("u_trail"), u_bands: u("u_bands"),
+            u_n: u("u_n"), u_src: u("u_src"), u_cinfo: u("u_cinfo"),
+            u_exposure: u("u_exposure"), u_x: u("u_x"),
+            u_low: u("u_low"), u_mid: u("u_mid"), u_high: u("u_high"),
+            u_gain: u("u_gain"), u_gamma: u("u_gamma"), u_spread: u("u_spread"), u_core: u("u_core"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MapLocs {
+    u_src: Option<glow::UniformLocation>,
+    u_a: Option<glow::UniformLocation>,
+    u_b: Option<glow::UniformLocation>,
+    u_cubic: Option<glow::UniformLocation>,
+    u_edge: Option<glow::UniformLocation>,
+}
+impl MapLocs {
+    unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
+        let u = |n: &str| gl.get_uniform_location(p, n);
+        MapLocs { u_src: u("u_src"), u_a: u("u_a"), u_b: u("u_b"), u_cubic: u("u_cubic"), u_edge: u("u_edge") }
+    }
+}
+
+/// Match GL_LINEAR + GL_CLAMP_TO_EDGE sampling along a `BANDS`-wide row on the CPU.
+#[inline]
+fn sample_band(a: &[f32; BANDS], x: f32) -> f32 {
+    let u = (x.clamp(0., 1.) * BANDS as f32 - 0.5).clamp(0., (BANDS - 1) as f32);
+    let i0 = u.floor() as usize;
+    let i1 = (i0 + 1).min(BANDS - 1);
+    let f = u - i0 as f32;
+    a[i0] * (1. - f) + a[i1] * f
 }
 
 struct GlowGl {
@@ -461,6 +597,10 @@ struct GlowGl {
     blur: Option<glow::Program>,
     comp: Option<glow::Program>,
     map: Option<glow::Program>,
+    emit_l: EmitLocs,
+    blur_l: BlurLocs,
+    comp_l: CompLocs,
+    map_l: MapLocs,
     /// the plain look stands in (no half floats)
     plain: bool,
     bands: Option<glow::Texture>,
@@ -469,7 +609,7 @@ struct GlowGl {
     cur: usize,
     /// the field's buffers: its corner (x0, and y1: buffers are y up), density (pixels per world unit), size
     geo: Option<(f64, f64, f64, i32, i32)>,
-    /// over the screen: the light and the trail as the camera sees them
+    /// over the screen: the blurred light (and, only if a custom comp shader reads `u_trail`, the unblurred trail)
     sc: Vec<Target>,
     size: (i32, i32),
     half: bool,
@@ -506,18 +646,34 @@ impl GlowGl {
         for t in self.tg.into_iter().chain(self.sc) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
-        let mut g = GlowGl { ok: false, shaders: shaders.clone(), error: None, vao: None, map: None, plain: false, emit: None, blur: None, comp: None, bands: None, tg: Vec::new(), cur: 0, geo: None, sc: Vec::new(), size: (0, 0), half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None };
+        let mut g = GlowGl {
+            ok: false, shaders: shaders.clone(), error: None, vao: None, map: None, plain: false,
+            emit: None, blur: None, comp: None,
+            emit_l: EmitLocs::default(), blur_l: BlurLocs::default(), comp_l: CompLocs::default(), map_l: MapLocs::default(),
+            bands: None, tg: Vec::new(), cur: 0, geo: None, sc: Vec::new(), size: (0, 0),
+            half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None,
+        };
         let r = (|| -> Result<(), String> {
-            g.emit = Some(program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?);
-            g.blur = Some(program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?);
-            g.comp = Some(program(gl, &shaders.comp).map_err(|e| format!("comp: {e}"))?);
-            g.map = Some(program(gl, FS_MAP).map_err(|e| format!("map: {e}"))?);
+            let pe = program(gl, &shaders.emit).map_err(|e| format!("emit: {e}"))?;
+            let pb = program(gl, &shaders.blur).map_err(|e| format!("blur: {e}"))?;
+            let pc = program(gl, &shaders.comp).map_err(|e| format!("comp: {e}"))?;
+            let pm = program(gl, FS_MAP).map_err(|e| format!("map: {e}"))?;
+            g.emit_l = EmitLocs::load(gl, pe);
+            g.blur_l = BlurLocs::load(gl, pb);
+            g.comp_l = CompLocs::load(gl, pc);
+            g.map_l = MapLocs::load(gl, pm);
+            g.emit = Some(pe); g.blur = Some(pb); g.comp = Some(pc); g.map = Some(pm);
             g.vao = Some(gl.create_vertex_array()?);
             let t = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
             for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
             }
+            // Allocate once at init; per-frame updates use tex_sub_image_2d without reallocating storage.
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            let zero = [0u8; 2 * BANDS * MAX_SRC];
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RG8 as i32, BANDS as i32, MAX_SRC as i32, 0, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&zero)));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             g.bands = Some(t);
             Ok(())
         })();
@@ -559,13 +715,14 @@ impl GlowGl {
     /// Read `src` into `to` (w × h) through the map: `to`'s uv × a + b is `src`'s uv.
     unsafe fn map_into(&self, gl: &glow::Context, src: glow::Texture, to: glow::Framebuffer, w: i32, h: i32, a: [f32; 2], b: [f32; 2], cubic: bool, edge: f32) {
         let pm = self.map.unwrap();
+        let ml = &self.map_l;
         gl.viewport(0, 0, w, h);
         gl.use_program(Some(pm));
-        gl.uniform_1_i32(gl.get_uniform_location(pm, "u_src").as_ref(), 0);
-        gl.uniform_2_f32(gl.get_uniform_location(pm, "u_a").as_ref(), a[0], a[1]);
-        gl.uniform_2_f32(gl.get_uniform_location(pm, "u_b").as_ref(), b[0], b[1]);
-        gl.uniform_1_i32(gl.get_uniform_location(pm, "u_cubic").as_ref(), cubic as i32);
-        gl.uniform_1_f32(gl.get_uniform_location(pm, "u_edge").as_ref(), edge);
+        if ml.u_src.is_some() { gl.uniform_1_i32(ml.u_src.as_ref(), 0); }
+        if ml.u_a.is_some() { gl.uniform_2_f32(ml.u_a.as_ref(), a[0], a[1]); }
+        if ml.u_b.is_some() { gl.uniform_2_f32(ml.u_b.as_ref(), b[0], b[1]); }
+        if ml.u_cubic.is_some() { gl.uniform_1_i32(ml.u_cubic.as_ref(), cubic as i32); }
+        if ml.u_edge.is_some() { gl.uniform_1_f32(ml.u_edge.as_ref(), edge); }
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(src));
         self.pass(gl, pm, Some(to));
@@ -586,10 +743,12 @@ impl GlowGl {
         let (w, h) = (((vp.width_px as f32) / p.downscale).ceil().max(1.) as i32, ((vp.height_px as f32) / p.downscale).ceil().max(1.) as i32);
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::BLEND);
+        let need_trail = self.comp_l.u_trail.is_some();
+        let want_sc = if need_trail { 2 } else { 1 };
         // the screen's buffers
-        if self.size != (w, h) || self.sc.is_empty() {
+        if self.size != (w, h) || self.sc.len() != want_sc {
             for t in self.sc.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
-            let Some(sc) = self.targets(gl, w, h, 2) else { return };
+            let Some(sc) = self.targets(gl, w, h, want_sc) else { return };
             self.sc = sc;
             self.size = (w, h);
         }
@@ -622,6 +781,9 @@ impl GlowGl {
             let pl = Shaders::plain();
             match (program(gl, &pl.emit), program(gl, &pl.blur), program(gl, &pl.comp)) {
                 (Ok(e), Ok(b), Ok(c)) => {
+                    self.emit_l = EmitLocs::load(gl, e);
+                    self.blur_l = BlurLocs::load(gl, b);
+                    self.comp_l = CompLocs::load(gl, c);
                     for p in [self.emit.replace(e), self.blur.replace(b), self.comp.replace(c)].into_iter().flatten() { gl.delete_program(p) }
                     log::warn!("glow: no half-float buffers, the plain look stands in");
                 }
@@ -638,12 +800,15 @@ impl GlowGl {
         self.dt_smooth = Some(s);
         let dt = if raw > 0. { s } else { 0. };
         // sources in buffer pixels, y up (GL): on the screen's buffers (su, for comp) and on the field's (fu, for
-        // emit); and their bands as a texture, one row each
+        // emit); their bands as a texture, one row each; plus per-source spectral constants precomputed on CPU.
         let (sc, ox, oy) = f.view;
         let n = f.srcs.len().min(MAX_SRC);
         let mut su = [0f32; 4 * MAX_SRC];
         let mut fu = [0f32; 4 * MAX_SRC];
+        let mut spec = [0f32; 4 * MAX_SRC];
+        let mut cinfo = [0f32; 4 * MAX_SRC];
         let mut tex = [0u8; 2 * BANDS * MAX_SRC];
+        const SPLIT: f32 = 0.5663233;
         for (i, s) in f.srcs.iter().take(n).enumerate() {
             su[4 * i] = (s.x - f.origin.x) * k;
             su[4 * i + 1] = h as f32 - (s.y - f.origin.y) * k;
@@ -656,53 +821,94 @@ impl GlowGl {
             fu[4 * i + 3] = s.level;
             for (b, v) in s.bands.iter().enumerate() { tex[2 * (i * BANDS + b)] = (v.clamp(0., 1.) * 255.) as u8 }
             for (b, v) in s.raw.iter().enumerate() { tex[2 * (i * BANDS + b) + 1] = (v.clamp(0., 1.) * 255.) as u8 }
+
+            // Precompute emit.frag per-source spectral constants: (ts, ol, om, oh)
+            let bl_r = sample_band(&s.bands, 0.233); let bl_g = sample_band(&s.raw, 0.233);
+            let bm_r = sample_band(&s.bands, 0.543); let bm_g = sample_band(&s.raw, 0.543);
+            let bh_r = sample_band(&s.bands, 0.813); let bh_g = sample_band(&s.raw, 0.813);
+            let mut wl = bl_r.max(0.).powf(p.gamma);
+            let mut wm = bm_r.max(0.).powf(p.gamma) * 1.5;
+            let mut wh = bh_r.max(0.).powf(p.gamma) * 2.8;
+            wl *= wl; wm *= wm; wh *= wh;
+            let ts = (0.5 * wm + wh) / (wl + wm + wh + 1e-4);
+            spec[4 * i] = ts;
+            spec[4 * i + 1] = (bl_g - bl_r - 0.06).max(0.);
+            spec[4 * i + 2] = (bm_g - bm_r - 0.06).max(0.);
+            spec[4 * i + 3] = (bh_g - bh_r - 0.06).max(0.);
+
+            // Precompute comp.frag per-source constants: (loPow, hiRms, hiPeak, spT)
+            let band_at = |x: f32, tail: f32| sample_band(&s.raw, x).max(sample_band(&s.bands, x) * tail);
+            let low_q = |u: f32| band_at(u * (1.0 - 0.14) * SPLIT, 0.85);
+            let (q0, q1, q2, q3) = (low_q(0.15), low_q(0.40), low_q(0.65), low_q(0.88));
+            let lo_pow = (0.25 * (q0 + q1 + q2 + q3)).max(0.).powf(p.gamma);
+            let mut hi_sq = 0f32;
+            let mut hi_peak = 0f32;
+            for j in 0..12 {
+                let bx = (SPLIT + 0.015) + (0.99 - (SPLIT + 0.015)) * (j as f32 + 0.5) / 12.0;
+                let hv = band_at(bx, 0.80);
+                if hv <= 0.16 { continue }
+                let st = ((hv - 0.16) / (0.30 - 0.16)).clamp(0., 1.);
+                let hg = st * st * (3. - 2. * st) * hv;
+                let a = hg.max(0.).powf(p.gamma * 0.78);
+                hi_sq += a * a;
+                hi_peak = hi_peak.max(a);
+            }
+            let hi_rms = (hi_sq / 12.0).sqrt();
+            let mut cwl = (0.5 * (q0 + q1)).max(0.).powf(p.gamma);
+            let mut cwm = (0.5 * (q2 + q3)).max(0.).powf(p.gamma) * 1.5;
+            let mut cwh = (hi_rms * 1.3 + hi_peak * 0.45) * 2.2;
+            cwl *= cwl; cwm *= cwm; cwh *= cwh;
+            let sp_t = (0.5 * cwm + cwh) / (cwl + cwm + cwh + 1e-4);
+            cinfo[4 * i] = lo_pow;
+            cinfo[4 * i + 1] = hi_rms;
+            cinfo[4 * i + 2] = hi_peak;
+            cinfo[4 * i + 3] = sp_t;
         }
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, self.bands);
-        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RG8 as i32, BANDS as i32, MAX_SRC as i32, 0, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex)));
-        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        if n > 0 {
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, self.bands);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, BANDS as i32, n as i32, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex[..2 * BANDS * n])));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        }
         gl.active_texture(glow::TEXTURE0);
         gl.viewport(0, 0, fw, fh);
 
         let (prev, next) = (self.cur, 1 - self.cur);
         let prev_tex = self.tg[prev].tex;
         let pe = self.emit.unwrap();
+        let el = &self.emit_l;
         gl.use_program(Some(pe));
-        let u = |n: &str| gl.get_uniform_location(pe, n);
-        gl.uniform_1_i32(u("u_prev").as_ref(), 0);
-        gl.uniform_1_i32(u("u_bands").as_ref(), 1);
-        gl.uniform_2_f32(u("u_size").as_ref(), fw as f32, fh as f32);
-        gl.uniform_1_i32(u("u_n").as_ref(), n as i32);
-        gl.uniform_4_f32_slice(u("u_src").as_ref(), &fu);
-        gl.uniform_1_f32(u("u_t").as_ref(), f.t);
-        gl.uniform_1_f32(u("u_dt").as_ref(), dt);
-        gl.uniform_1_f32(u("u_fade").as_ref(), 0.5f32.powf(dt / p.half_life.max(1e-3)));
-        gl.uniform_1_f32(u("u_diffuse").as_ref(), p.diffuse);
-        gl.uniform_1_f32(u("u_swirl").as_ref(), p.swirl);
-        gl.uniform_1_f32(u("u_swirl_scale").as_ref(), p.swirl_scale.max(1.));
-        gl.uniform_2_f32(u("u_drift").as_ref(), p.drift[0], -p.drift[1]);
-        gl.uniform_1_f32(u("u_expand").as_ref(), p.expand);
-        gl.uniform_1_f32(u("u_spread").as_ref(), p.spread);
-        gl.uniform_1_f32(u("u_gain").as_ref(), p.gain);
-        gl.uniform_1_f32(u("u_gamma").as_ref(), p.gamma);
-        gl.uniform_1_f32(u("u_core").as_ref(), p.core);
-        gl.uniform_3_f32_slice(u("u_low").as_ref(), &p.low);
-        gl.uniform_3_f32_slice(u("u_mid").as_ref(), &p.mid);
-        gl.uniform_3_f32_slice(u("u_high").as_ref(), &p.high);
-        gl.uniform_1_f32_slice(u("u_x").as_ref(), &p.x);
-        gl.uniform_1_f32(u("u_scale").as_ref(), dens as f32);
+        el.common.set(gl, fw, fh, f.t, dt, dens as f32);
+        if el.u_prev.is_some() { gl.uniform_1_i32(el.u_prev.as_ref(), 0); }
+        if el.u_bands.is_some() { gl.uniform_1_i32(el.u_bands.as_ref(), 1); }
+        if el.u_n.is_some() { gl.uniform_1_i32(el.u_n.as_ref(), n as i32); }
+        if el.u_src.is_some() { gl.uniform_4_f32_slice(el.u_src.as_ref(), &fu); }
+        if el.u_spec.is_some() { gl.uniform_4_f32_slice(el.u_spec.as_ref(), &spec); }
+        if el.u_fade.is_some() { gl.uniform_1_f32(el.u_fade.as_ref(), 0.5f32.powf(dt / p.half_life.max(1e-3))); }
+        if el.u_diffuse.is_some() { gl.uniform_1_f32(el.u_diffuse.as_ref(), p.diffuse); }
+        if el.u_swirl.is_some() { gl.uniform_1_f32(el.u_swirl.as_ref(), p.swirl); }
+        if el.u_swirl_scale.is_some() { gl.uniform_1_f32(el.u_swirl_scale.as_ref(), p.swirl_scale.max(1.)); }
+        if el.u_drift.is_some() { gl.uniform_2_f32(el.u_drift.as_ref(), p.drift[0], -p.drift[1]); }
+        if el.u_expand.is_some() { gl.uniform_1_f32(el.u_expand.as_ref(), p.expand); }
+        if el.u_spread.is_some() { gl.uniform_1_f32(el.u_spread.as_ref(), p.spread); }
+        if el.u_gain.is_some() { gl.uniform_1_f32(el.u_gain.as_ref(), p.gain); }
+        if el.u_gamma.is_some() { gl.uniform_1_f32(el.u_gamma.as_ref(), p.gamma); }
+        if el.u_core.is_some() { gl.uniform_1_f32(el.u_core.as_ref(), p.core); }
+        if el.u_low.is_some() { gl.uniform_3_f32_slice(el.u_low.as_ref(), &p.low); }
+        if el.u_mid.is_some() { gl.uniform_3_f32_slice(el.u_mid.as_ref(), &p.mid); }
+        if el.u_high.is_some() { gl.uniform_3_f32_slice(el.u_high.as_ref(), &p.high); }
+        if el.u_x.is_some() { gl.uniform_1_f32_slice(el.u_x.as_ref(), &p.x); }
         gl.bind_texture(glow::TEXTURE_2D, Some(prev_tex));
         self.pass(gl, pe, Some(self.tg[next].fbo));
         self.cur = next;
 
         let pb = self.blur.unwrap();
+        let bl = &self.blur_l;
         gl.use_program(Some(pb));
-        gl.uniform_1_i32(gl.get_uniform_location(pb, "u_src").as_ref(), 0);
-        gl.uniform_1_f32_slice(gl.get_uniform_location(pb, "u_x").as_ref(), &p.x);
-        set_common(gl, pb, fw, fh, f.t, dt, dens as f32);
-        let step = gl.get_uniform_location(pb, "u_step");
-        let upass = gl.get_uniform_location(pb, "u_pass");
+        if bl.u_src.is_some() { gl.uniform_1_i32(bl.u_src.as_ref(), 0); }
+        if bl.u_x.is_some() { gl.uniform_1_f32_slice(bl.u_x.as_ref(), &p.x); }
+        bl.common.set(gl, fw, fh, f.t, dt, dens as f32);
         // the trail into 3 (no blur), or blurred through 2 and 3, each pass twice as wide as the one before
         let mut src = self.tg[next].tex;
         if p.blur_passes == 0 {
@@ -712,24 +918,26 @@ impl GlowGl {
         }
         for i in 0..p.blur_passes {
             let r = p.blur * (1u32 << i) as f32 / 3.23;
-            gl.uniform_1_i32(upass.as_ref(), i as i32);
+            if bl.u_pass.is_some() { gl.uniform_1_i32(bl.u_pass.as_ref(), i as i32); }
             gl.bind_texture(glow::TEXTURE_2D, Some(src));
-            gl.uniform_2_f32(step.as_ref(), r / fw as f32, 0.);
+            if bl.u_step.is_some() { gl.uniform_2_f32(bl.u_step.as_ref(), r / fw as f32, 0.); }
             self.pass(gl, pb, Some(self.tg[2].fbo));
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tg[2].tex));
-            gl.uniform_2_f32(step.as_ref(), 0., r / fh as f32);
+            if bl.u_step.is_some() { gl.uniform_2_f32(bl.u_step.as_ref(), 0., r / fh as f32); }
             self.pass(gl, pb, Some(self.tg[3].fbo));
             src = self.tg[3].tex;
         }
 
-        // the field through the camera, onto the screen's buffers: a screen buffer pixel's uv × a + b is the field's
+        // the field through the camera, onto the screen's buffer: a screen buffer pixel's uv × a + b is the field's
         // uv there (the screen buffer's w × h pixels are w / k × h / k points from the stage's corner, y up)
         let (sx, sy) = (sc as f64, dens);
         let a = [((w as f64 / k as f64) / sx * sy / fw as f64) as f32, ((h as f64 / k as f64) / sx * sy / fh as f64) as f32];
         let b = [(((f.origin.x - ox) as f64 / sx - fd[0]) * sy / fw as f64) as f32,
             ((fd[3] - ((f.origin.y as f64 + h as f64 / k as f64) - oy as f64) / sx) * sy / fh as f64) as f32];
         self.map_into(gl, self.tg[3].tex, self.sc[0].fbo, w, h, a, b, true, 24.);
-        self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, true, 24.);
+        if need_trail && self.sc.len() > 1 {
+            self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, true, 24.);
+        }
 
         // onto the stage, added to its ground
         gl.bind_framebuffer(glow::FRAMEBUFFER, screen_fbo);
@@ -741,27 +949,33 @@ impl GlowGl {
         gl.blend_equation(glow::FUNC_ADD);
         gl.blend_func_separate(glow::ONE, glow::ONE, glow::ZERO, glow::ONE);
         let pc = self.comp.unwrap();
+        let cl = &self.comp_l;
         gl.use_program(Some(pc));
         // the blurred light is on unit 0, where an unset sampler reads (older looks name it u_src, which the
         // sources array now is)
-        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_light").as_ref(), 0);
-        gl.uniform_1_i32(gl.get_uniform_location(pc, "u_trail").as_ref(), 1);
-        gl.uniform_1_f32(gl.get_uniform_location(pc, "u_exposure").as_ref(), p.exposure);
-        gl.uniform_1_f32_slice(gl.get_uniform_location(pc, "u_x").as_ref(), &p.x);
-        set_common(gl, pc, w, h, f.t, dt, f.view.0 * k);
+        if cl.u_light.is_some() { gl.uniform_1_i32(cl.u_light.as_ref(), 0); }
+        if cl.u_trail.is_some() { gl.uniform_1_i32(cl.u_trail.as_ref(), 1); }
+        if cl.u_exposure.is_some() { gl.uniform_1_f32(cl.u_exposure.as_ref(), p.exposure); }
+        if cl.u_x.is_some() { gl.uniform_1_f32_slice(cl.u_x.as_ref(), &p.x); }
+        cl.common.set(gl, w, h, f.t, dt, f.view.0 * k);
         // the sources, their bands and the palette too, so comp can draw sharp things fresh at full resolution
-        let uc = |n: &str| gl.get_uniform_location(pc, n);
-        gl.uniform_1_i32(uc("u_bands").as_ref(), 2);
-        gl.uniform_1_i32(uc("u_n").as_ref(), n as i32);
-        gl.uniform_4_f32_slice(uc("u_src").as_ref(), &su);
-        gl.uniform_3_f32_slice(uc("u_low").as_ref(), &p.low);
-        gl.uniform_3_f32_slice(uc("u_mid").as_ref(), &p.mid);
-        gl.uniform_3_f32_slice(uc("u_high").as_ref(), &p.high);
-        for (nm, v) in [("u_gain", p.gain), ("u_gamma", p.gamma), ("u_spread", p.spread), ("u_core", p.core)] { gl.uniform_1_f32(uc(nm).as_ref(), v) }
+        if cl.u_bands.is_some() { gl.uniform_1_i32(cl.u_bands.as_ref(), 2); }
+        if cl.u_n.is_some() { gl.uniform_1_i32(cl.u_n.as_ref(), n as i32); }
+        if cl.u_src.is_some() { gl.uniform_4_f32_slice(cl.u_src.as_ref(), &su); }
+        if cl.u_cinfo.is_some() { gl.uniform_4_f32_slice(cl.u_cinfo.as_ref(), &cinfo); }
+        if cl.u_low.is_some() { gl.uniform_3_f32_slice(cl.u_low.as_ref(), &p.low); }
+        if cl.u_mid.is_some() { gl.uniform_3_f32_slice(cl.u_mid.as_ref(), &p.mid); }
+        if cl.u_high.is_some() { gl.uniform_3_f32_slice(cl.u_high.as_ref(), &p.high); }
+        if cl.u_gain.is_some() { gl.uniform_1_f32(cl.u_gain.as_ref(), p.gain); }
+        if cl.u_gamma.is_some() { gl.uniform_1_f32(cl.u_gamma.as_ref(), p.gamma); }
+        if cl.u_spread.is_some() { gl.uniform_1_f32(cl.u_spread.as_ref(), p.spread); }
+        if cl.u_core.is_some() { gl.uniform_1_f32(cl.u_core.as_ref(), p.core); }
         gl.active_texture(glow::TEXTURE2);
         gl.bind_texture(glow::TEXTURE_2D, self.bands);
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[1].tex));
+        if need_trail && self.sc.len() > 1 {
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[1].tex));
+        }
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[0].tex));
         self.pass(gl, pc, screen_fbo);

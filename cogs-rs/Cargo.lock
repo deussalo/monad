@@ -345,6 +345,8 @@ name = "cogs-dsp"
 version = "0.1.0"
 dependencies = [
  "realfft",
+ "rtrb",
+ "rustfft",
  "serde",
  "serde_json",
 ]

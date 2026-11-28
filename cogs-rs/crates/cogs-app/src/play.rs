@@ -55,36 +55,33 @@ pub struct Meters {
     pub mod_n: AtomicU32,
     /// Where the part's newest note has each modulated knob: knob index << 16 | position 0..65535.
     pub mods: [AtomicU32; MOD_SLOTS],
-    /// Each sounding part's spectrum for the stage's glow (cogs_dsp::tap), packed: `glow_seq` counts analyses.
-    pub glow: [GlowSlot; cogs_dsp::tap::TAPS],
+    /// Off-audio-thread glow analyser (drained at display rate on UI thread, or every 8 quanta on Web; never locked on audio thread).
+    glow: Mutex<Option<cogs_dsp::tap::TapAnalyser>>,
     pub glow_seq: AtomicU32,
 }
 pub const MOD_SLOTS: usize = 32;
-/// One tap as the audio thread left it: the part id plus one (0: none), then level and bands as bytes, four a word.
-#[derive(Default)]
-pub struct GlowSlot { pub id: AtomicU32, pub q: [AtomicU32; GLOW_WORDS] }
-pub const GLOW_WORDS: usize = (cogs_dsp::tap::BANDS + 1 + 3) / 4;
-impl GlowSlot {
-    pub fn store(&self, o: &cogs_dsp::tap::TapOut) {
-        if o.id == cogs_dsp::tap::NO_TAP { self.id.store(0, Relaxed); return }
-        let mut b = [0u8; GLOW_WORDS * 4];
-        b[0] = (o.level * 255.) as u8;
-        for (i, x) in o.bands.iter().enumerate() { b[i + 1] = (x * 255.) as u8 }
-        for (w, c) in self.q.iter().zip(b.chunks_exact(4)) { w.store(u32::from_le_bytes([c[0], c[1], c[2], c[3]]), Relaxed) }
-        self.id.store(o.id + 1, Relaxed);
-    }
-}
 impl Meters {
-    /// The taps as the audio last had them, into a glow frame.
-    pub fn glow_into(&self, g: &mut crate::glow::Spectra) {
-        g.seq = self.glow_seq.load(Relaxed);
-        g.taps.clear();
-        for s in &self.glow {
-            let id = s.id.load(Relaxed); if id == 0 { continue }
-            let mut b = [0u8; GLOW_WORDS * 4];
-            for (w, c) in s.q.iter().zip(b.chunks_exact_mut(4)) { c.copy_from_slice(&w.load(Relaxed).to_le_bytes()) }
-            g.taps.push(crate::glow::Tap::from_bytes(id - 1, &b));
+    /// Attach the engine's lock-free tap consumer for off-thread glow spectrum analysis.
+    pub fn set_tap_consumer(&self, fs: f64, rx: Option<cogs_dsp::tap::TapConsumer>) {
+        if let Ok(mut g) = self.glow.lock() {
+            *g = rx.map(|c| cogs_dsp::tap::TapAnalyser::new(fs, c));
         }
+    }
+    /// Drain any pending audio tap chunks and run spectrum analysis into a glow frame (UI thread / Web post only).
+    pub fn glow_into(&self, g: &mut crate::glow::Spectra) {
+        g.taps.clear();
+        if let Ok(mut guard) = self.glow.lock() {
+            if let Some(an) = guard.as_mut() {
+                if an.drain() {
+                    self.glow_seq.fetch_add(1, Relaxed);
+                }
+                for o in an.out() {
+                    if o.id == cogs_dsp::tap::NO_TAP { continue }
+                    g.taps.push(crate::glow::Tap { id: o.id, level: o.level, bands: o.bands });
+                }
+            }
+        }
+        g.seq = self.glow_seq.load(Relaxed);
     }
 }
 impl Meters {
@@ -260,7 +257,8 @@ pub fn parts(world: World, sr: f32) -> (Arc<Shared>, Render, Sync) {
         velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), paused: AtomicBool::new(paused), lookahead: AtomicU64::new(0),
         recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), onsets: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0) });
     // Room for the busiest shipped world: every field with its reverb, and plenty of synth racks.
-    let engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
+    let mut engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
+    sh.meters.set_tap_consumer(sr as f64, engine.take_tap_consumer());
     let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, dead_decks: ddp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: sim_t0, held: [0; 128],
         sustain: false, sustained: [false; 128], listen: Listen::default(), velcurve, rec: rp, t_now: 0., watching: 0 };
     (sh, render, Sync::new(cp, dc, ddc))
@@ -730,11 +728,7 @@ impl Render {
         self.sh.meters.block.store(n as u32, Relaxed);
         self.sh.meters.blocks.fetch_add(1, Relaxed);
         self.sh.meters.peak_milli.store((self.engine.peak() * 1000.) as u32, Relaxed);
-        if self.engine.taps_fresh() {
-            self.engine.taps_seen();
-            for (slot, o) in self.sh.meters.glow.iter().zip(self.engine.taps().iter()) { slot.store(o) }
-            self.sh.meters.glow_seq.fetch_add(1, Relaxed);
-        }
+        // tap spectrum analysis runs off the audio thread in Meters::glow_into
     }
 }
 

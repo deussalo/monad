@@ -26,7 +26,7 @@ impl Tap {
 pub struct Spectra { pub seq: u32, pub taps: Vec<Tap> }
 
 impl Spectra {
-    /// The web's form, in a state message: `"taps":[[id, level, b0 .. b23], ..]`, 0..255 each but the id.
+    /// The web's form, in a state message: `"taps":[[id, level, b0 .. b47], ..]`, 0..255 each but the id.
     pub fn from_json(v: &serde_json::Value, seq: u32) -> Option<Self> {
         let a = v.as_array()?;
         let taps = a.iter().filter_map(|t| {

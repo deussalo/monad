@@ -11,7 +11,6 @@ use cogs_dsp::{onset, Sample};
 use cogs_sim::World;
 use egui::{pos2, vec2, RawInput, Rect, ViewportId};
 use std::hint::black_box;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -55,7 +54,7 @@ fn bench_world_blocks(name: &str, src: &str, block_frames: usize, secs: f64) {
     let p95 = pct_sorted(&sorted, 0.95);
     let p99 = pct_sorted(&sorted, 0.99);
     let max = *sorted.last().unwrap_or(&0.0);
-    let active_taps = sh.meters.glow.iter().filter(|s| s.id.load(Relaxed) != 0).count();
+    let mut sp = cogs::glow::Spectra::default(); sh.meters.glow_into(&mut sp); let active_taps = sp.taps.len();
     let avg_us = times_us.iter().sum::<f64>() / times_us.len() as f64;
     let pct_rt = avg_us / budget_us * 100.0;
     println!(

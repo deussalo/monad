@@ -184,13 +184,12 @@ impl AudioSide {
             self.out.push(']');
             self.rec.clear();
         }
-        // each sounding part's spectrum, when there is a new one (the glow): [id, level, bands..], 0..255
-        let gs = m.glow_seq.load(Relaxed);
-        if gs != self.glow_seq {
-            self.glow_seq = gs;
-            let mut g = crate::glow::Spectra::default();
-            m.glow_into(&mut g);
-            let _ = write!(self.out, r#","gseq":{},"taps":["#, gs);
+        // each sounding part's spectrum, drained & analysed every 8 quanta (~47 Hz): [id, level, bands..], 0..255
+        let mut g = crate::glow::Spectra::default();
+        m.glow_into(&mut g);
+        if g.seq != self.glow_seq {
+            self.glow_seq = g.seq;
+            let _ = write!(self.out, r#","gseq":{},"taps":["#, g.seq);
             for (i, t) in g.taps.iter().enumerate() {
                 let _ = write!(self.out, "{}[{},{}", if i > 0 { "," } else { "" }, t.id, (t.level * 255.) as u8);
                 for b in t.bands { let _ = write!(self.out, ",{}", (b * 255.).round() as u8); }

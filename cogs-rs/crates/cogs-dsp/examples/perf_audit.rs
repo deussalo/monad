@@ -162,16 +162,36 @@ fn main() {
         }));
     }
 
-    println!("\n[2] Glow analysis taps (tap::Taps: 512-pt complex FFT every 1024 frames = every 8th block)");
+    println!("\n[2] Glow analysis taps (audio-thread SPSC producer; FFT runs off-thread in TapAnalyser)");
     for ntaps in [1usize, 4, 8, 16, 32] {
         let mut taps = Taps::new(SR);
-        print_row(&format!("tap::Taps ({ntaps:2} active taps)"), measure_blocks(BLOCKS, |_| {
-            for t in 0..ntaps as u32 {
-                taps.add(t, 0, &src_l, &src_r);
-            }
+        let rx = taps.take_consumer().expect("tap consumer");
+        let mut analyser = cogs_dsp::tap::TapAnalyser::new(SR, rx);
+        for _ in 0..16 {
+            for t in 0..ntaps as u32 { taps.add(t, 0, &src_l, &src_r); }
             taps.end_block(BLOCK);
-            black_box(taps.fresh);
-        }));
+            analyser.drain();
+        }
+        let mut times = Vec::with_capacity(BLOCKS);
+        let mut total_ns = 0.0f64;
+        for i in 0..BLOCKS {
+            let t0 = Instant::now();
+            for t in 0..ntaps as u32 { taps.add(t, 0, &src_l, &src_r); }
+            taps.end_block(BLOCK);
+            let ns = t0.elapsed().as_nanos() as f64;
+            total_ns += ns;
+            times.push(ns / 1000.0);
+            if i % 4 == 3 { let _ = black_box(analyser.drain()); }
+        }
+        let total_samples = (BLOCKS * BLOCK) as f64;
+        times.sort_by(f64::total_cmp);
+        print_row(&format!("tap::Taps audio-thread ({ntaps:2} taps)"), BenchResult {
+            avg_ns_per_sample: total_ns / total_samples,
+            pct_rt: (total_ns / 1e9) / (total_samples / SR) * 100.0,
+            p50_us: times[times.len() / 2],
+            p99_us: times[(times.len() * 99) / 100],
+            max_us: *times.last().unwrap_or(&0.0),
+        });
     }
 
     println!("\n[3] Wave synth voices & FX racks (Engine raw, dry only)");
