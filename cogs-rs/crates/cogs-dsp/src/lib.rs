@@ -40,6 +40,16 @@ use std::sync::Arc;
 /// The engine renders in blocks of at most this many frames (a WebAudio render quantum).
 pub const BLOCK: usize = 128;
 
+/// Hardware FMA on targets that have it (aarch64, or x86_64 with +fma), plain `a * b + c` otherwise
+/// so baseline x86_64 and wasm32 never emit slow software `fma()` calls.
+#[inline(always)]
+pub(crate) fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    { a.mul_add(b, c) }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    { a * b + c }
+}
+
 /// Enable hardware flush-to-zero (FTZ) and denormals-are-zero (DAZ) on the current audio thread
 /// so decaying filter tails never trigger denormal microcode traps.
 #[inline]

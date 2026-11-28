@@ -3,6 +3,7 @@
 //! release 300 ms). The compressor is Chrome's (Blink's DynamicsCompressor), ported, makeup gain and 6 ms lookahead
 //! included, since that is what the HTML build is heard through.
 
+use crate::fmadd;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 const PRE_DELAY: f64 = 0.006;
@@ -22,12 +23,12 @@ fn lin2db(x: f64) -> f64 { 20. * x.log10() }
 fn fast_sin_half_pi(u: f64) -> f64 {
     let x = FRAC_PI_2 * u;
     let x2 = x * x;
-    let p = (1.0 / 6_227_020_800.0_f64).mul_add(x2, -1.0 / 39_916_800.0);
-    let p = p.mul_add(x2, 1.0 / 362_880.0);
-    let p = p.mul_add(x2, -1.0 / 5_040.0);
-    let p = p.mul_add(x2, 1.0 / 120.0);
-    let p = p.mul_add(x2, -1.0 / 6.0);
-    x * p.mul_add(x2, 1.0)
+    let p = fmadd(1.0 / 6_227_020_800.0_f64, x2, -1.0 / 39_916_800.0);
+    let p = fmadd(p, x2, 1.0 / 362_880.0);
+    let p = fmadd(p, x2, -1.0 / 5_040.0);
+    let p = fmadd(p, x2, 1.0 / 120.0);
+    let p = fmadd(p, x2, -1.0 / 6.0);
+    x * fmadd(p, x2, 1.0)
 }
 
 pub struct Compressor {
@@ -238,12 +239,12 @@ impl Distant {
             let [mut rz0, mut rz1, mut rz2, mut rz3] = self.z[1];
             for (sl, sr) in l.iter_mut().zip(r.iter_mut()) {
                 let xl = *sl as f64;
-                let yl = c0.mul_add(xl, c1.mul_add(lz0, c2.mul_add(lz1, (-c3).mul_add(lz2, -c4 * lz3))));
+                let yl = fmadd(-c3, lz2, fmadd(c0, xl, fmadd(c1, lz0, fmadd(c2, lz1, -c4 * lz3))));
                 lz1 = lz0; lz0 = xl; lz3 = lz2; lz2 = yl;
                 *sl = yl as f32;
 
                 let xr = *sr as f64;
-                let yr = c0.mul_add(xr, c1.mul_add(rz0, c2.mul_add(rz1, (-c3).mul_add(rz2, -c4 * rz3))));
+                let yr = fmadd(-c3, rz2, fmadd(c0, xr, fmadd(c1, rz0, fmadd(c2, rz1, -c4 * rz3))));
                 rz1 = rz0; rz0 = xr; rz3 = rz2; rz2 = yr;
                 *sr = yr as f32;
             }
@@ -259,10 +260,10 @@ impl Distant {
             }
             let [c0, c1, c2, c3, c4] = self.c;
             let z = &mut self.z[0]; let x = l[s] as f64;
-            let y = c0.mul_add(x, c1.mul_add(z[0], c2.mul_add(z[1], (-c3).mul_add(z[2], -c4 * z[3]))));
+            let y = fmadd(-c3, z[2], fmadd(c0, x, fmadd(c1, z[0], fmadd(c2, z[1], -c4 * z[3]))));
             z[1] = z[0]; z[0] = x; z[3] = z[2]; z[2] = y; l[s] = y as f32;
             let z = &mut self.z[1]; let x = r[s] as f64;
-            let y = c0.mul_add(x, c1.mul_add(z[0], c2.mul_add(z[1], (-c3).mul_add(z[2], -c4 * z[3]))));
+            let y = fmadd(-c3, z[2], fmadd(c0, x, fmadd(c1, z[0], fmadd(c2, z[1], -c4 * z[3]))));
             z[1] = z[0]; z[0] = x; z[3] = z[2]; z[2] = y; r[s] = y as f32;
         }
     }
