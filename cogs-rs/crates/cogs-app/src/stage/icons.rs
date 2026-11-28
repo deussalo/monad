@@ -240,12 +240,15 @@ pub fn raster(polys: &[Vec<(f64, f64)>], view: f64, n: usize, flip: bool) -> Vec
 /// Icons as textures, made on first use.
 #[derive(Default)]
 pub struct Icons {
-    tex: HashMap<(String, bool), TextureHandle>,
+    tex: HashMap<String, [Option<TextureHandle>; 2]>,
 }
 impl Icons {
     pub fn get(&mut self, ctx: &Context, name: &str, flip: bool) -> Option<egui::TextureId> {
-        if let Some(t) = self.tex.get(&(name.to_string(), flip)) {
-            return Some(t.id());
+        let slot = usize::from(flip);
+        if let Some(pair) = self.tex.get(name) {
+            if let Some(t) = &pair[slot] {
+                return Some(t.id());
+            }
         }
         let paths = super::icon_data::ICONS.iter().find(|(n, _)| *n == name)?.1;
         let polys: Vec<_> = paths.iter().flat_map(|d| parse_path(d)).collect();
@@ -254,7 +257,7 @@ impl Icons {
         let img = ColorImage::from_rgba_premultiplied([n, n], &a.iter().flat_map(|&v| [v, v, v, v]).collect::<Vec<_>>());
         let t = ctx.load_texture(format!("icon-{name}-{flip}"), img, TextureOptions::LINEAR);
         let id = t.id();
-        self.tex.insert((name.to_string(), flip), t);
+        self.tex.entry(name.to_string()).or_insert([None, None])[slot] = Some(t);
         Some(id)
     }
     pub fn paint(&mut self, painter: &egui::Painter, name: &str, flip: bool, rect: Rect, tint: Color32) {

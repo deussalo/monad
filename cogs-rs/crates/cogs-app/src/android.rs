@@ -86,33 +86,58 @@ pub extern "system" fn Java_help_techmate_cogs_Native_sampleBytes(mut env: JNIEn
 }
 
 /// A sample the phone's own decoder (MediaCodec) is turning into 16-bit PCM, arriving in chunks: its name, rate,
-/// channels, and the two channels so far.
-static PCM: Mutex<Option<(String, f64, usize, Vec<f32>, Vec<f32>)>> = Mutex::new(None);
+/// channels, the two channels so far, and a reusable JNI scratch buffer.
+struct PcmState {
+    name: String,
+    sr: f64,
+    ch: usize,
+    l: Vec<f32>,
+    r: Vec<f32>,
+    buf: Vec<i16>,
+}
+static PCM: Mutex<Option<PcmState>> = Mutex::new(None);
 #[no_mangle]
 pub extern "system" fn Java_help_techmate_cogs_Native_pcmBegin(mut env: JNIEnv, _c: JClass, name: JString, rate: jint, channels: jint) {
     let n: String = env.get_string(&name).map(String::from).unwrap_or_default();
-    if let Ok(mut p) = PCM.lock() { *p = Some((n, rate.max(1) as f64, channels.max(1) as usize, Vec::new(), Vec::new())) }
+    let sr = rate.max(1) as f64;
+    let init_cap = ((sr as usize).saturating_mul(16)).min((crate::sample::MAX_SECS * sr) as usize);
+    if let Ok(mut p) = PCM.lock() {
+        *p = Some(PcmState {
+            name: n,
+            sr,
+            ch: channels.max(1) as usize,
+            l: Vec::with_capacity(init_cap),
+            r: Vec::with_capacity(init_cap),
+            buf: Vec::new(),
+        });
+    }
 }
 /// More interleaved frames; false once the sample is as long as a sample may be (stop decoding).
 #[no_mangle]
 pub extern "system" fn Java_help_techmate_cogs_Native_pcmChunk(env: JNIEnv, _c: JClass, data: jni::objects::JShortArray, len: jint) -> jboolean {
     let Ok(mut g) = PCM.lock() else { return 0 };
-    let Some((_, sr, ch, l, r)) = g.as_mut() else { return 0 };
-    let mut buf = vec![0i16; len.max(0) as usize];
-    if env.get_short_array_region(&data, 0, &mut buf).is_err() { return 0 }
-    let max = (crate::sample::MAX_SECS * *sr) as usize;
-    for f in buf.chunks_exact(*ch) {
-        if l.len() >= max { return 0 }
-        l.push(f[0] as f32 / 32768.);
-        r.push(if *ch > 1 { f[1] } else { f[0] } as f32 / 32768.);
+    let Some(p) = g.as_mut() else { return 0 };
+    let n = len.max(0) as usize;
+    if p.buf.len() < n { p.buf.resize(n, 0); }
+    if env.get_short_array_region(&data, 0, &mut p.buf[..n]).is_err() { return 0 }
+    let max = (crate::sample::MAX_SECS * p.sr) as usize;
+    let ch = p.ch;
+    let frames = (n / ch).min(max.saturating_sub(p.l.len()));
+    p.l.reserve(frames);
+    p.r.reserve(frames);
+    const INV: f32 = 1.0 / 32768.0;
+    for f in p.buf[..frames * ch].chunks_exact(ch) {
+        p.l.push(f[0] as f32 * INV);
+        p.r.push(if ch > 1 { f[1] } else { f[0] } as f32 * INV);
     }
+    if p.l.len() >= max { return 0 }
     1
 }
 /// The decode is over: keep the sample, or say why there is none.
 #[no_mangle]
 pub extern "system" fn Java_help_techmate_cogs_Native_pcmEnd(mut env: JNIEnv, _c: JClass, error: JString) {
     let err: Option<String> = if error.is_null() { None } else { env.get_string(&error).ok().map(String::from) };
-    let Some((n, sr, _, mut l, mut r)) = PCM.lock().ok().and_then(|mut p| p.take()) else { return };
+    let Some(PcmState { name: n, sr, mut l, mut r, .. }) = PCM.lock().ok().and_then(|mut p| p.take()) else { return };
     let res = match err {
         Some(e) => Err(e),
         None if l.is_empty() => Err("it decoded to nothing".into()),

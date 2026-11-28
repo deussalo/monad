@@ -95,6 +95,25 @@ impl<'a> Pen<'a> {
     pub fn px(&self) -> f64 {
         1.0 / self.s
     }
+    /// True if a world-space circle (with extra screen-px margin `pad_px`) intersects the painter clip rect.
+    #[inline]
+    pub fn visible_circle(&self, x: f64, y: f64, r: f64, pad_px: f32) -> bool {
+        let clip = self.p.clip_rect();
+        let c = self.at(x, y);
+        let rs = self.len(r.max(0.0)) + pad_px;
+        c.x + rs >= clip.min.x && c.x - rs <= clip.max.x && c.y + rs >= clip.min.y && c.y - rs <= clip.max.y
+    }
+    /// True if a world-space segment's AABB (with extra screen-px margin `pad_px`) intersects the painter clip rect.
+    #[inline]
+    pub fn visible_seg(&self, x1: f64, y1: f64, x2: f64, y2: f64, pad_px: f32) -> bool {
+        let clip = self.p.clip_rect();
+        let a = self.at(x1, y1);
+        let b = self.at(x2, y2);
+        a.x.max(b.x) + pad_px >= clip.min.x
+            && a.x.min(b.x) - pad_px <= clip.max.x
+            && a.y.max(b.y) + pad_px >= clip.min.y
+            && a.y.min(b.y) - pad_px <= clip.max.y
+    }
     /// glow(t): a flash's light, fading over 120 ms.
     pub fn glow(&self, t: f64) -> f64 {
         if !t.is_finite() || self.now < t { 0.0 } else { (-(self.now - t) / 0.12).exp() }

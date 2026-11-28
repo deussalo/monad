@@ -11,7 +11,8 @@ const UNDONE_ELSEWHERE: [&str; 7] = ["view", "zoom", "th", "bx", "by", "bvx", "b
 
 #[derive(Clone)]
 pub struct Snap {
-    key: Value,
+    /// Compact canonical JSON of `world_key(w)` (~15-20x smaller in RAM than a `serde_json::Value` DOM tree).
+    key: String,
     t: f64,
     phase: Vec<(u32, f64, f64)>,
     balls: Vec<((u32, u32), [f64; 4])>,
@@ -44,7 +45,8 @@ fn balls(w: &World) -> Vec<((u32, u32), [f64; 4])> {
     w.pits.iter().flat_map(|p| p.balls.iter().map(move |b| ((p.id, b.id), [b.x, b.y, b.vx, b.vy]))).collect()
 }
 fn snap(w: &World) -> Snap {
-    Snap { key: world_key(w), t: w.clock.sim_t, phase: w.cogs.iter().map(|c| (c.id, c.th, c.w)).collect(), balls: balls(w) }
+    let key = serde_json::to_string(&world_key(w)).unwrap_or_default();
+    Snap { key, t: w.clock.sim_t, phase: w.cogs.iter().map(|c| (c.id, c.th, c.w)).collect(), balls: balls(w) }
 }
 
 #[derive(Default)]
@@ -107,8 +109,10 @@ impl Edits {
         if let Some(c) = self.cur.take() {
             if back { self.future.push(c) } else { self.past.push(c) }
         }
-        if let Some(c) = (if back { self.future.last() } else { self.past.last() }) {
-            self.last_change = what_changed(&c.key, &s.key);
+        if let Some(c) = if back { self.future.last() } else { self.past.last() } {
+            if let (Ok(a), Ok(b)) = (serde_json::from_str::<Value>(&c.key), serde_json::from_str::<Value>(&s.key)) {
+                self.last_change = what_changed(&a, &b);
+            }
         }
         restore(w, &s);
         self.cur = Some(s);
@@ -159,7 +163,7 @@ fn what_changed(a: &Value, b: &Value) -> String {
 }
 
 fn restore(w: &mut World, s: &Snap) {
-    let mut j = s.key.clone();
+    let Ok(mut j) = serde_json::from_str::<Value>(&s.key) else { return };
     let live = balls(w);
     if let Some(o) = j.as_object_mut() {
         if let Some(Value::Object(sj)) = o.get_mut("S") {

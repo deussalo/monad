@@ -16,7 +16,29 @@ use std::sync::Arc;
 pub struct Peaks { pub secs: f64, pub bins: Arc<Vec<f32>>, /** where its transients start (seconds) */ pub onsets: Arc<Vec<f64>>,
     /// the waveform close up, for a zoomed strip: the mid's lowest and highest (signed, of i16::MAX) in each stretch of
     /// `fine_dt` seconds (a few samples)
-    pub fine: Arc<Vec<[i16; 2]>>, pub fine_dt: f64 }
+    pub fine: Arc<Vec<[i16; 2]>>, pub fine_dt: f64,
+    /// 4x decimated min/max mip pyramid over `fine` for O(log n) exact `fine_range` queries.
+    pub fine_mips: Arc<Vec<Vec<[i16; 2]>>> }
+
+/// Build a 4x min/max mip pyramid over `fine` (each level packs 4 bins of the level below).
+pub fn build_fine_mips(fine: &[[i16; 2]]) -> Vec<Vec<[i16; 2]>> {
+    let mut mips: Vec<Vec<[i16; 2]>> = Vec::new();
+    let mut prev: &[[i16; 2]] = fine;
+    while prev.len() > 8 {
+        let mut next = Vec::with_capacity(prev.len().div_ceil(4));
+        for ch in prev.chunks(4) {
+            let (mut lo, mut hi) = (i16::MAX, i16::MIN);
+            for m in ch {
+                lo = lo.min(m[0]);
+                hi = hi.max(m[1]);
+            }
+            next.push([lo, hi]);
+        }
+        mips.push(next);
+        prev = mips.last().unwrap();
+    }
+    mips
+}
 /// The fine waveform: at most this many stretches (so a long song's costs a few MB), each at least FINE_MIN samples.
 const FINE_MAX: usize = 1 << 20;
 const FINE_MIN: usize = 1;
@@ -46,8 +68,9 @@ impl Peaks {
             bins[b] = bins[b].max(l.abs()).max(r.abs());
         }
         let (fine, fine_dt) = fine_bins(&s.l, &s.r, s.sr);
+        let fine_mips = Arc::new(build_fine_mips(&fine));
         Peaks { secs: s.secs(), bins: Arc::new(bins), onsets: Arc::new(ons.iter().map(|o| (o.t - cogs_dsp::onset::LEAD).max(0.0)).collect()),
-            fine: Arc::new(fine), fine_dt }
+            fine: Arc::new(fine), fine_dt, fine_mips }
     }
     /// The transient nearest t (seconds), if the sample has any.
     pub fn nearest_onset(&self, t: f64) -> Option<f64> {
@@ -60,13 +83,50 @@ impl Peaks {
     pub fn onset_before(&self, t: f64) -> Option<f64> { self.onsets.iter().copied().filter(|o| *o < t - 1e-3).max_by(|a, b| a.total_cmp(b)) }
     /// The peak between two times in seconds (0 outside the sample).
     /// The waveform's lowest and highest (-1 .. 1) from t0 to t1, close up; None without the fine levels.
+    /// Exact min/max over inclusive bin range `[a, b]` using the 4x mip pyramid.
+    fn fine_range_idx(&self, a: usize, b: usize) -> (i16, i16) {
+        let mut lo = i16::MAX;
+        let mut hi = i16::MIN;
+        let mut l = a;
+        let mut r = b + 1; // half-open [l, r)
+        let mut slice: &[[i16; 2]] = &self.fine;
+        let mut lvl = 0usize;
+        loop {
+            if r - l <= 8 || lvl >= self.fine_mips.len() {
+                for m in &slice[l..r] {
+                    lo = lo.min(m[0]);
+                    hi = hi.max(m[1]);
+                }
+                return (lo, hi);
+            }
+            while (l & 3) != 0 && l < r {
+                let m = slice[l];
+                lo = lo.min(m[0]);
+                hi = hi.max(m[1]);
+                l += 1;
+            }
+            while (r & 3) != 0 && l < r {
+                r -= 1;
+                let m = slice[r];
+                lo = lo.min(m[0]);
+                hi = hi.max(m[1]);
+            }
+            if l >= r {
+                return (lo, hi);
+            }
+            l >>= 2;
+            r >>= 2;
+            slice = &self.fine_mips[lvl];
+            lvl += 1;
+        }
+    }
     pub fn fine_range(&self, t0: f64, t1: f64) -> Option<(f32, f32)> {
         let k = self.fine.len();
         if k == 0 { return None }
         let a = (t0 / self.fine_dt).floor().max(0.0) as usize;
         let b = ((t1 / self.fine_dt).floor().max(0.0) as usize).max(a);
         if a >= k { return Some((0.0, 0.0)) }
-        let (lo, hi) = self.fine[a..=b.min(k - 1)].iter().fold((i16::MAX, i16::MIN), |(lo, hi), m| (lo.min(m[0]), hi.max(m[1])));
+        let (lo, hi) = self.fine_range_idx(a, b.min(k - 1));
         Some((lo as f32 / i16::MAX as f32, hi as f32 / i16::MAX as f32))
     }
     pub fn peak(&self, t0: f64, t1: f64) -> f32 {
@@ -513,12 +573,16 @@ impl Stage {
             // close up (a pixel finer than two of the overview's levels): the waveform itself, its lows and highs
             let close = r == detail && !pk.fine.is_empty() && (v.1 - v.0) / (n as f64) < 2.0 * secs / pk.bins.len().max(1) as f64;
             let mut was: Option<f32> = None;
+            let (col_in, col_out) = (pal().read, pal().dim);
+            let mut mesh = egui::epaint::Mesh::default();
+            mesh.vertices.reserve(n * 4);
+            mesh.indices.reserve(n * 6);
             for i in 0..n {
                 let (t0, t1) = (v.0 + (v.1 - v.0) * i as f64 / n as f64, v.0 + (v.1 - v.0) * (i + 1) as f64 / n as f64);
                 let xx = r.left() + i as f32 + 0.5;
                 let inside = t1 > d.start && t0 < d.start + d.len;
-                let col = Stroke::new(1.0, if inside { pal().read } else { pal().dim });
-                if close {
+                let col = if inside { col_in } else { col_out };
+                let (ya, yb) = if close {
                     if t1 < 0.0 || t0 > secs { continue }
                     let (lo, hi) = pk.fine_range(t0, t1).unwrap_or((0.0, 0.0));
                     // joined to the column before, so a line drawn wider than its samples stays one line
@@ -526,11 +590,22 @@ impl Stage {
                     was = Some(pk.fine_range(t1 - 1e-9, t1).map_or(0.0, |(a, b)| 0.5 * (a + b)));
                     let k = r.height() * 0.42;
                     let (y0, y1) = (r.center().y - hi * k, r.center().y - lo * k);
-                    p.line_segment([pos2(xx, y0.min(y1 - 1.0)), pos2(xx, y1)], col);
+                    (y0.min(y1 - 1.0), y1)
                 } else {
                     let h = (pk.peak(t0, t1).min(1.0).sqrt() * r.height() * 0.42).max(0.5);
-                    p.line_segment([pos2(xx, r.center().y - h), pos2(xx, r.center().y + h)], col);
-                }
+                    (r.center().y - h, r.center().y + h)
+                };
+                let (x0, x1) = (xx - 0.5, xx + 0.5);
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pos2(x0, ya), col);
+                mesh.colored_vertex(pos2(x1, ya), col);
+                mesh.colored_vertex(pos2(x1, yb), col);
+                mesh.colored_vertex(pos2(x0, yb), col);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            if !mesh.is_empty() {
+                p.add(egui::Shape::mesh(mesh));
             }
             // the transients: a tick each along the top
             let (va, vb) = v;
@@ -1614,3 +1689,50 @@ fn fmt_hz(f: f64) -> String { if f >= 1000.0 { format!("{:.1} kHz", f / 1000.0) 
 fn fmt_t(t: f64) -> String {
     if t >= 60.0 { format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0) } else { format!("{t:.2} s") }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fine_mip_range_is_exact() {
+        for len in [1usize, 3, 7, 8, 9, 13, 64, 100, 1023, 4097] {
+            let mut x = 0x1234_5678u32;
+            let mut fine = Vec::with_capacity(len);
+            for _ in 0..len {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let a = (x >> 16) as i16;
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let b = (x >> 16) as i16;
+                fine.push([a.min(b), a.max(b)]);
+            }
+            let fine_mips = Arc::new(build_fine_mips(&fine));
+            let pk = Peaks {
+                secs: len as f64 * 0.001,
+                bins: Arc::new(Vec::new()),
+                onsets: Arc::new(Vec::new()),
+                fine: Arc::new(fine),
+                fine_dt: 0.001,
+                fine_mips,
+            };
+            let mut s = 0xdead_beefu32;
+            for _ in 0..200 {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                let i = (s as usize) % len;
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                let j = (s as usize) % len;
+                let (a, b) = (i.min(j), i.max(j));
+                let got = pk.fine_range_idx(a, b);
+                let want = pk.fine[a..=b].iter().fold((i16::MAX, i16::MIN), |(lo, hi), m| (lo.min(m[0]), hi.max(m[1])));
+                assert_eq!(got, want, "len={len} [{a}..={b}]");
+            }
+            // Also check full range and single elements at ends
+            for (a, b) in [(0, len - 1), (0, 0), (len - 1, len - 1)] {
+                let got = pk.fine_range_idx(a, b);
+                let want = pk.fine[a..=b].iter().fold((i16::MAX, i16::MIN), |(lo, hi), m| (lo.min(m[0]), hi.max(m[1])));
+                assert_eq!(got, want, "edge len={len} [{a}..={b}]");
+            }
+        }
+    }
+}
+

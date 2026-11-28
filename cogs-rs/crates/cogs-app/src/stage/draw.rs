@@ -476,12 +476,14 @@ pub fn fmt_rate(hz: f64) -> String {
     if hz >= 10.0 { format!("{hz:.1}") } else if hz >= 1.0 { format!("{hz:.2}") } else { format!("{hz:.3}") }
 }
 pub fn draw_lfo(pen: &Pen, w: &World, l: &cogs_sim::lfo::Lfo) {
-    lfo_face(pen, l, w.lfo_u_drawn(l), !l.more.is_empty());
-    // its rate under it, small (the face is the wave's)
-    let px = pen.px();
-    if l.r / px > 16.0 {
-        let rate = if l.sync == "free" { format!("{} Hz", fmt_rate(l.rate)) } else { l.sync.clone() };
-        pen.text(l.x, l.y + l.r + 3.0 * px, &rate, 9.0, alpha(pal().green, 0.9), Align2::CENTER_TOP);
+    if pen.visible_circle(l.x, l.y, l.r, 20.0) {
+        lfo_face(pen, l, w.lfo_u_drawn(l), !l.more.is_empty());
+        // its rate under it, small (the face is the wave's)
+        let px = pen.px();
+        if l.r / px > 16.0 {
+            let rate = if l.sync == "free" { format!("{} Hz", fmt_rate(l.rate)) } else { l.sync.clone() };
+            pen.text(l.x, l.y + l.r + 3.0 * px, &rate, 9.0, alpha(pal().green, 0.9), Align2::CENTER_TOP);
+        }
     }
     // one line to each part it turns
     let mut drawn: Vec<Part> = Vec::new();
@@ -492,8 +494,10 @@ pub fn draw_lfo(pen: &Pen, w: &World, l: &cogs_sim::lfo::Lfo) {
         let (dx, dy) = (b.0 - l.x, b.1 - l.y);
         let d = dx.hypot(dy).max(1e-9);
         let a = (l.x + dx / d * l.r, l.y + dy / d * l.r);
-        pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().green, 0.6), 2.0, 3.0, 0.0);
-        pen.fill(b.0, b.1, 2.0 * pen.px(), pal().green);
+        if pen.visible_seg(a.0, a.1, b.0, b.1, 6.0) {
+            pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().green, 0.6), 2.0, 3.0, 0.0);
+            pen.fill(b.0, b.1, 2.0 * pen.px(), pal().green);
+        }
     }
 }
 
@@ -518,38 +522,61 @@ pub fn draw_windows(pen: &Pen, w: &World, show: impl Fn(u32, u32) -> bool) {
 /// The machine, in stage.js draw()'s order.
 pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32) -> bool) {
     for f in &w.fields {
-        draw_field(pen, f);
+        if pen.visible_circle(f.x, f.y, f.r, 32.0) {
+            draw_field(pen, f);
+        }
     }
     for p in &w.pits {
-        draw_pit(pen, p.x, p.y, p.w, p.flash);
+        if pen.visible_circle(p.x, p.y, p.w * 0.5, 8.0) {
+            draw_pit(pen, p.x, p.y, p.w, p.flash);
+        }
     }
-    let mut order: Vec<usize> = (0..w.cogs.len()).collect();
+    let mut order: Vec<usize> = (0..w.cogs.len())
+        .filter(|&i| {
+            let c = &w.cogs[i];
+            pen.visible_circle(c.x, c.y, c.radius() + 4.0, 48.0)
+        })
+        .collect();
     order.sort_by(|a, b| w.cogs[*a].layer.partial_cmp(&w.cogs[*b].layer).unwrap_or(std::cmp::Ordering::Equal));
     for i in order {
         draw_cog(pen, &w.cogs[i], w.render_th(i), marks);
     }
     for (i, b) in w.belts.iter().enumerate() {
         if let Some(l) = w.belt_lines(i) {
-            let a = &w.cogs[b.a_ix];
-            draw_belt(pen, &l, w.render_th(b.a_ix) * (a.radius() + 3.0));
+            if l.iter().any(|seg| pen.visible_seg(seg[0], seg[1], seg[2], seg[3], 6.0)) {
+                let a = &w.cogs[b.a_ix];
+                draw_belt(pen, &l, w.render_th(b.a_ix) * (a.radius() + 3.0));
+            }
         }
     }
     draw_windows(pen, w, windows);
+    let str_pad = pen.len(8.0) + 8.0;
     for s in &w.strings {
-        draw_string(pen, s);
+        if pen.visible_seg(s.x1, s.y1, s.x2, s.y2, str_pad) {
+            draw_string(pen, s);
+        }
     }
     for r in &w.readers {
-        draw_reader(pen, r.x1, r.y1, r.x2, r.y2, r.tines, r.flash);
+        if pen.visible_seg(r.x1, r.y1, r.x2, r.y2, 10.0) {
+            draw_reader(pen, r.x1, r.y1, r.x2, r.y2, r.tines, r.flash);
+        }
     }
     for p in &w.pads {
-        draw_pad(pen, p.x, p.y, p.r, p.voice.kind, p.flash, p.last_v, w.s.v_ref);
+        if pen.visible_circle(p.x, p.y, p.r, 48.0) {
+            draw_pad(pen, p.x, p.y, p.r, p.voice.kind, p.flash, p.last_v, w.s.v_ref);
+        }
     }
     for a in &w.arms {
         let c = &w.cogs[a.cog_ix];
-        draw_arm(pen, c.x, c.y, w.render_th(a.cog_ix) + a.a, a.r0, a.len, arm_bend(a.bend_t, a.bend_a, pen.now), a.flash);
+        if pen.visible_circle(c.x, c.y, a.r0 + a.len, 8.0) {
+            draw_arm(pen, c.x, c.y, w.render_th(a.cog_ix) + a.a, a.r0, a.len, arm_bend(a.bend_t, a.bend_a, pen.now), a.flash);
+        }
     }
     for m in &w.cams {
-        draw_cam(pen, m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix));
+        let c = &w.cogs[m.cog_ix];
+        if pen.visible_circle(c.x, c.y, cam_rb(c) + 18.0, 8.0) {
+            draw_cam(pen, m, c, w.render_th(m.cog_ix));
+        }
     }
     for m in &w.cams {
         let a = cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix));
@@ -559,16 +586,23 @@ pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32
             if drawn.contains(&t) { continue }
             drawn.push(t);
             let Some(b) = part_point(w, t) else { continue };
-            let live = w.voice(t).map(|v| v.kind) == Some(VoiceKind::Wave);
-            pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().sel, if live { 0.7 } else { 0.3 }), 2.0, 3.0, 0.0);
-            pen.fill(b.0, b.1, 2.0 * pen.px(), pal().sel);
+            if pen.visible_seg(a.0, a.1, b.0, b.1, 6.0) {
+                let live = w.voice(t).map(|v| v.kind) == Some(VoiceKind::Wave);
+                pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().sel, if live { 0.7 } else { 0.3 }), 2.0, 3.0, 0.0);
+                pen.fill(b.0, b.1, 2.0 * pen.px(), pal().sel);
+            }
         }
     }
     let big = w.s.zoom >= 1.2;
     for p in &w.pits {
+        if !pen.visible_circle(p.x, p.y, p.w * 0.5, 20.0) {
+            continue;
+        }
         for b in &p.balls {
             let q = cogs_sim::pit::ball_at(b, pen.now);
-            draw_ball(pen, q.0, q.1, b.r, b.note, b.flash, big);
+            if pen.visible_circle(q.0, q.1, b.r, 16.0) {
+                draw_ball(pen, q.0, q.1, b.r, b.note, b.flash, big);
+            }
         }
     }
     for pr in &w.probes {

@@ -474,7 +474,40 @@ impl Stage {
                 self.out.push(StageOut::Changed);
             }
         }
-        ui.ctx().request_repaint();
+        let animating = !w.clock.paused
+            || self.fly.is_some()
+            || !self.spins.is_empty()
+            || !self.fingers.is_empty()
+            || self.mouse_down
+            || self.gesture.is_some()
+            || !self.hands.is_empty()
+            || !self.drags.is_empty()
+            || !self.lifted.is_empty()
+            || !self.sheet_fingers.is_empty()
+            || self.shelf_fling.is_some()
+            || self.bin_a > 0.001
+            || self.bin_k > 0.001
+            || self.carrying
+            || self.theme_next.is_some()
+            || self.sheet.as_ref().map_or(false, |s| s.dragging())
+            || self.roll.as_ref().map_or(false, |r| r.active());
+        if animating {
+            ui.ctx().request_repaint();
+        } else {
+            let mut wait: Option<f64> = None;
+            if let Some(t) = self.edits.pending {
+                wait = Some((edits::EDITS_QUIET - (self.now - t)).max(0.01));
+            }
+            if let Some((_, until)) = &self.readout {
+                if until.is_finite() {
+                    let rem = (*until - self.now).max(0.01);
+                    wait = Some(wait.map_or(rem, |w| w.min(rem)));
+                }
+            }
+            if let Some(s) = wait {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(s));
+            }
+        }
         std::mem::take(&mut self.out)
     }
 

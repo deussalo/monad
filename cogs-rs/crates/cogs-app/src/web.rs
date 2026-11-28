@@ -236,8 +236,10 @@ impl WebApp {
             let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let r = match v.get("err").and_then(|x| x.as_str()) {
                 Some(e) => Err(e.to_string()),
-                None => Ok({ let (fine, fine_dt) = FINE.with(|f| f.borrow_mut().remove(&name)).unwrap_or((Vec::new(), 1.0)); crate::stage::deck::Peaks {
-                    fine: std::sync::Arc::new(fine), fine_dt,
+                None => Ok({ let (fine, fine_dt) = FINE.with(|f| f.borrow_mut().remove(&name)).unwrap_or((Vec::new(), 1.0));
+                    let fine_mips = std::sync::Arc::new(crate::stage::deck::build_fine_mips(&fine));
+                    crate::stage::deck::Peaks {
+                    fine: std::sync::Arc::new(fine), fine_dt, fine_mips,
                     secs: v.get("secs").and_then(|x| x.as_f64()).unwrap_or(0.),
                     bins: std::sync::Arc::new(v.get("bins").and_then(|b| b.as_array()).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.) as f32).collect()).unwrap_or_default()),
                     onsets: std::sync::Arc::new(v.get("onsets").and_then(|b| b.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default()),

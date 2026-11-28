@@ -24,7 +24,8 @@ pub fn decode(bytes: Vec<u8>, name: &str) -> Result<Sample, String> {
     let sr = track.codec_params.sample_rate.ok_or("no sample rate")? as f64;
     let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| format!("can't decode it ({e})"))?;
     let max = (MAX_SECS * sr) as usize;
-    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let cap = track.codec_params.n_frames.map_or(0, |n| (n as usize).min(max));
+    let (mut l, mut r) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
     let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
         let pkt = match format.next_packet() { Ok(p) => p, Err(_) => break };

@@ -780,6 +780,10 @@ impl Roll {
             _ => (false, None),
         }
     }
+    /// True while a touch press or long-press timer is active on the piano roll.
+    pub(super) fn active(&self) -> bool {
+        self.hold.is_some() || self.press.is_some()
+    }
     /// Holds and edge scrolling: called each frame, with the strip's geometry when it is on screen.
     pub fn tick(&mut self, w: &mut World, g: Option<&Geo>, now: f64, out: &mut Vec<StageOut>) {
         let dt = (now - self.tick_t).clamp(0.0, 0.05);
