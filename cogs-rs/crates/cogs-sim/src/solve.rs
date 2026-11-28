@@ -111,6 +111,7 @@ impl World {
     /// sim.js solve: seat readers, then give every cog its ratio to its train's root and its speed from the train's
     /// motor (or the hand on the speed knob); a train that overlaps, disagrees with itself or has two motors jams.
     pub(crate) fn solve_speeds(&mut self) {
+        self.scratch.invalidate();
         self.relink();
         for r in &mut self.readers {
             if r.on.is_some() {

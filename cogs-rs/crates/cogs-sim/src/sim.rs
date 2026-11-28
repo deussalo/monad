@@ -88,6 +88,41 @@ impl Event {
     }
 }
 
+const INV_TAU: f64 = 1.0 / TAU;
+
+#[inline(always)]
+fn wrap_fast(a: f64) -> f64 {
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    let t = a * INV_TAU;
+    let k = (t + MAGIC) - MAGIC;
+    let mut r = (t - k) * TAU;
+    if r < 0.0 { r += TAU; }
+    r
+}
+
+#[inline(always)]
+fn near_turns(a_turns: f64, t1: f64, t2: f64, tol_turns: f64) -> bool {
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    let d1 = a_turns - t1;
+    let r1 = d1 - ((d1 + MAGIC) - MAGIC);
+    if r1.abs() <= tol_turns { return true; }
+    let d2 = a_turns - t2;
+    let r2 = d2 - ((d2 + MAGIC) - MAGIC);
+    r2.abs() <= tol_turns
+}
+
+fn line_circle_turns(cx: f64, cy: f64, rr: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64, bool) {
+    let (ex, ey) = (x2 - x1, y2 - y1);
+    let l = hypot(ex, ey);
+    if l == 0.0 || rr <= 0.0 {
+        return (0.0, 0.0, true);
+    }
+    let phi = ex.atan2(-ey);
+    let rhs = clamp((ey * (cx - x1) - ex * (cy - y1)) / (rr * l), -1.0, 1.0);
+    let delta = rhs.acos();
+    ((phi + delta) * INV_TAU, (phi - delta) * INV_TAU, false)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pair {
     c: usize,
@@ -97,20 +132,46 @@ pub(crate) struct Pair {
     edge: f64,
 }
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadEntry {
+    c: usize,
+    d: usize,
+    r: usize,
+    t1: f64,
+    t2: f64,
+    always: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PluckEntry {
+    a: usize,
+    s: usize,
+    t1: f64,
+    t2: f64,
+    always: bool,
+}
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Reach {
     pub p: usize,
     pub arms: (usize, usize),
     pub cogs: (usize, usize),
 }
-/// advance()'s per-call lists, kept between calls so stepping allocates nothing once warm.
+/// advance()'s cached topology & scratch lists, kept between calls so stepping allocates nothing once warm.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scratch {
+    topo_valid: bool,
+    topo_sig: u64,
+    max_w: f64,
     pairs: Vec<Pair>,
-    plucks: Vec<(usize, usize)>,
-    reads: Vec<(usize, usize, usize)>,
+    plucks: Vec<PluckEntry>,
+    reads: Vec<ReadEntry>,
     pub reach: Vec<Reach>,
     pub reach_arms: Vec<usize>,
     pub reach_cogs: Vec<usize>,
+}
+impl Scratch {
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.topo_valid = false;
+    }
 }
 
 /// sim.js chance: a hash of the seed and the numbers, 0..1.
@@ -203,7 +264,151 @@ impl World {
             self.clock.sim_t += gap;
             self.stats.skipped += gap;
         }
+        let sig = self.topo_sig();
         let mut sc = std::mem::take(&mut self.scratch);
+        if !sc.topo_valid || sc.topo_sig != sig {
+            self.rebuild_topo(&mut sc, sig);
+        }
+        let max_w = sc.max_w;
+        self.stats.steps_tick = 0;
+        while self.clock.sim_t < t_end {
+            let mut dt = t_end - self.clock.sim_t;
+            if max_w != 0.0 {
+                dt = js_min(dt, self.s.max_step / max_w);
+            }
+            if !sc.reach.is_empty() {
+                dt = js_min(dt, crate::pit::PIT_DT);
+            }
+            for i in 0..sc.pairs.len() {
+                let p = sc.pairs[i];
+                let c = &self.cogs[p.c];
+                let psi = c.th + self.arms[p.arm].a;
+                let span = c.w.abs() * dt;
+                let d0 = if c.w > 0.0 { wrap_fast(p.edge - psi) } else { wrap_fast(psi - p.edge) };
+                if d0 > 0.0 && d0 <= span {
+                    let t = self.clock.sim_t + dt * d0 / span;
+                    self.arm_hit(p, t, out);
+                }
+            }
+            for i in 0..sc.reads.len() {
+                let e = sc.reads[i];
+                if e.always {
+                    self.dot_cross(e.c, e.d, e.r, dt, out);
+                } else {
+                    let c = &self.cogs[e.c];
+                    let a0 = c.th + c.track.as_ref().unwrap().dots[e.d].a;
+                    let tol = (c.w.abs() * dt + 0.02) * INV_TAU;
+                    if near_turns(a0 * INV_TAU, e.t1, e.t2, tol) {
+                        self.dot_cross(e.c, e.d, e.r, dt, out);
+                    }
+                }
+            }
+            for i in 0..sc.plucks.len() {
+                let e = sc.plucks[i];
+                if e.always {
+                    self.pluck(e.a, e.s, dt, out);
+                } else {
+                    let arm = &self.arms[e.a];
+                    let c = &self.cogs[arm.cog_ix];
+                    let tol = (c.w.abs() * dt + 0.02) * INV_TAU;
+                    if near_turns((c.th + arm.a) * INV_TAU, e.t1, e.t2, tol) {
+                        self.pluck(e.a, e.s, dt, out);
+                    }
+                }
+            }
+            for i in 0..sc.reach.len() {
+                let q = sc.reach[i];
+                let t = self.clock.sim_t;
+                self.pit_step(&sc, q, dt, t, out);
+            }
+            for c in &mut self.cogs {
+                turn(c, dt);
+            }
+            self.clock.sim_t += dt;
+            self.stats.steps += 1;
+            self.stats.steps_tick += 1;
+        }
+        self.scratch = sc;
+    }
+
+    /// Fast structural fingerprint of all geometry/topology inputs to `advance()` and `refresh_probes()`.
+    fn topo_sig(&self) -> u64 {
+        const P: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| { h = (h ^ v).wrapping_mul(P); };
+        mix(self.cogs.len() as u64);
+        for c in &self.cogs {
+            mix(c.x.to_bits());
+            mix(c.y.to_bits());
+            mix(c.w.to_bits());
+            mix(c.radius().to_bits());
+            mix(c.is_deck() as u64);
+            if let Some(t) = &c.track {
+                mix(((t.rings() as u64) << 32) | (t.dots.len() as u64));
+                for d in &t.dots {
+                    mix(d.ring.to_bits());
+                }
+            } else {
+                mix(0);
+            }
+        }
+        mix(self.arms.len() as u64);
+        for a in &self.arms {
+            mix(a.cog_ix as u64);
+            mix(a.a.to_bits());
+            mix(a.r0.to_bits());
+            mix(a.len.to_bits());
+        }
+        mix(self.pads.len() as u64);
+        for p in &self.pads {
+            mix(p.x.to_bits());
+            mix(p.y.to_bits());
+            mix(p.r.to_bits());
+        }
+        mix(self.readers.len() as u64);
+        for r in &self.readers {
+            mix(r.x1.to_bits());
+            mix(r.y1.to_bits());
+            mix(r.x2.to_bits());
+            mix(r.y2.to_bits());
+        }
+        mix(self.strings.len() as u64);
+        for s in &self.strings {
+            mix(s.x1.to_bits());
+            mix(s.y1.to_bits());
+            mix(s.x2.to_bits());
+            mix(s.y2.to_bits());
+        }
+        mix(self.pits.len() as u64);
+        for p in &self.pits {
+            mix((!p.balls.is_empty()) as u64);
+            mix(p.x.to_bits());
+            mix(p.y.to_bits());
+            mix(p.w.to_bits());
+            mix(p.h.to_bits());
+        }
+        mix(self.probes.len() as u64);
+        for pr in &self.probes {
+            mix(pr.host.map_or(u64::MAX, |h| h as u64));
+            mix(pr.on_ix.map_or(u64::MAX, |i| i as u64));
+            mix(pr.axis as u64);
+            mix(pr.r.to_bits());
+            mix(pr.a.to_bits());
+        }
+        mix(self.cams.len() as u64);
+        for m in &self.cams {
+            mix(m.cog_ix as u64);
+            mix(m.ang.to_bits());
+            mix(m.ver as u64);
+            mix(m.phase.to_bits());
+            mix(m.stepped() as u64);
+        }
+        h
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_topo(&mut self, sc: &mut Scratch, sig: u64) {
         sc.pairs.clear();
         sc.plucks.clear();
         sc.reads.clear();
@@ -223,9 +428,11 @@ impl World {
             if c.w == 0.0 {
                 continue;
             }
+            let rr = arm.r0 + arm.len;
             for (si, s) in self.strings.iter().enumerate() {
-                if within(c, arm.r0 + arm.len, s.x1, s.y1, s.x2, s.y2) {
-                    sc.plucks.push((ai, si));
+                if within(c, rr, s.x1, s.y1, s.x2, s.y2) {
+                    let (t1, t2, always) = line_circle_turns(c.x, c.y, rr, s.x1, s.y1, s.x2, s.y2);
+                    sc.plucks.push(PluckEntry { a: ai, s: si, t1, t2, always });
                 }
             }
         }
@@ -239,7 +446,8 @@ impl World {
                 let rr = c.ring_r(dot.ring);
                 for (ri, rd) in self.readers.iter().enumerate() {
                     if within(c, rr, rd.x1, rd.y1, rd.x2, rd.y2) {
-                        sc.reads.push((ci, di, ri));
+                        let (t1, t2, always) = line_circle_turns(c.x, c.y, rr, rd.x1, rd.y1, rd.x2, rd.y2);
+                        sc.reads.push(ReadEntry { c: ci, d: di, r: ri, t1, t2, always });
                     }
                 }
             }
@@ -248,50 +456,12 @@ impl World {
         for c in &self.cogs {
             max_w = js_max(max_w, c.w.abs());
         }
+        sc.max_w = max_w;
         // a box with balls in it steps the world finely: they bounce at 240 Hz
-        self.pit_reach(&mut sc);
+        self.pit_reach(sc);
         self.refresh_probes();
-        self.stats.steps_tick = 0;
-        while self.clock.sim_t < t_end {
-            let mut dt = t_end - self.clock.sim_t;
-            if max_w != 0.0 {
-                dt = js_min(dt, self.s.max_step / max_w);
-            }
-            if !sc.reach.is_empty() {
-                dt = js_min(dt, crate::pit::PIT_DT);
-            }
-            for i in 0..sc.pairs.len() {
-                let p = sc.pairs[i];
-                let c = &self.cogs[p.c];
-                let psi = c.th + self.arms[p.arm].a;
-                let span = c.w.abs() * dt;
-                let d0 = if c.w > 0.0 { wrap(p.edge - psi) } else { wrap(psi - p.edge) };
-                if d0 > 0.0 && d0 <= span {
-                    let t = self.clock.sim_t + dt * d0 / span;
-                    self.arm_hit(p, t, out);
-                }
-            }
-            for i in 0..sc.reads.len() {
-                let (c, d, r) = sc.reads[i];
-                self.dot_cross(c, d, r, dt, out);
-            }
-            for i in 0..sc.plucks.len() {
-                let (a, s) = sc.plucks[i];
-                self.pluck(a, s, dt, out);
-            }
-            for i in 0..sc.reach.len() {
-                let q = sc.reach[i];
-                let t = self.clock.sim_t;
-                self.pit_step(&sc, q, dt, t, out);
-            }
-            for c in &mut self.cogs {
-                turn(c, dt);
-            }
-            self.clock.sim_t += dt;
-            self.stats.steps += 1;
-            self.stats.steps_tick += 1;
-        }
-        self.scratch = sc;
+        sc.topo_sig = sig;
+        sc.topo_valid = true;
     }
 
     fn flex(&mut self, arm: usize, t: f64, vn: f64) {
