@@ -23,6 +23,26 @@ pub const MOTION_POINTS: usize = 128;
 #[derive(Clone, Copy, Debug)]
 struct Route { s: usize, d: usize, amt: f64, bi: bool, ax: Option<usize>, ai: bool, cv: f64 }
 
+#[derive(Clone, Copy, Debug)]
+struct ModDest { idx: u16, base: f64, min: f64, span: f64, curve: Curve }
+impl ModDest {
+    fn new(params: &[ParamDef], idx: u16, base: f64) -> Self {
+        let p = &params[idx as usize];
+        let span = if p.curve == Curve::Log { (p.max / p.min).log2() } else { p.max - p.min };
+        ModDest { idx, base, min: p.min, span, curve: p.curve }
+    }
+    #[inline(always)]
+    fn denorm(&self, n: f64) -> f64 {
+        let n = n.clamp(0., 1.);
+        match self.curve {
+            Curve::Log => self.min * crate::fast_exp2(n * self.span),
+            Curve::Time => crate::fmadd(self.span, n * n * n, self.min),
+            Curve::Int => crate::params::js_round(crate::fmadd(self.span, n, self.min)),
+            Curve::Lin => crate::fmadd(self.span, n, self.min),
+        }
+    }
+}
+
 /// A patch compiled for the voices: knob positions normalised, routes packed, a table for each oscillator.
 /// Build it off the audio thread (a harmonics table is an FFT per mip) and send it in `Cmd::Patch`.
 pub struct CompiledPatch {
@@ -30,9 +50,15 @@ pub struct CompiledPatch {
     val: [f64; NP],
     routes: Vec<Route>,
     modded: Vec<u16>,
+    voice_routes: Vec<Route>,
+    voice_dests: Vec<ModDest>,
+    all_dests: Vec<ModDest>,
     used_src: u32,
+    voice_used_src: u32,
+    voice_dyn_src: u32,
+    lfo_rate_modded: u8,
     fx_routes: Vec<Route>,
-    fx_modded: Vec<u16>,
+    fx_dests: Vec<ModDest>,
     any_fx: bool,
     tabs: [Arc<WaveTable>; WAVE_OSCS],
     harm: [[f64; WAVE_HARMS]; WAVE_OSCS],
@@ -75,7 +101,10 @@ impl CompiledPatch {
         }
         let mut routes = Vec::new();
         let mut modded: Vec<u16> = Vec::new();
+        let mut voice_routes = Vec::new();
+        let mut voice_modded: Vec<u16> = Vec::new();
         let mut used_src: u32 = 0;
+        let mut voice_used_src: u32 = 0;
         let mut fx_routes = Vec::new();
         let mut fx_modded: Vec<u16> = Vec::new();
         for m in &p.mods {
@@ -83,13 +112,29 @@ impl CompiledPatch {
             let r = Route { s: m.src as usize, d: m.dst as usize, amt: m.amt, bi: m.bi, ax: m.aux.map(|a| a as usize), ai: m.aux_inv, cv: m.curve };
             if r.s < 32 { used_src |= 1u32 << r.s; }
             if let Some(a) = r.ax { if a < 32 { used_src |= 1u32 << a; } }
-            if r.s >= SRC_MAC0 && r.s < SRC_MAC0 + WAVE_MACROS && is_fx_param(r.d) {
-                fx_routes.push(r);
-                if !fx_modded.contains(&m.dst) { fx_modded.push(m.dst); }
+            if is_fx_param(r.d) {
+                if r.s >= SRC_MAC0 && r.s < SRC_MAC0 + WAVE_MACROS {
+                    fx_routes.push(r);
+                    if !fx_modded.contains(&m.dst) { fx_modded.push(m.dst); }
+                }
+            } else {
+                if r.s < 32 { voice_used_src |= 1u32 << r.s; }
+                if let Some(a) = r.ax { if a < 32 { voice_used_src |= 1u32 << a; } }
+                voice_routes.push(r);
+                if !voice_modded.contains(&m.dst) { voice_modded.push(m.dst); }
             }
             routes.push(r);
             if !modded.contains(&m.dst) { modded.push(m.dst); }
         }
+        // Dynamic per-slice sources: ENVs (0..4) and LFOs (4..8)
+        let voice_dyn_src = voice_used_src & ((1u32 << (SRC_LFO0 + WAVE_LFOS)) - 1);
+        let mut lfo_rate_modded = 0u8;
+        for i in 0..WAVE_LFOS {
+            if voice_modded.contains(&((P_LFO0 + 2 * i) as u16)) { lfo_rate_modded |= 1u8 << i; }
+        }
+        let voice_dests: Vec<ModDest> = voice_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
+        let all_dests: Vec<ModDest> = modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
+        let fx_dests: Vec<ModDest> = fx_modded.iter().map(|&d| ModDest::new(params, d, base[d as usize])).collect();
         let any_fx = p.fx_on.iter().any(|&x| x);
         let fenv_needed = std::array::from_fn(|i| p.osc[i].filter != 0 && (val[i * OSC_N + O_FAMT] != 0. || modded.contains(&((i * OSC_N + O_FAMT) as u16))));
         let tabs = std::array::from_fn(|i| {
@@ -100,7 +145,7 @@ impl CompiledPatch {
             } else { builtin()[o.table as usize].clone() }
         });
         CompiledPatch {
-            base, val, routes, modded, used_src, fx_routes, fx_modded, any_fx, tabs,
+            base, val, routes, modded, voice_routes, voice_dests, all_dests, used_src, voice_used_src, voice_dyn_src, lfo_rate_modded, fx_routes, fx_dests, any_fx, tabs,
             harm: std::array::from_fn(|i| if p.osc[i].table == 1 { p.osc[i].harm } else { [f64::NAN; WAVE_HARMS] }),
             on: std::array::from_fn(|i| p.osc[i].on), warp_mode: std::array::from_fn(|i| p.osc[i].warp_mode),
             warp_mode2: std::array::from_fn(|i| p.osc[i].warp2_mode), ftype: std::array::from_fn(|i| p.osc[i].filter),
@@ -179,13 +224,13 @@ impl Default for OscState {
 struct LfoState { ph: f64, held: f64, prev: f64 }
 
 struct Voice {
-    on: bool, slot: usize, ver: u64, vals: [f64; NP], src: [f64; NS], osc: [OscState; WAVE_OSCS], envs: [Env; WAVE_ENVS], ecs: [EnvCoefs; WAVE_ENVS],
+    on: bool, mod_dirty: bool, slot: usize, ver: u64, vals: [f64; NP], src: [f64; NS], osc: [OscState; WAVE_OSCS], envs: [Env; WAVE_ENVS], ecs: [EnvCoefs; WAVE_ENVS],
     lfo: [LfoState; WAVE_LFOS], aenv: Env, aec: EnvCoefs, sub_ph: f64, nz: f64, dl: f64, dr: f64, kill: f64, age: u64, released: bool, key: u32,
     midi: f64, from: f64, glide_t: f64, t0: f64, off_at: f64, amp: f64, pan: f64, dark: f64, pl_u: f64, pr_u: f64, dc: f64, vel: f64, rand: f64, sends: Sends,
 }
 impl Voice {
     fn new() -> Self {
-        Voice { on: false, slot: 0, ver: 0, vals: [0.; NP], src: [0.; NS], osc: [OscState::default(); 3], envs: [Env::default(); 4], ecs: [EnvCoefs::default(); 4],
+        Voice { on: false, mod_dirty: true, slot: 0, ver: 0, vals: [0.; NP], src: [0.; NS], osc: [OscState::default(); 3], envs: [Env::default(); 4], ecs: [EnvCoefs::default(); 4],
             lfo: [LfoState { ph: 0., held: 0.5, prev: 0.5 }; 4], aenv: Env::default(), aec: EnvCoefs::default(), sub_ph: 0., nz: 0., dl: 0., dr: 0., kill: 0., age: 0, released: false, key: 0,
             midi: 60., from: 60., glide_t: 0., t0: 0., off_at: 0., amp: 0., pan: 0., dark: 0., pl_u: 1., pr_u: 1., dc: 1., vel: 0., rand: 0., sends: Sends::default() }
     }
@@ -226,7 +271,7 @@ impl FxState {
 }
 
 struct PartSlot {
-    used: bool, id: u32, cp: Option<Arc<CompiledPatch>>, ver: u64, fx_ver: u64, mac: [f64; WAVE_MACROS], motions: [Option<Motion>; WAVE_MACROS],
+    used: bool, has_motions: bool, id: u32, cp: Option<Arc<CompiledPatch>>, ver: u64, fx_ver: u64, mac: [f64; WAVE_MACROS], motions: [Option<Motion>; WAVE_MACROS], lfo_rates: [f64; WAVE_LFOS],
     last: Option<f64>, bus_l: [f32; BLOCK], bus_r: [f32; BLOCK], fx: FxState, fxv: [f64; NP], quiet: f64, live: bool,
 }
 
@@ -248,6 +293,7 @@ struct Scratch { ol: [f32; WSLICE], or: [f32; WSLICE], mix_l: [f32; WSLICE], mix
 
 pub struct WaveSynth {
     fs: f64,
+    inv_fs: f64,
     pub bpm: f64,
     voices: Vec<Voice>,
     slots: Vec<PartSlot>,
@@ -423,8 +469,8 @@ impl WaveSynth {
     pub fn new(fs: f64, parts: usize, delays: usize, verbs: usize) -> Self {
         builtin();
         WaveSynth {
-            fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(),
-            slots: (0..parts).map(|_| PartSlot { used: false, id: 0, cp: None, ver: 0, fx_ver: 0, mac: [0.; 8], motions: [None; 8], last: None,
+            fs, inv_fs: 1. / fs, bpm: 120., voices: (0..WVOICES).map(|_| Voice::new()).collect(),
+            slots: (0..parts).map(|_| PartSlot { used: false, has_motions: false, id: 0, cp: None, ver: 0, fx_ver: 0, mac: [0.; 8], motions: [None; 8], lfo_rates: [0.; WAVE_LFOS], last: None,
                 bus_l: [0.; BLOCK], bus_r: [0.; BLOCK], fx: FxState::new(), fxv: [0.; NP], quiet: 1e9, live: false }).collect(),
             sc: Scratch { ol: [0.; WSLICE], or: [0.; WSLICE], mix_l: [0.; WSLICE], mix_r: [0.; WSLICE], bws: [0.; 8] },
             queue: Vec::with_capacity(512), offs: Vec::with_capacity(512),
@@ -439,7 +485,7 @@ impl WaveSynth {
         if let Some(i) = self.slot_of(part) { return Some(i); }
         let i = self.slots.iter().position(|s| !s.used)?;
         let s = &mut self.slots[i];
-        s.used = true; s.id = part; s.cp = None; s.fx_ver = 0; s.motions = [None; 8]; s.last = None; s.quiet = 1e9; s.live = false;
+        s.used = true; s.has_motions = false; s.id = part; s.cp = None; s.fx_ver = 0; s.motions = [None; 8]; s.last = None; s.quiet = 1e9; s.live = false;
         s.fx.reset();
         Some(i)
     }
@@ -484,6 +530,7 @@ impl WaveSynth {
                 s.motions[slot] = Some(Motion { p, g, y });
             }
         }
+        s.has_motions = s.motions.iter().any(|m| m.is_some());
     }
     pub fn note(&mut self, m: NoteMsg) { if self.queue.len() < self.queue.capacity() { self.queue.push(m) } else { self.dropped += 1 } }
     pub fn off(&mut self, at: f64, key: u32) { if self.offs.len() < self.offs.capacity() { self.offs.push((at, key)) } else { self.dropped += 1 } }
@@ -523,7 +570,7 @@ impl WaveSynth {
             let gt = glide_time(&cp, from, m.midi);
             let v = &mut self.voices[mi];
             v.from = from; v.midi = m.midi; v.t0 = m.at; v.sends = m.sends; v.key = m.key; v.age = frame; v.amp = m.amp;
-            v.vel = m.vel.clamp(0., 1.); v.glide_t = gt; v.off_at = m.at + m.hold.max(cp.val[P_GATE]) * fs;
+            v.vel = m.vel.clamp(0., 1.); v.glide_t = gt; v.off_at = m.at + m.hold.max(cp.val[P_GATE]) * fs; v.mod_dirty = true;
             self.slots[si].last = Some(m.midi);
             if cp.mode == 1 || !held { for o in &mut v.osc { o.env.st = 1; o.fenv.st = 1; } for e in &mut v.envs { e.st = 1; } v.aenv.st = 1; }
             v.released = false;
@@ -538,7 +585,7 @@ impl WaveSynth {
         for x in &mut r { *x = self.rng.next(); }
         let frame = self.frame;
         let v = &mut self.voices[vi];
-        v.on = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
+        v.on = true; v.mod_dirty = true; v.kill = 0.; v.slot = si; v.ver = u64::MAX; v.age = frame; v.key = m.key; v.midi = m.midi; v.from = from;
         v.glide_t = glide_time(&cp, from, m.midi);
         v.amp = m.amp; v.pan = m.pan; v.dark = m.dark;
         let p_turns = (v.pan.clamp(-1., 1.) + 1.) * 0.125;
@@ -570,14 +617,25 @@ impl WaveSynth {
         self.streams = 0.;
         self.w_age = -1;
         self.w_slot = self.watch.and_then(|p| self.slot_of(p));
+        // Hoist block-constant LFO rates per used slot
+        let bpm_hz = self.bpm * (1. / 60.);
+        for s in self.slots.iter_mut() {
+            if !s.used { continue; }
+            if let Some(cp) = &s.cp {
+                for i in 0..WAVE_LFOS {
+                    let b = cp.lfo_sync[i];
+                    s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
+                }
+            }
+        }
         let mut at = 0;
         while at < n {
             let sl = WSLICE.min(n - at);
             let t = (frame + (at + sl) as u64) as f64;
-            // motions
+            // motions (skip slots without active motions)
             let fnow = (frame + at as u64) as f64;
             for s in self.slots.iter_mut() {
-                if !s.used { continue; }
+                if !s.used || !s.has_motions { continue; }
                 for k in 0..WAVE_MACROS { if let Some(mo) = &mut s.motions[k] { let x = motion_at(&mo.p, fnow, fs); mo.y += (x - mo.y) * mo.g; if s.cp.is_some() { s.mac[k] = mo.y; } } }
             }
             let mut i = 0;
@@ -619,39 +677,73 @@ impl WaveSynth {
     /// One voice for one slice: sources, routed values, then the oscillators through their filters.
     fn render(&mut self, vi: usize, n: usize, at: usize, aux: &mut Aux) {
         let fs = self.fs;
+        let inv_fs = self.inv_fs;
         let now = (self.frame + at as u64) as f64;
-        let bpm = self.bpm;
         let v = &mut self.voices[vi];
         let s = &mut self.slots[v.slot];
         let Some(cp) = s.cp.as_deref() else { v.on = false; return };
         if !v.released && now >= v.off_at { release(v); }
-        if v.ver != s.ver { v.vals = cp.val; v.ver = s.ver; }
-        let lfo_rate = |vals: &[f64; NP], i: usize| { let b = cp.lfo_sync[i]; if b != 0. { bpm / 60. / b } else { vals[P_LFO0 + 2 * i] } };
-        let used_src = cp.used_src;
-        if !cp.routes.is_empty() {
-            for i in 0..WAVE_ENVS { v.src[SRC_ENV0 + i] = v.envs[i].lv; }
+        if v.ver != s.ver {
+            v.vals = cp.val;
+            v.ver = s.ver;
+            v.mod_dirty = true;
+            // Refresh slot LFO rates in case set_patch ran mid-block
+            let bpm_hz = self.bpm * (1. / 60.);
             for i in 0..WAVE_LFOS {
-                if (used_src & (1u32 << (SRC_LFO0 + i))) == 0 { continue; }
-                let l = v.lfo[i];
-                let mut ph = l.ph;
-                if !cp.lfo_retrig[i] { ph = now / fs * lfo_rate(&v.vals, i); }
-                ph = wrap_pos1(ph + v.vals[P_LFO0 + 2 * i + 1]);
-                v.src[SRC_LFO0 + i] = lfo_at(cp.lfo_shape[i], ph, &l);
+                let b = cp.lfo_sync[i];
+                s.lfo_rates[i] = if b != 0. { bpm_hz / b } else { cp.val[P_LFO0 + 2 * i] };
             }
-            for i in 0..WAVE_MACROS { v.src[SRC_MAC0 + i] = s.mac[i]; }
-            v.src[SRC_VEL] = v.vel; v.src[SRC_NOTE] = ((v.midi - 24.) / 84.).clamp(0., 1.); v.src[SRC_RAND] = v.rand;
-            for &d in &cp.modded { v.vals[d as usize] = cp.base[d as usize]; }
-            for r in &cp.routes {
-                let x = mod_curve(v.src[r.s], r.cv);
-                let aux_g = match r.ax { None => 1., Some(a) => if r.ai { 1. - v.src[a] } else { v.src[a] } };
-                v.vals[r.d] += (if r.bi { x * 2. - 1. } else { x }) * r.amt * aux_g;
+        }
+        let watched = self.w_slot == Some(v.slot) && v.age as i64 >= self.w_age;
+        let used_src = if watched { cp.used_src } else { cp.voice_used_src };
+        let lfo_rate = |vals: &[f64; NP], i: usize| {
+            if (cp.lfo_rate_modded & (1u8 << i)) != 0 && cp.lfo_sync[i] == 0. { vals[P_LFO0 + 2 * i] } else { s.lfo_rates[i] }
+        };
+        let mac_moving = s.has_motions && (used_src & (((1u32 << WAVE_MACROS) - 1) << SRC_MAC0)) != 0;
+        let active_routes = if watched { &cp.routes } else { &cp.voice_routes };
+        if !active_routes.is_empty() && (cp.voice_dyn_src != 0 || mac_moving || v.mod_dirty || watched) {
+            v.mod_dirty = false;
+            let env_mask = used_src & ((1u32 << WAVE_ENVS) - 1);
+            if env_mask != 0 {
+                for i in 0..WAVE_ENVS { if (env_mask & (1u32 << i)) != 0 { v.src[SRC_ENV0 + i] = v.envs[i].lv; } }
             }
-            if self.w_slot == Some(v.slot) && v.age as i64 >= self.w_age {
+            let lfo_mask = (used_src >> SRC_LFO0) & ((1u32 << WAVE_LFOS) - 1);
+            if lfo_mask != 0 {
+                let t_sec = now * inv_fs;
+                for i in 0..WAVE_LFOS {
+                    if (lfo_mask & (1u32 << i)) == 0 { continue; }
+                    let l = v.lfo[i];
+                    let mut ph = l.ph;
+                    if !cp.lfo_retrig[i] { ph = t_sec * lfo_rate(&v.vals, i); }
+                    ph = wrap_pos1(ph + v.vals[P_LFO0 + 2 * i + 1]);
+                    v.src[SRC_LFO0 + i] = lfo_at(cp.lfo_shape[i], ph, &l);
+                }
+            }
+            let mac_mask = (used_src >> SRC_MAC0) & ((1u32 << WAVE_MACROS) - 1);
+            if mac_mask != 0 {
+                for i in 0..WAVE_MACROS { if (mac_mask & (1u32 << i)) != 0 { v.src[SRC_MAC0 + i] = s.mac[i]; } }
+            }
+            if (used_src & (1u32 << SRC_VEL)) != 0 { v.src[SRC_VEL] = v.vel; }
+            if (used_src & (1u32 << SRC_NOTE)) != 0 { v.src[SRC_NOTE] = ((v.midi - 24.) * (1. / 84.)).clamp(0., 1.); }
+            if (used_src & (1u32 << SRC_RAND)) != 0 { v.src[SRC_RAND] = v.rand; }
+
+            let dests = if watched { &cp.all_dests } else { &cp.voice_dests };
+            for d in dests { v.vals[d.idx as usize] = d.base; }
+            for r in active_routes {
+                let s_val = v.src[r.s];
+                let x = if r.cv == 0. { s_val } else { mod_curve(s_val, r.cv) };
+                let v_mod = if r.bi { crate::fmadd(x, 2., -1.) } else { x };
+                let delta = match r.ax {
+                    None => v_mod * r.amt,
+                    Some(a) => v_mod * r.amt * if r.ai { 1. - v.src[a] } else { v.src[a] },
+                };
+                v.vals[r.d] += delta;
+            }
+            if watched {
                 self.w_age = v.age as i64;
-                for &d in &cp.modded { self.w_n[d as usize] = v.vals[d as usize]; }
+                for d in dests { self.w_n[d.idx as usize] = v.vals[d.idx as usize]; }
             }
-            let params = wave_params();
-            for &d in &cp.modded { v.vals[d as usize] = wave_denorm(&params[d as usize], v.vals[d as usize]); }
+            for d in dests { v.vals[d.idx as usize] = d.denorm(v.vals[d.idx as usize]); }
         }
         // the global envelope stands in for the oscillators' own: they open at once and stay open under it
         if cp.amp_on {
@@ -662,13 +754,18 @@ impl WaveSynth {
                 if e.st >= 2 { *e = Env { st: 3, lv: 1. }; }
             }
         }
-        let inv_fs = 1. / fs;
         let nf = n as f64;
         let inv_n = 1. / nf;
+        let dt = nf * inv_fs;
         for i in 0..WAVE_LFOS {
-            let nph = v.lfo[i].ph + lfo_rate(&v.vals, i) * nf * inv_fs;
-            if nph >= 1. { v.lfo[i].prev = v.lfo[i].held; v.lfo[i].held = self.rng.next(); }
-            v.lfo[i].ph = wrap_pos1(nph);
+            let nph = v.lfo[i].ph + lfo_rate(&v.vals, i) * dt;
+            if nph >= 1. {
+                v.lfo[i].prev = v.lfo[i].held;
+                v.lfo[i].held = self.rng.next();
+                v.lfo[i].ph = wrap_pos1(nph);
+            } else {
+                v.lfo[i].ph = nph;
+            }
         }
         // the patch transposes itself: every note into it, from any part, sounds that far up or down
         let midi = pitch(v, now, fs) + 12. * v.vals[P_TOCT] + v.vals[P_TSEMI];
@@ -1145,14 +1242,14 @@ fn run_fx(cp: &CompiledPatch, ver: u64, fx_ver: &mut u64, v: &mut [f64; NP], mac
         v[P_FX0..P_FX_END].copy_from_slice(&cp.val[P_FX0..P_FX_END]);
     }
     if !cp.fx_routes.is_empty() {
-        for &d in &cp.fx_modded { v[d as usize] = cp.base[d as usize]; }
+        for d in &cp.fx_dests { v[d.idx as usize] = d.base; }
         for r in &cp.fx_routes {
-            let x = mod_curve(mac[r.s - SRC_MAC0], r.cv);
+            let s_val = mac[r.s - SRC_MAC0];
+            let x = if r.cv == 0. { s_val } else { mod_curve(s_val, r.cv) };
             let a = match r.ax { Some(ax) if ax >= SRC_MAC0 && ax < SRC_MAC0 + WAVE_MACROS => mac[ax - SRC_MAC0], _ => 1. };
-            v[r.d] += (if r.bi { x * 2. - 1. } else { x }) * r.amt * if r.ax.is_none() { 1. } else if r.ai { 1. - a } else { a };
+            v[r.d] += (if r.bi { crate::fmadd(x, 2., -1.) } else { x }) * r.amt * if r.ax.is_none() { 1. } else if r.ai { 1. - a } else { a };
         }
-        let params = wave_params();
-        for &d in &cp.fx_modded { v[d as usize] = wave_denorm(&params[d as usize], v[d as usize]); }
+        for d in &cp.fx_dests { v[d.idx as usize] = d.denorm(v[d.idx as usize]); }
     }
     for &k in &cp.fx_order {
         let k = k as usize;
