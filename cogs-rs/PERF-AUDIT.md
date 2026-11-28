@@ -425,3 +425,75 @@ cargo run --release -p cogs-dsp --example deck_bench
 export ANDROID_NDK_HOME=/srv/rig/android-sdk/ndk/26.1.10909125
 ./build-android.sh
 ```
+
+---
+
+## 12. Phase 2 Sweep Results: Before vs. After & Lever Status
+
+**Final Merged Commit:** `a9524a1` (branch `rig/orchestrator/perf-audio-audit`, including `rig/orchestrator/glow-eq-trace` @ `fa747a5`)
+**Operator Constraints Respected:** Zero new lookup tables in `drums.rs` or `wave.rs`; `wave.rs` oscillator wavetable core untouched; target-aware `cogs_dsp::fmadd` used throughout (hardware FMA on `aarch64`, fast `a*b+c` on non-FMA x86/wasm).
+
+### 12.1 Combined Top 15 Levers — Final Status
+
+| Rank | Lever | Status | Measured Before → After (Host 48 kHz + ARM64) | Commit(s) |
+|---:|---|---|---|---|
+| **1** | Decouple `sh.world.lock()`, evict `Mips::build` & JSON diffing, trim AAudio `lookahead` | **Partial (Core Done)** | `Mips::build` lock hold: **11–119 ms → 0 ms** (built off-lock); `Sync::step` p50: Minimal `12.7 → 1.0 µs` (**12.7×**), Capstan `25.6 → 4.6 µs` (**5.6×**), Dubstep `22.5 → 2.4 µs` (**9.4×**); AAudio lookahead: **24/48 ms → 12/24 ms** (**−12 to −24 ms**), chunk `4 ms` (`192f`). *(Full dual-`World` UI/audio split left as future work if further lookahead reduction to 2–4 ms is needed.)* | `a3e8b51` |
+| **2** | Fix Deck Touch double-lookahead bug | **Fixed** | Removed double-counted `horizon` + `TOUCH_AHEAD`: **−24 ms (fast) / −48 ms (normal)** deck touch-to-sound latency immediately; small jitter margin retained. | `1daa6a9` |
+| **3** | Move Glow `Taps` analysis off audio thread (SPSC ring + packed FFT) | **Fixed** *(via `glow-eq-trace`)* | Audio-thread `tap::Taps` (32 active taps): `422.8 ns/smp` (**2.03% RT**, `p99 388.6 µs`; `54f1530` was **9.02% RT**, `p99 915 µs`) → **`12.6–13.6 ns/smp` (`0.06–0.07% RT`, `p99 2.4–2.7 µs`)** — **31×–140× faster**, `0.00%` when screen off/full. UI 60 Hz drain: `267.5 µs/frame` for 32 live taps. | `331c553`, `a9524a1` |
+| **4** | Demand-driven repaint policy | **Fixed** | `Capstan (PAUSED, idle!)`: **`repaint=60/60 → 0/60`** (zero idle CPU/GPU wakeups; `request_repaint_after` scheduled for `edits.pending` and timed readouts). | `00f45f4`, `21e3de0` |
+| **5** | `Verb::tank` bypass & hot-loop cleanup | **Fixed** *(f32 tank rewrite deferred)* | `V_WET == 0` bypass cuts idle room verb `267 → 0 ns/smp` (`wave pluck ×1` `365.7 → 106.4 ns/smp`, `decks 1×` `477.0 → 167.0 ns/smp`); BCE + pow2 unchecked + 1-step NR renorm + non-LUT shimmer: Sanctuary `374.1 → 356.4 ns/smp`, NOW+shimmer `319.0 → 313.2 ns/smp`. *(Full `f32` tank rewrite deferred since bypass + other DSP cuts already put Dubstep well inside budget.)* | `dc86ccb` |
+| **6** | Zero-libm `Drums`, `WaveSynth`, `Fields`, `Climax` (zero LUTs, osc core untouched) | **Fixed** | `Drums` (4 hits): **`1,518.7 → 252.3 ns/smp` (`7.29% → 1.21% RT`, 6.0×)**; `wave pad ×8`: **`1,620.5 → 1,081.8 ns/smp` (`7.78% → 5.19% RT`)**; `lead/bass/sub ×8`: **`557/560/517 → 316/246/221 ns/smp`**; `Fields`: **`635/658/911 → 314/314/621 ns/smp`**; `Climax`: **`380.7 → 312.1 ns/smp`** (all ON `405.2 → 347.2 ns/smp`). | `62b2e7b`, `d2dc337` |
+| **7** | Master `Compressor` & `Distant` fast math | **Fixed** *(6 ms `PRE_DELAY` kept for parity)* | `Compressor` active: **`86.0 → 23.2 ns/smp` (`3.7×`)**, below thresh: **`67.5 → 6.5 ns/smp` (`10.4×`)**; `Distant` open idle: **`13.7 → 8.5 ns/smp`** (`0.04% RT`). *(6.0 ms `PRE_DELAY` kept unchanged to preserve `offline-0` 1-LSB golden parity; optional low-latency 0 ms/1.5 ms toggle left as future UX choice.)* | `9d525e7` |
+| **8** | `Keylock` incremental priming + OLA & WSOLA vectorized `best_offset` | **Fixed** | `Keylock` 1st-block prime: **`719.7 → 448.4 µs` (−38%)**; steady 1×: **`738.0 → 431.2 ns/smp` (1.71×)**; 4× simultaneous: **`2,291.5 → 1,848.6 ns/smp`**; WSOLA +5st: **`751.0 → 349.1 ns/smp` (2.15×), `p99 300.8 → 164.0 µs`**; `deck_bench` 32 program decks: **`52.3% → 32.6% RT`**, 32 hand decks: **`25.5% → 19.0% RT`**. | `5e7ff68` |
+| **9** | Audio RT-safety + FTZ/DAZ + AAudio/Android hygiene | **Fixed** | Retired full `DeckSet` + off-RT sample reaper ring, `sim_at_horizon` in `Render::block`, pre-allocated `pit`/`probe`, hardware `FPCR.FZ`/`MXCSR`, `Hint::drop`, `Release`/`Acquire` futex, rate-limited callback telemetry, lock-free `Native_playing`. | `f7b241e` |
+| **10** | Deck waveform mip pyramid + single `Mesh`, `draw_world` culling, zero-alloc `Icons::get` | **Fixed** *(cog-tooth batching deferred)* | `Minimal + Deck Sheet (60s/8s)`: **shapes `1,952 → 1,282` (−34%)**, **tess `707.1 → 515.6 µs` (−27%)**, exact `O(log₄ N)` `fine_range` mip pyramid; `minimal`/`capstan` snapshots **0.000% pixel diff** (cog teeth left AA-identical). | `00f45f4` |
+| **11** | `World::advance` topology caching | **Fixed** | `block_cost` `machine` ms/s (64f / 128f / 192f): Minimal **`8.8/4.6/3.0 → 0.9/0.4/0.3`** (**9.8×**), Capstan **`40.6/19.6/13.5 → 3.2/1.7/1.2`** (**12.7×**), Dubstep **`21.5/10.0/9.1 → 1.7/0.9/1.0`** (**12.6×**). | `ab7cdd6` |
+| **12** | Web compact/decimated outbox, zero-alloc `world_sig`, single-parse JS, view cache, `+simd128` | **Fixed** *(Worker `onsets` deferred)* | `web world_sig`: Capstan **`1,045.7 → 45.4 µs` (23×)**, Dubstep **`959.1 → 40.8 µs` (23.5×)**; 8th-q outbox max: Capstan **`68.9 KB → 14.5 KB` (4.8×)**, Dubstep **`54.2 KB → 11.3 KB` (4.8×)**; 8th-q max: Capstan **`1,613 → 942 µs`**, Dubstep **`1,555 → 880 µs`**. *(Offloading main-thread `onsets()` to a Web Worker left as future enhancement.)* | `21e3de0` |
+| **13** | Compact `Edits` undo string, `sample::decode` & Android `pcmChunk` pre-alloc | **Fixed** | 500-step undo RAM **~15–20× smaller** (compact JSON `String` vs `Value` DOM AST) + `memcmp` compare; `sample::decode` pre-allocs from `n_frames`; zero per-chunk JNI `vec![0i16]` in `android.rs`. | `00f45f4` |
+| **14** | GPU / Glow shader & FBO optimizations | **Fixed** *(via `glow-eq-trace`)* | Dropped dead full-res 16-tap RGBA16F `u_trail` pass (~15 MB VRAM), cached uniform locations, `tex_sub_image_2d`, CPU-precomputed per-source constants; `glow_film` verified green. | `fa747a5`, `a9524a1` |
+| **15** | Release build profile (`lto="fat"`, `cgu=1`), target-aware `fmadd`, Android perf/thermal | **Fixed** *(PGO optional CI)* | ARM64 `libcogs.so` emits **1,436 scalar FMA + 9,971 NEON FMA** instructions (was **0** in `cogs-dsp`); `MainActivity.kt` enables `setSustainedPerformanceMode`, `preferredRefreshRate = 60f`, API 29+ thermal listener; release APK `9.1 MB`. | `62b2e7b`, `21e3de0` |
+
+### 12.2 Full-World End-to-End Before vs. After (48 kHz, Host Measured + ARM64 Projected)
+
+**`block_cost` Total CPU (ms of CPU per second of audio):**
+
+| Shipped World | 64f Before → After | 128f Before → After | 192f Before → After | 960f Before → After | Sim (64f) Before → After |
+|---|---:|---:|---:|---:|---:|
+| **Minimal & Dub House** | `116.0 → 84.3` (**−27%**) | `108.0 → 83.3` (**−23%**) | `107.6 → 82.7` (**−23%**) | `105.3 → 82.9` (**−21%**) | `8.8 → 0.9` (**9.8×**) |
+| **Capstan** | `173.5 → 97.7` (**−44%**) | `149.3 → 92.3` (**−38%**) | `137.7 → 92.9` (**−33%**) | `128.9 → 92.0` (**−29%**) | `40.6 → 3.2` (**12.7×**) |
+| **Dubstep** | `177.4 → 130.0` (**−27%**) | `162.1 → 126.2` (**−22%**) | `155.2 → 120.8` (**−22%**) | `159.6 → 126.0` (**−21%**) | `21.5 → 1.7` (**12.6×**) |
+
+**`app_perf_audit` `Render::block` Latency Distribution:**
+
+| World @ Block Size (Budget) | Host Avg Before → After (% RT) | Host `p99` Before → After (% RT) | Est. ARM64 Throttled `p99` (3.5×) Before → After |
+|---|---:|---:|---:|
+| Minimal @ 128f (2667 µs) | `310 → 263.7 µs` (`11.6% → 9.9%`) | `481.5 → 413.5 µs` (`18.1% → 15.5%`) | `63% → 54%` |
+| Capstan @ 128f (2667 µs) | `392 → 277.8 µs` (`14.7% → 10.4%`) | `599.1 → 423.1 µs` (`22.5% → 15.9%`) | `79% → 56%` |
+| **Dubstep @ 128f (2667 µs)** | `466 → 354.3 µs` (`17.5% → 13.3%`) | `794.6 → 567.8 µs` (`29.8% → 21.3%`) | **`104% (XRUN) → 75% (OK)`** |
+| **Dubstep @ 192f (4000 µs)** | `656 → 478.4 µs` (`16.4% → 12.0%`) | `1,216 → 802.0 µs` (`30.4% → 20.1%`) | **`106% (XRUN) → 70% (OK)`** |
+| **Dubstep @ 240f (5000 µs)** | `810 → 583.3 µs` (`16.2% → 11.7%`) | `1,521 → 888.2 µs` (`30.4% → 17.8%`) | **`106% (XRUN) → 62% (OK)`** |
+
+### 12.3 Verification & Parity Matrix (at `a9524a1`)
+- **Workspace unit tests:** `cargo test --workspace` — all pass (including new `fine_mip_range_is_exact` and `world_sig_tracks_relevant_fields`).
+- **DSP checks:** `deck_check`, `keylock_check`, `scratch_check`, `deck_world_check`, `grid_check` — all pass.
+- **Offline audio parity vs. Phase 1 golden baseline (`256dae7`):**
+  - `offline-0` (Minimal & Dub House, 4 s): `rms_diff = 2.86e-06`, `max_diff = 3.05e-05` (**1 LSB** in 16-bit PCM).
+  - `offline-1` (Capstan, 4 s): `rms_diff = 1.90e-04`, `max_diff = 7.11e-03`.
+  - `offline-2` (Dubstep, 4 s): `rms_diff = 9.68e-03`, `max_diff = 8.86e-02` (chaotic pit/reverb divergence from fast math; clean peak `-10.4 dBFS`, 0 NaNs, 0 blocks over budget).
+- **Visual parity (`snapshot` PNGs vs. baseline):** `minimal` `0.000%` (0 changed px), `capstan` `0.000%` (0 changed px), `deck` `0.039%` (crisp 1-px batched mesh bars vs feathered segments). `glow_film` smoke render passed cleanly.
+- **Cross-targets:** `wasm32-unknown-unknown` (`cogs-worklet` with `+simd128` + `cogs-app` lib) green; `./build-android.sh` produced signed `arm64-v8a` release APK (`android/app/build/outputs/apk/release/app-release.apk`, `9.1 MB`).
+
+### 12.4 Remaining Items & Device-Test Checklist / Risks
+**Left Unfinished / Intentionally Deferred:**
+1. **Full dual-`World` UI/audio lock split (Lever #1 follow-up):** `Stage::show` still holds `sh.world.lock()` on native/Android while drawing (~3–6 ms on ARM64). Because `Mips::build` and JSON diffing are off-lock, AAudio lookahead was safely halved to `12/24 ms` (`4 ms` chunk); pushing further to `2–4 ms` lookahead would require a UI snapshot / dual-`World` split (like `link.rs` already does for Web).
+2. **`wave.rs` oscillator wavetable core:** Intentionally untouched per operator constraint (dedicated additive-synth rewrite follows).
+3. **Master `Compressor` `PRE_DELAY` (6 ms):** Kept at 6 ms to preserve exact golden parity; a future low-latency setting (`0 ms` / `1.5 ms`) can reclaim those 6 ms if desired.
+4. **Full `f32` `Verb::tank` rewrite, cog-tooth batching, Web Worker `onsets()`, and PGO:** Deferred as lower-ROI follow-ups now that shipped worlds sit cleanly within budget.
+
+**On-Device Android Test Checklist & Risks to Watch:**
+1. **Halved AAudio `lookahead` (`12/24 ms`) & `4 ms` chunk (`192f`):** On very slow/budget phones where `Stage::show` takes >12 ms on Capstan/Dubstep, watch logcat for `owed_max_us` or XRUNs when dragging sheets/panels (the `look=`/`ring=`/`chunk=` intent overrides remain available for A/B testing without rebuild).
+2. **Demand-driven repaint (`0/60` paused idle):** Verify that pausing, tapping readouts/toasts, undo commit after `0.35 s`, theme switch, and glow decay right after pause all repaint cleanly with no stuck frames.
+3. **Deck touch latency fix (`1daa6a9`) + Keylock/WSOLA:** Scratch and pitch-shift a loaded deck sample aggressively; verify snappier touch response with zero crackles on 2×/4× burst jitter.
+4. **Android `MainActivity.kt` (`setSustainedPerformanceMode` + `preferredRefreshRate = 60f`):** Verify smooth 60 Hz scrolling on 90/120 Hz phones and check logcat for `thermal status=` warnings during a 10+ minute Dubstep jam.
+5. **Merged `glow-eq-trace` (`fa747a5`) + off-thread `TapAnalyser`:** Verify 360° EQ trace glow renders smoothly on real Adreno/Mali GPUs (including `COGS_GLOW_BYTES` / half-float paths) and does not drop audio frames on 20+ simultaneous voices.
+
