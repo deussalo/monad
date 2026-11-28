@@ -308,6 +308,7 @@ pub fn get(w: &World, k: &Key) -> Val {
             "master" => w.s.master,
             "bpm" => w.s.bpm,
             "beats" => w.s.beats,
+            "grid" => if w.grid_on() { 1.0 } else { 0.0 },
             _ => w.s.ratios,
         }),
     }
@@ -1003,6 +1004,16 @@ impl Stage {
             let cur = get(w, key);
             let at = opts.iter().position(|o| *o == cur).unwrap_or(0);
             let nv = opts[(at + 1) % opts.len()].clone();
+            if *key == Key::S("grid") {
+                self.set_grid(w, nv.n() != 0.0, w.grid_base());
+                self.buzz(4);
+                return;
+            }
+            if *key == Key::S("ratios") {
+                self.set_ratios(w, nv.n() != 0.0);
+                self.buzz(4);
+                return;
+            }
             if set(w, key, nv) {
                 w.solve();
             }
@@ -1209,6 +1220,7 @@ fn room_sectors() -> Vec<Sector> {
         Sector::choice("freeze", "reverb freeze", sp("freeze"), nums(&[0.0, 1.0]), Fmt::OnOff),
         Sector::num("level", "master", Key::S("master"), 0.0, 1.5, 0.01),
         Sector::choice("quant", "ratio snap", Key::S("ratios"), nums(&[0.0, 1.0]), Fmt::OnOff),
+        Sector::choice("lock", "global snap", Key::S("grid"), nums(&[0.0, 1.0]), Fmt::OnOff),
         Sector::num("tempo", "tempo bpm", Key::S("bpm"), 0.0, 300.0, 1.0),
         Sector::num("beats", "beats/bar", Key::S("beats"), 1.0, 16.0, 1.0),
         Sector::choice("hard", "line amp", cl("on"), nums(&[0.0, 1.0]), Fmt::OnOff),
@@ -1256,6 +1268,7 @@ fn icon_path(k: &str) -> &'static str {
         "odds" => "M12 3a9 9 0 1 0 .01 0M12 3v9h9",
         "string" => "M3 19L21 5M3 19h.01M21 5h.01",
         "quant" => "M4 20V14M9 20V9M14 20V12M19 20V4",
+        "lock" => "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5z",
         "seal" => "M12 3a9 9 0 1 0 .01 0M12 7l1.5 3.2 3.5.4-2.6 2.4.7 3.5-3.1-1.8-3.1 1.8.7-3.5L7 10.6l3.5-.4z",
         "semi" => "M4 14h16M4 10h16M9 5v14M15 5v14",
         "partials" => "M3 20V8M7 20V5M11 20V9M15 20V11M19 20V13M23 20v-5",
