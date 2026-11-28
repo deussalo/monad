@@ -40,6 +40,7 @@ pub struct CompiledPatch {
     warp_mode: [u8; WAVE_OSCS],
     warp_mode2: [u8; WAVE_OSCS],
     ftype: [u8; WAVE_OSCS],
+    fenv_needed: [bool; WAVE_OSCS],
     lfo_shape: [u8; WAVE_LFOS],
     lfo_retrig: [bool; WAVE_LFOS],
     lfo_sync: [f64; WAVE_LFOS],
@@ -90,6 +91,7 @@ impl CompiledPatch {
             if !modded.contains(&m.dst) { modded.push(m.dst); }
         }
         let any_fx = p.fx_on.iter().any(|&x| x);
+        let fenv_needed = std::array::from_fn(|i| p.osc[i].filter != 0 && (val[i * OSC_N + O_FAMT] != 0. || modded.contains(&((i * OSC_N + O_FAMT) as u16))));
         let tabs = std::array::from_fn(|i| {
             let o = &p.osc[i];
             if o.table == 1 {
@@ -102,6 +104,7 @@ impl CompiledPatch {
             harm: std::array::from_fn(|i| if p.osc[i].table == 1 { p.osc[i].harm } else { [f64::NAN; WAVE_HARMS] }),
             on: std::array::from_fn(|i| p.osc[i].on), warp_mode: std::array::from_fn(|i| p.osc[i].warp_mode),
             warp_mode2: std::array::from_fn(|i| p.osc[i].warp2_mode), ftype: std::array::from_fn(|i| p.osc[i].filter),
+            fenv_needed,
             lfo_shape: std::array::from_fn(|i| p.lfo[i].shape), lfo_retrig: std::array::from_fn(|i| p.lfo[i].retrig),
             lfo_sync: std::array::from_fn(|i| LFO_SYNCS[p.lfo[i].sync as usize].1),
             mode: p.voice_mode, always: p.glide_always, glide_scale: p.glide_scale, amp_on: p.amp_on, fx_on: p.fx_on, fx_order: p.fx_order,
@@ -151,9 +154,9 @@ pub(crate) fn motion_at(p: &MotionProg, frame: f64, fs: f64) -> f64 {
 #[derive(Clone, Copy, Default)]
 struct Env { st: u8, lv: f64 }
 #[derive(Clone, Copy)]
-struct EnvCoefs { a: f64, d: f64, r: f64, c0: f64, c1: f64, c2: f64, d_sl: f64, r_sl: f64 }
+struct EnvCoefs { a: f64, d: f64, r: f64, c0: f64, a_sl: f64, c1: f64, c2: f64, d_sl: f64, r_sl: f64 }
 impl Default for EnvCoefs {
-    fn default() -> Self { EnvCoefs { a: -1., d: -1., r: -1., c0: 0., c1: 0., c2: 0., d_sl: 0., r_sl: 0. } }
+    fn default() -> Self { EnvCoefs { a: -1., d: -1., r: -1., c0: 0., a_sl: 0., c1: 0., c2: 0., d_sl: 0., r_sl: 0. } }
 }
 #[derive(Clone, Copy)]
 struct OscState {
@@ -271,29 +274,52 @@ fn wrap_pos1(x: f64) -> f64 { if x >= 1. { x - (x as u64) as f64 } else { x } }
 #[inline(always)]
 fn floor_i64(x: f64) -> i64 { let i = x as i64; if x < i as f64 { i - 1 } else { i } }
 
-/* envelopes: linear attack, exponential decay and release, each reaching ~1% in its time */
-#[inline]
-fn env_coefs(c: &mut EnvCoefs, a: f64, d: f64, r: f64, fs: f64) {
-    if c.a == a && c.d == d && c.r == r { return; }
-    c.a = a; c.d = d; c.r = r;
-    c.c0 = 1. / (a.max(0.0005) * fs);
-    c.c1 = crate::fast_exp(-4.6 / (d.max(0.001) * fs));
-    c.c2 = crate::fast_exp(-4.6 / (r.max(0.001) * fs));
-    c.d_sl = c.c1.powi(WSLICE as i32);
-    c.r_sl = c.c2.powi(WSLICE as i32);
+/* envelopes: linear attack, exponential decay and release, each reaching ~1% in its time.
+ * Per-stage coefficients are cached independently and recomputed only when the active stage's time changes. */
+#[inline(always)]
+fn pow32(x: f64) -> f64 {
+    let x = x * x; let x = x * x; let x = x * x; let x = x * x; x * x
 }
-/// An envelope stepped a whole slice at once, in closed form.
+#[cold]
+#[inline(never)]
+fn env_recalc_a(c: &mut EnvCoefs, a: f64, fs: f64) {
+    c.a = a;
+    c.c0 = 1. / (a.max(0.0005) * fs);
+    c.a_sl = c.c0 * WSLICE as f64;
+}
+#[cold]
+#[inline(never)]
+fn env_recalc_d(c: &mut EnvCoefs, d: f64, fs: f64) {
+    c.d = d;
+    c.c1 = crate::fast_exp(-4.6 / (d.max(0.001) * fs));
+    c.d_sl = pow32(c.c1);
+}
+#[cold]
+#[inline(never)]
+fn env_recalc_r(c: &mut EnvCoefs, r: f64, fs: f64) {
+    c.r = r;
+    c.c2 = crate::fast_exp(-4.6 / (r.max(0.001) * fs));
+    c.r_sl = pow32(c.c2);
+}
+/// An envelope stepped a whole slice at once using cached per-stage coefficients.
 #[inline]
-fn env_skip(e: &mut Env, c: &EnvCoefs, s: f64, n: usize) -> f64 {
+fn env_step(e: &mut Env, c: &mut EnvCoefs, a: f64, d: f64, s: f64, r: f64, n: usize, fs: f64) -> f64 {
     match e.st {
-        1 => { e.lv += c.c0 * n as f64; if e.lv >= 1. { e.lv = 1.; e.st = 2; } }
+        0 => return 0.,
+        1 => {
+            if c.a != a { env_recalc_a(c, a, fs); }
+            e.lv += if n == WSLICE { c.a_sl } else { c.c0 * n as f64 };
+            if e.lv >= 1. { e.lv = 1.; e.st = 2; }
+        }
         2 => {
+            if c.d != d { env_recalc_d(c, d, fs); }
             let k = if n == WSLICE { c.d_sl } else { c.c1.powi(n as i32) };
             e.lv = crate::fmadd(e.lv - s, k, s);
             if (e.lv - s).abs() < 1e-5 { e.lv = s; e.st = if s > 0. { 3 } else { 0 }; }
         }
-        3 => e.lv = s,
+        3 => { e.lv = s; }
         4 => {
+            if c.r != r { env_recalc_r(c, r, fs); }
             let k = if n == WSLICE { c.r_sl } else { c.c2.powi(n as i32) };
             e.lv *= k;
             if e.lv < 1e-5 { e.lv = 0.; e.st = 0; }
@@ -655,24 +681,21 @@ impl WaveSynth {
         for i in 1..WAVE_ENVS {
             if (used_src & (1u32 << (SRC_ENV0 + i))) == 0 || v.envs[i].st == 0 { continue; }
             let e = P_ENV0 + 4 * i;
-            env_coefs(&mut v.ecs[i], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let su = v.vals[e + 2]; let c = v.ecs[i];
-            env_skip(&mut v.envs[i], &c, su, n);
+            env_step(&mut v.envs[i], &mut v.ecs[i], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
         }
         let has_sub_nz = sub_l > 0. || nz_l > 0.;
         if has_sub_nz {
             let e = P_ENV0;
-            env_coefs(&mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let s1 = v.vals[P_ENV0 + 2]; let c0 = v.ecs[0];
             let (mut sp, mut nz) = (v.sub_ph, v.nz);
             let sinc = if sub_l > 0. { hz(midi + 12. * v.vals[P_SUBOCT]) * inv_fs } else { 0. };
             let ca = if nz_l > 0. { 1. - crate::fast_exp(-TAU * (0.45 * fs).min(200. * crate::fast_exp2(v.vals[P_COLOR] * 7.)) * inv_fs) } else { 0. };
-            let q0 = v.envs[0].lv; let q1 = env_skip(&mut v.envs[0], &c0, s1, n);
-            let (q0, dq) = if cp.amp_on { (1., 0.) } else { (q0, (q1 - q0) * inv_n) };
+            let q0 = v.envs[0].lv;
+            let q1 = env_step(&mut v.envs[0], &mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
+            let (mut ev, dq) = if cp.amp_on { (1., 0.) } else { (q0, (q1 - q0) * inv_n) };
             let rng = &mut self.rng;
             let nz_g = nz_l * 1.6;
             for k in 0..n {
-                let ev = crate::fmadd(dq, (k + 1) as f64, q0);
+                ev += dq;
                 let mut y = 0.;
                 if sub_l > 0. { y = crate::fmadd(crate::fast_sin_turns(sp), sub_l, y); sp += sinc; if sp >= 1. { sp -= 1.; } }
                 if nz_l > 0. { nz = crate::fmadd(rng.next() * 2. - 1. - nz, ca, nz); y = crate::fmadd(nz, nz_g, y); }
@@ -683,16 +706,20 @@ impl WaveSynth {
             if v.envs[0].st != 0 { alive = true; }
         } else if (used_src & (1u32 << SRC_ENV0)) != 0 && v.envs[0].st != 0 {
             let e = P_ENV0;
-            env_coefs(&mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 3], fs);
-            let s1 = v.vals[P_ENV0 + 2]; let c0 = v.ecs[0];
-            env_skip(&mut v.envs[0], &c0, s1, n);
+            env_step(&mut v.envs[0], &mut v.ecs[0], v.vals[e], v.vals[e + 1], v.vals[e + 2], v.vals[e + 3], n, fs);
         }
         if cp.amp_on {
-            let (a, d, su, r) = (v.vals[P_AMP0], v.vals[P_AMP0 + 1], v.vals[P_AMP0 + 2], v.vals[P_AMP0 + 3]);
-            env_coefs(&mut v.aec, a, d, r, fs);
-            let c = v.aec;
-            let q0 = v.aenv.lv; let q1 = env_skip(&mut v.aenv, &c, su, n); let dq = (q1 - q0) * inv_n;
-            for k in 0..n { let e = crate::fmadd(dq, (k + 1) as f64, q0); self.sc.mix_l[k] *= e; self.sc.mix_r[k] *= e; }
+            let q0 = v.aenv.lv;
+            let q1 = env_step(&mut v.aenv, &mut v.aec, v.vals[P_AMP0], v.vals[P_AMP0 + 1], v.vals[P_AMP0 + 2], v.vals[P_AMP0 + 3], n, fs);
+            if q0 == q1 {
+                if q0 != 1. {
+                    for k in 0..n { self.sc.mix_l[k] *= q0; self.sc.mix_r[k] *= q0; }
+                }
+            } else {
+                let dq = (q1 - q0) * inv_n;
+                let mut e = q0;
+                for k in 0..n { e += dq; self.sc.mix_l[k] *= e; self.sc.mix_r[k] *= e; }
+            }
             alive = v.aenv.st != 0;
         }
         // the voice's level, the room's distance darkening and its place in the stereo field
@@ -802,18 +829,17 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     let b = i * OSC_N;
     let vals = &v.vals;
     let level = vals[b + O_LEVEL];
-    env_coefs(&mut o.ec, vals[b + O_A], vals[b + O_D], vals[b + O_R], fs);
-    let sus = vals[b + O_S];
+    let (ea, ed, sus, er) = (vals[b + O_A], vals[b + O_D], vals[b + O_S], vals[b + O_R]);
     let mut ft = cp.ftype[i];
-    let fenv = o.fenv.lv;
-    if ft != 0 && o.fenv.st != 0 {
-        env_coefs(&mut o.fc, vals[b + O_FA], vals[b + O_FD], vals[b + O_FR], fs);
-        let fc = o.fc;
-        env_skip(&mut o.fenv, &fc, vals[b + O_FS], n);
-    }
-    let ec = o.ec;
+    let fenv = if cp.fenv_needed[i] {
+        let lv = o.fenv.lv;
+        if o.fenv.st != 0 {
+            env_step(&mut o.fenv, &mut o.fc, vals[b + O_FA], vals[b + O_FD], vals[b + O_FS], vals[b + O_FR], n, fs);
+        }
+        lv
+    } else { 0. };
     // a silent oscillator (level at 0, as B and C start) costs only its envelope
-    if level < 1e-4 { env_skip(&mut o.env, &ec, sus, n); return true; }
+    if level < 1e-4 { env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs); return true; }
     let inv_fs = 1. / fs;
     let f = hz(midi + 12. * vals[b + O_OCT] + vals[b + O_SEMI] + vals[b + O_FINE] * 0.01);
     // unison under a budget: past WSTREAMS table reads per sample across all voices, every oscillator's unison thins
@@ -907,17 +933,37 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     }
     // amp envelope, drive and filter per sample, in place, then into the voice's mix; the amp envelope is stepped per
     // slice in closed form and ramped linearly across it
-    let e0 = o.env.lv; let e1 = env_skip(&mut o.env, &ec, sus, n); let de = (e1 - e0) / n as f64;
+    let e0 = o.env.lv;
+    let e1 = env_step(&mut o.env, &mut o.ec, ea, ed, sus, er, n, fs);
+    let de = (e1 - e0) / n as f64;
     if !has_drive && ft == 0 {
-        if mono {
+        if de == 0. {
+            if mono {
+                let (gl, gr) = (mgl * e0, mgr * e0);
+                for s in 0..n {
+                    sc.mix_l[s] = crate::fmadd(sc.ol[s], gl, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd(sc.ol[s], gr, sc.mix_r[s]);
+                }
+            } else if e0 == 1. {
+                for s in 0..n { sc.mix_l[s] += sc.ol[s]; sc.mix_r[s] += sc.or[s]; }
+            } else {
+                for s in 0..n {
+                    sc.mix_l[s] = crate::fmadd(sc.ol[s], e0, sc.mix_l[s]);
+                    sc.mix_r[s] = crate::fmadd(sc.or[s], e0, sc.mix_r[s]);
+                }
+            }
+        } else if mono {
+            let mut e = e0;
             for s in 0..n {
-                let xe = sc.ol[s] * crate::fmadd(de, (s + 1) as f64, e0);
+                e += de;
+                let xe = sc.ol[s] * e;
                 sc.mix_l[s] = crate::fmadd(xe, mgl, sc.mix_l[s]);
                 sc.mix_r[s] = crate::fmadd(xe, mgr, sc.mix_r[s]);
             }
         } else {
+            let mut e = e0;
             for s in 0..n {
-                let e = crate::fmadd(de, (s + 1) as f64, e0);
+                e += de;
                 sc.mix_l[s] = crate::fmadd(sc.ol[s], e, sc.mix_l[s]);
                 sc.mix_r[s] = crate::fmadd(sc.or[s], e, sc.mix_r[s]);
             }
@@ -927,8 +973,9 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
     let chans = if mono { 1 } else { 2 };
     let z = &mut o.z;
     let (ol, or) = (&mut sc.ol, &mut sc.or);
+    let mut e = e0;
     for s in 0..n {
-        let e = crate::fmadd(de, (s + 1) as f64, e0);
+        e += de;
         for c in 0..chans {
             let mut x = if c == 1 { or[s] } else { ol[s] };
             if has_drive { x = crate::fast_tanh(x * drive) * dn; }
