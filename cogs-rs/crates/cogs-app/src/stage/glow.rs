@@ -393,6 +393,7 @@ in vec2 v_uv;
 out vec4 o;
 uniform sampler2D u_src;
 uniform vec2 u_a, u_b;
+uniform vec2 u_wave_step;
 uniform int u_cubic;
 uniform float u_edge;
 vec4 w3(float v) {
@@ -414,13 +415,30 @@ vec4 cubic(vec2 uv) {
     float sx = s.x / (s.x + s.y), sy = s.z / (s.z + s.w);
     return mix(mix(e, d, sx), mix(b, a, sx), sy);
 }
+vec4 sample_faded(vec2 q, vec2 ts) {
+    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return vec4(0.0);
+    vec4 v = u_cubic != 0 ? cubic(q) : texture(u_src, q);
+    // faded out over the source's last u_edge pixels, so its edge is never a line (comp lights a sudden step)
+    vec2 e = min(q, 1.0 - q) * ts;
+    return v * smoothstep(0.0, max(u_edge, 1e-3), min(e.x, e.y));
+}
 void main() {
     vec2 q = v_uv * u_a + u_b;
-    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) { o = vec4(0.0); return; }
-    o = u_cubic != 0 ? cubic(q) : texture(u_src, q);
-    // faded out over the source's last u_edge pixels, so its edge is never a line (comp lights a sudden step)
-    vec2 e = min(q, 1.0 - q) * vec2(textureSize(u_src, 0));
-    o *= smoothstep(0.0, max(u_edge, 1e-3), min(e.x, e.y));
+    vec2 ts = vec2(textureSize(u_src, 0));
+    o = sample_faded(q, ts);
+    if (u_wave_step.x > 0.0) {
+        if (q.x < -u_wave_step.x || q.y < -u_wave_step.y || q.x > 1.0 + u_wave_step.x || q.y > 1.0 + u_wave_step.y) {
+            o.g = 0.0;
+        } else {
+            float hr = sample_faded(q + vec2(u_wave_step.x, 0.0), ts).r;
+            float hl = sample_faded(q - vec2(u_wave_step.x, 0.0), ts).r;
+            float hu = sample_faded(q + vec2(0.0, u_wave_step.y), ts).r;
+            float hd = sample_faded(q - vec2(0.0, u_wave_step.y), ts).r;
+            float lap = hr + hl + hu + hd - 4.0 * o.r;
+            float relief = max(dot(vec2(hr - hl, hu - hd) * 0.5, vec2(-0.7071, 0.7071)), 0.0) * 2.0;
+            o.g = max(o.r, 0.0) * 5.0 + max(-lap, 0.0) * 25.0 + relief;
+        }
+    }
 }
 "#;
 
@@ -570,6 +588,7 @@ struct CompLocs {
     u_trail: Option<glow::UniformLocation>,
     u_bands: Option<glow::UniformLocation>,
     u_trace: Option<glow::UniformLocation>,
+    u_tbox: Option<glow::UniformLocation>,
     u_n: Option<glow::UniformLocation>,
     u_src: Option<glow::UniformLocation>,
     u_cinfo: Option<glow::UniformLocation>,
@@ -588,7 +607,7 @@ impl CompLocs {
         let u = |n: &str| gl.get_uniform_location(p, n);
         CompLocs {
             common: CommonLocs::load(gl, p),
-            u_light: u("u_light"), u_trail: u("u_trail"), u_bands: u("u_bands"), u_trace: u("u_trace"),
+            u_light: u("u_light"), u_trail: u("u_trail"), u_bands: u("u_bands"), u_trace: u("u_trace"), u_tbox: u("u_tbox"),
             u_n: u("u_n"), u_src: u("u_src"), u_cinfo: u("u_cinfo"),
             u_exposure: u("u_exposure"), u_x: u("u_x"),
             u_low: u("u_low"), u_mid: u("u_mid"), u_high: u("u_high"),
@@ -602,13 +621,14 @@ struct MapLocs {
     u_src: Option<glow::UniformLocation>,
     u_a: Option<glow::UniformLocation>,
     u_b: Option<glow::UniformLocation>,
+    u_wave_step: Option<glow::UniformLocation>,
     u_cubic: Option<glow::UniformLocation>,
     u_edge: Option<glow::UniformLocation>,
 }
 impl MapLocs {
     unsafe fn load(gl: &glow::Context, p: glow::Program) -> Self {
         let u = |n: &str| gl.get_uniform_location(p, n);
-        MapLocs { u_src: u("u_src"), u_a: u("u_a"), u_b: u("u_b"), u_cubic: u("u_cubic"), u_edge: u("u_edge") }
+        MapLocs { u_src: u("u_src"), u_a: u("u_a"), u_b: u("u_b"), u_wave_step: u("u_wave_step"), u_cubic: u("u_cubic"), u_edge: u("u_edge") }
     }
 }
 
@@ -760,7 +780,7 @@ impl GlowGl {
     }
 
     /// Read `src` into `to` (w × h) through the map: `to`'s uv × a + b is `src`'s uv.
-    unsafe fn map_into(&self, gl: &glow::Context, src: glow::Texture, to: glow::Framebuffer, w: i32, h: i32, a: [f32; 2], b: [f32; 2], cubic: bool, edge: f32) {
+    unsafe fn map_into(&self, gl: &glow::Context, src: glow::Texture, to: glow::Framebuffer, w: i32, h: i32, a: [f32; 2], b: [f32; 2], wave_step: [f32; 2], cubic: bool, edge: f32) {
         let pm = self.map.unwrap();
         let ml = &self.map_l;
         gl.viewport(0, 0, w, h);
@@ -768,6 +788,7 @@ impl GlowGl {
         if ml.u_src.is_some() { gl.uniform_1_i32(ml.u_src.as_ref(), 0); }
         if ml.u_a.is_some() { gl.uniform_2_f32(ml.u_a.as_ref(), a[0], a[1]); }
         if ml.u_b.is_some() { gl.uniform_2_f32(ml.u_b.as_ref(), b[0], b[1]); }
+        if ml.u_wave_step.is_some() { gl.uniform_2_f32(ml.u_wave_step.as_ref(), wave_step[0], wave_step[1]); }
         if ml.u_cubic.is_some() { gl.uniform_1_i32(ml.u_cubic.as_ref(), cubic as i32); }
         if ml.u_edge.is_some() { gl.uniform_1_f32(ml.u_edge.as_ref(), edge); }
         gl.active_texture(glow::TEXTURE0);
@@ -816,7 +837,7 @@ impl GlowGl {
             if let (Some((x0, y1, d0, w0, h0)), false) = (self.geo, self.tg.is_empty()) {
                 let a = [((fw as f64 / dens) * d0 / w0 as f64) as f32, ((fh as f64 / dens) * d0 / h0 as f64) as f32];
                 let b = [((fd[0] - x0) * d0 / w0 as f64) as f32, ((y1 - fd[3]) * d0 / h0 as f64) as f32];
-                self.map_into(gl, self.tg[self.cur].tex, nt[0].fbo, fw, fh, a, b, false, 0.);
+                self.map_into(gl, self.tg[self.cur].tex, nt[0].fbo, fw, fh, a, b, [0.0, 0.0], false, 0.);
             }
             for t in self.tg.drain(..) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
             self.tg = nt;
@@ -868,6 +889,8 @@ impl GlowGl {
         let mut d_base_lut = [0f32; TRACE_N];
         let mut det_lut = [0f32; TRACE_N];
         let mut d_det_lut = [0f32; TRACE_N];
+        let mut tbox = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut comp_n = 0usize;
         for (i, s) in f.srcs.iter().take(n).enumerate() {
             let sz = s.r * k;
             su[4 * i] = (s.x - f.origin.x) * k;
@@ -1054,6 +1077,12 @@ impl GlowGl {
                     let r_max = rt_max + 12.0 * lw + 1.0;
                     cinfo[4 * i] = r_min * r_min;
                     cinfo[4 * i + 1] = r_max * r_max;
+                    let (cx, cy) = (su[4 * i], su[4 * i + 1]);
+                    tbox[0] = tbox[0].min(cx - r_max);
+                    tbox[1] = tbox[1].min(cy - r_max);
+                    tbox[2] = tbox[2].max(cx + r_max);
+                    tbox[3] = tbox[3].max(cy + r_max);
+                    comp_n = i + 1;
                 }
                 cinfo[4 * i + 2] = sp_t;
                 cinfo[4 * i + 3] = 0.0;
@@ -1071,11 +1100,11 @@ impl GlowGl {
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, BANDS as i32, n as i32, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex[..2 * BANDS * n])));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         }
-        if n > 0 && use_trace && p.x[6] > 1e-3 {
+        if comp_n > 0 && use_trace && p.x[6] > 1e-3 {
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, self.trace);
-            let bytes = std::slice::from_raw_parts(self.trace_buf.as_ptr() as *const u8, n * TRACE_N * 4 * 2);
-            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, TRACE_N as i32, n as i32, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(bytes)));
+            let bytes = std::slice::from_raw_parts(self.trace_buf.as_ptr() as *const u8, comp_n * TRACE_N * 4 * 2);
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, TRACE_N as i32, comp_n as i32, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(bytes)));
         }
         gl.active_texture(glow::TEXTURE0);
         gl.viewport(0, 0, fw, fh);
@@ -1140,17 +1169,45 @@ impl GlowGl {
         let a = [((w as f64 / k as f64) / sx * sy / fw as f64) as f32, ((h as f64 / k as f64) / sx * sy / fh as f64) as f32];
         let b = [(((f.origin.x - ox) as f64 / sx - fd[0]) * sy / fw as f64) as f32,
             ((fd[3] - ((f.origin.y as f64 + h as f64 / k as f64) - oy as f64) / sx) * sy / fh as f64) as f32];
-        self.map_into(gl, self.tg[3].tex, self.sc[0].fbo, w, h, a, b, true, 24.);
+        let precomp_wave = self.comp_l.u_tbox.is_some();
+        let wave_step = if precomp_wave { [a[0] / w.max(1) as f32, a[1] / h.max(1) as f32] } else { [0.0, 0.0] };
+        self.map_into(gl, self.tg[3].tex, self.sc[0].fbo, w, h, a, b, wave_step, true, 24.);
         if need_trail && self.sc.len() > 1 {
-            self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, true, 24.);
+            self.map_into(gl, self.tg[self.cur].tex, self.sc[1].fbo, w, h, a, b, [0.0, 0.0], true, 24.);
         }
 
         // onto the stage, added to its ground
+        let clip = info.clip_rect_in_pixels();
+        // Tight scissor rect covering the union of the active world field and active traces: skips empty background px.
+        let (sc_x0, sc_y0, sc_w, sc_h) = if precomp_wave && a[0] > 1e-6 && a[1] > 1e-6 {
+            let mut u0 = (-b[0] / a[0]) - 2.0 / w.max(1) as f32;
+            let mut u1 = ((1.0 - b[0]) / a[0]) + 2.0 / w.max(1) as f32;
+            let mut v0 = (-b[1] / a[1]) - 2.0 / h.max(1) as f32;
+            let mut v1 = ((1.0 - b[1]) / a[1]) + 2.0 / h.max(1) as f32;
+            if comp_n > 0 {
+                let (iw, ih) = (1.0 / w.max(1) as f32, 1.0 / h.max(1) as f32);
+                u0 = u0.min(tbox[0] * iw);
+                v0 = v0.min(tbox[1] * ih);
+                u1 = u1.max(tbox[2] * iw);
+                v1 = v1.max(tbox[3] * ih);
+            }
+            let x0 = (vp.left_px + (u0 * vp.width_px as f32).floor() as i32 - 2).max(clip.left_px);
+            let y0 = (vp.from_bottom_px + (v0 * vp.height_px as f32).floor() as i32 - 2).max(clip.from_bottom_px);
+            let x1 = (vp.left_px + (u1 * vp.width_px as f32).ceil() as i32 + 2).min(clip.left_px + clip.width_px);
+            let y1 = (vp.from_bottom_px + (v1 * vp.height_px as f32).ceil() as i32 + 2).min(clip.from_bottom_px + clip.height_px);
+            (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        } else {
+            (clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px)
+        };
+        if sc_w == 0 || sc_h == 0 {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen_fbo);
+            gl.bind_vertex_array(None);
+            return;
+        }
         gl.bind_framebuffer(glow::FRAMEBUFFER, screen_fbo);
         gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
-        let clip = info.clip_rect_in_pixels();
         gl.enable(glow::SCISSOR_TEST);
-        gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+        gl.scissor(sc_x0, sc_y0, sc_w, sc_h);
         gl.enable(glow::BLEND);
         gl.blend_equation(glow::FUNC_ADD);
         gl.blend_func_separate(glow::ONE, glow::ONE, glow::ZERO, glow::ONE);
@@ -1167,7 +1224,11 @@ impl GlowGl {
         // the sources, their bands/trace LUT and the palette too, so comp can draw sharp things fresh at full resolution
         if cl.u_bands.is_some() { gl.uniform_1_i32(cl.u_bands.as_ref(), 2); }
         if cl.u_trace.is_some() { gl.uniform_1_i32(cl.u_trace.as_ref(), 3); }
-        if cl.u_n.is_some() { gl.uniform_1_i32(cl.u_n.as_ref(), n as i32); }
+        if cl.u_tbox.is_some() {
+            let tb = if comp_n > 0 { tbox } else { [1.0, 1.0, 0.0, 0.0] };
+            gl.uniform_4_f32(cl.u_tbox.as_ref(), tb[0], tb[1], tb[2], tb[3]);
+        }
+        if cl.u_n.is_some() { gl.uniform_1_i32(cl.u_n.as_ref(), if use_trace { comp_n } else { n } as i32); }
         if cl.u_src.is_some() { gl.uniform_4_f32_slice(cl.u_src.as_ref(), &su); }
         if cl.u_cinfo.is_some() { gl.uniform_4_f32_slice(cl.u_cinfo.as_ref(), &cinfo); }
         if cl.u_low.is_some() { gl.uniform_3_f32_slice(cl.u_low.as_ref(), &p.low); }
