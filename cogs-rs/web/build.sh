@@ -36,12 +36,10 @@ v = h.hexdigest()[:8]
 idx = d / "index.html"
 txt = idx.read_text()
 txt = txt.replace(
-    '<script src="cogs.js"></script>
-<script src="cogs-web.js"></script>',
-    f'<script>window.COGS_VER="{v}";</script>
-<script src="cogs.js?v={v}"></script>
-<script src="cogs-web.js?v={v}"></script>',
+    '<script src="cogs.js"></script>\n<script src="cogs-web.js"></script>',
+    f'<script>window.COGS_VER="{v}";</script>\n<script src="cogs.js?v={v}"></script>\n<script src="cogs-web.js?v={v}"></script>',
 )
+assert f'COGS_VER="{v}"' in txt, "index.html script tags not found to cache-bust"
 idx.write_text(txt)
 print("stamped cache-bust version:", v)
 PYEOF

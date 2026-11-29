@@ -82,7 +82,10 @@
       if (this.starting) return this.starting;
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) { this.err = 'Web Audio is not available in this browser'; return; }
-      const c = this.ctx = new AC({ latencyHint: 'balanced' });
+      // ?lat=interactive|balanced|playback|<seconds> overrides the latency hint, for trying it on a device
+      const lq = new URLSearchParams(location.search).get('lat');
+      const lat = lq && (/^(interactive|balanced|playback)$/.test(lq) ? lq : (+lq > 0 ? +lq : null));
+      const c = this.ctx = new AC({ latencyHint: lat || 'balanced' });
       // Unlock audio synchronously while the user gesture is active (required on Safari / iOS).
       c.resume().catch(() => {});
       return this.starting = (async () => {
@@ -263,6 +266,32 @@
     const cv = document.getElementById('cogs');
     if (cv) cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
   } catch (e) {}
+  // ?hud: a corner readout of the real frame rate (rAF intervals over the last second), the worst frame, frames
+  // slower than 1.5x the display's own interval, and the sound's latency, for checking 120 Hz on a device
+  if (/[?&]hud\b/.test(location.search)) {
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;left:4px;bottom:4px;z-index:9;padding:2px 6px;font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.6);pointer-events:none;white-space:pre';
+    document.body.appendChild(el);
+    const iv = []; let last = 0, shown = 0;
+    const tick = now => {
+      if (last) iv.push(now - last);
+      last = now;
+      if (now - shown > 500 && iv.length >= 2) {
+        shown = now;
+        while (iv.length > 240) iv.shift();
+        let sum = 0, span = 0, n = 0;
+        for (let i = iv.length - 1; i >= 0 && span < 1000; i--) { span += iv[i]; n++; }
+        const s = iv.slice(-n).sort((a, b) => a - b), med = s[s.length >> 1], worst = s[s.length - 1];
+        for (const x of s) sum += x;
+        const slow = s.filter(x => x > med * 1.5).length, c = cogs.ctx;
+        const ps = c && c.playbackStats, und = ps && ps.underrunEvents != null ? ` · underruns ${ps.underrunEvents}` : '';
+        el.textContent = `${(1000 * n / sum).toFixed(0)} fps · worst ${worst.toFixed(1)} ms · slow ${slow}/${n}` +
+          (c ? `\naudio ${(((c.outputLatency || 0) + (c.baseLatency || 0)) * 1000).toFixed(0)} ms (base ${((c.baseLatency || 0) * 1000).toFixed(1)}) · ${c.state}${und}` : '\naudio: tap to start');
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
   (async () => {
     await wasm_bindgen(inline ? { module_or_path: b64(inline['cogs_bg.wasm']) } : { module_or_path: asset('cogs_bg.wasm') });
     wasm_bindgen.start('cogs');
