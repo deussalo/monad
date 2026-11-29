@@ -28,9 +28,9 @@ impl ClimaxParams {
     }
 }
 
-/// RBJ biquads, transposed direct form II; state per channel.
+/// RBJ biquads, transposed direct form II; SoA stereo state (lane 0 = L, lane 1 = R).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z: [f64; 4] }
+pub(crate) struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z0: [f64; 2], z1: [f64; 2] }
 #[derive(Clone, Copy)]
 pub(crate) enum Bq { Lp, Hp, Ls, Hs }
 impl Biquad {
@@ -56,20 +56,45 @@ impl Biquad {
         }
         self.b0 = b0 / a0; self.b1 = b1 / a0; self.b2 = b2 / a0; self.a1 = a1 / a0; self.a2 = a2 / a0;
     }
+    #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
     #[inline(always)]
     pub fn run(&mut self, x: f64, ch: usize) -> f64 {
-        let i = ch * 2;
-        let y = crate::fmadd(self.b0, x, self.z[i]);
-        self.z[i] = crate::fmadd(self.b1, x, crate::fmadd(-self.a1, y, self.z[i + 1]));
-        self.z[i + 1] = crate::fmadd(self.b2, x, -self.a2 * y);
+        let y = crate::fmadd(self.b0, x, self.z0[ch]);
+        self.z0[ch] = crate::fmadd(self.b1, x, crate::fmadd(-self.a1, y, self.z1[ch]));
+        self.z1[ch] = crate::fmadd(self.b2, x, -self.a2 * y);
         y
     }
+    #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
     #[inline(always)]
     pub fn run_zero(&mut self, ch: usize) -> f64 {
-        let i = ch * 2;
-        let y = self.z[i];
-        self.z[i] = crate::fmadd(-self.a1, y, self.z[i + 1]);
-        self.z[i + 1] = -self.a2 * y;
+        let y = self.z0[ch];
+        self.z0[ch] = crate::fmadd(-self.a1, y, self.z1[ch]);
+        self.z1[ch] = -self.a2 * y;
+        y
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    unsafe fn run2(&mut self, x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+        use core::arch::wasm32::*;
+        let z0 = v128_load(self.z0.as_ptr() as *const v128);
+        let z1 = v128_load(self.z1.as_ptr() as *const v128);
+        let y = f64x2_add(f64x2_mul(f64x2_splat(self.b0), x), z0);
+        let nz0 = f64x2_add(f64x2_mul(f64x2_splat(self.b1), x), f64x2_sub(z1, f64x2_mul(f64x2_splat(self.a1), y)));
+        let nz1 = f64x2_sub(f64x2_mul(f64x2_splat(self.b2), x), f64x2_mul(f64x2_splat(self.a2), y));
+        v128_store(self.z0.as_mut_ptr() as *mut v128, nz0);
+        v128_store(self.z1.as_mut_ptr() as *mut v128, nz1);
+        y
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    unsafe fn run_zero2(&mut self) -> core::arch::wasm32::v128 {
+        use core::arch::wasm32::*;
+        let y = v128_load(self.z0.as_ptr() as *const v128);
+        let z1 = v128_load(self.z1.as_ptr() as *const v128);
+        let nz0 = f64x2_sub(z1, f64x2_mul(f64x2_splat(self.a1), y));
+        let nz1 = f64x2_mul(f64x2_splat(-self.a2), y);
+        v128_store(self.z0.as_mut_ptr() as *mut v128, nz0);
+        v128_store(self.z1.as_mut_ptr() as *mut v128, nz1);
         y
     }
 }
@@ -77,12 +102,23 @@ const SHELF: f64 = 1.;
 const INV_1_4: f64 = 1.0 / 1.4;
 const INV_1_8: f64 = 1.0 / 1.8;
 /// tanh, as a rational: within 2% and a fraction of the cost, flat at ±1 past 3.
+/// Note: at x = ±3, x*(27 + x^2)/(27 + 9*x^2) = ±3*36/108 = ±1.0 identically.
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
 #[inline(always)]
 fn ctanh(x: f64) -> f64 {
-    if x > 3. { 1. } else if x < -3. { -1. } else {
-        let x2 = x * x;
-        x * (27. + x2) / crate::fmadd(9., x2, 27.)
-    }
+    let xc = x.clamp(-3., 3.);
+    let x2 = xc * xc;
+    xc * (27. + x2) / crate::fmadd(9., x2, 27.)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn ctanh2(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let xc = f64x2_min(f64x2_max(x, f64x2_splat(-3.0)), f64x2_splat(3.0));
+    let x2 = f64x2_mul(xc, xc);
+    let c27 = f64x2_splat(27.0);
+    f64x2_div(f64x2_mul(xc, f64x2_add(c27, x2)), f64x2_add(c27, f64x2_mul(f64x2_splat(9.0), x2)))
 }
 
 struct WetParams {
@@ -163,6 +199,7 @@ impl Climax {
         }
     }
     /// One sample of the wet path at 2x, channel ch.
+    #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
     #[inline(always)]
     fn wet(&mut self, x: f64, ch: usize, wp: &WetParams) -> f64 {
         let x0 = x;
@@ -210,6 +247,12 @@ impl Climax {
             low_on: c[LOW] > 0.01, high_on: c[HIGH] > 0.01, air_on: c[AIR] > 0.01,
             ex_on: c[EXCITE] > 0.001, ex_k: c[EXCITE] * 0.25,
         };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            self.run_simd128(l, r, n, on, mix, out, &wp);
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for s in 0..n {
             self.byp = crate::fmadd(on - self.byp, 0.004, self.byp); let b = self.byp;
             if s & 15 == 0 {
@@ -232,6 +275,115 @@ impl Climax {
                 let y = crate::fmadd(oo - x, b, x) as f32;
                 if ch == 1 { r[s] = y } else { l[s] = y }
             }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    unsafe fn wet2(&mut self, x: core::arch::wasm32::v128, wp: &WetParams, gc_v: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+        use core::arch::wasm32::*;
+        let x0 = x;
+        let mut y = f64x2_mul(x, f64x2_splat(wp.g));
+        // transformer low-band saturation (stereo f64x2)
+        let tf_old = v128_load(self.tf.as_ptr() as *const v128);
+        let lo = f64x2_add(tf_old, f64x2_mul(f64x2_sub(y, tf_old), f64x2_splat(self.tf_a)));
+        v128_store(self.tf.as_mut_ptr() as *mut v128, lo);
+        y = f64x2_add(y, f64x2_sub(f64x2_mul(ctanh2(f64x2_mul(lo, f64x2_splat(1.4))), f64x2_splat(INV_1_4)), lo));
+        // Class A even harmonics
+        if wp.ca_on {
+            let y2 = f64x2_mul(y, y);
+            y = f64x2_add(y, f64x2_div(f64x2_mul(f64x2_splat(wp.ca_k), y2), f64x2_add(f64x2_splat(1.0), f64x2_mul(f64x2_splat(0.25), y2))));
+        }
+        // tube-like saturation
+        if wp.sat_on {
+            y = f64x2_mul(ctanh2(f64x2_mul(f64x2_splat(wp.sat_k), y)), f64x2_splat(wp.sat_inv));
+        }
+        y = f64x2_mul(y, f64x2_splat(wp.inv_g));
+        // level-match detectors (both lanes sequentially -> exact 300ms EMA)
+        let x0_sq = f64x2_mul(x0, x0);
+        let y_sq = f64x2_mul(y, y);
+        let gc_a = self.gc_a;
+        let ms_in = crate::fmadd(f64x2_extract_lane::<0>(x0_sq) - self.ms_in, gc_a, self.ms_in);
+        self.ms_in = crate::fmadd(f64x2_extract_lane::<1>(x0_sq) - ms_in, gc_a, ms_in);
+        let ms_out = crate::fmadd(f64x2_extract_lane::<0>(y_sq) - self.ms_out, gc_a, self.ms_out);
+        self.ms_out = crate::fmadd(f64x2_extract_lane::<1>(y_sq) - ms_out, gc_a, ms_out);
+        y = f64x2_mul(y, gc_v);
+        if wp.low_on { y = self.low_s.run2(y); }
+        if wp.high_on { y = self.high_s.run2(y); }
+        // exciter
+        if wp.ex_on {
+            let u = self.ex1.run2(y);
+            let h = self.ex2.run2(u);
+            let a = f64x2_abs(h);
+            let env_old = v128_load(self.env.as_ptr() as *const v128);
+            let atk_mask = f64x2_gt(a, env_old);
+            let k_env = v128_bitselect(f64x2_splat(self.env_a), f64x2_splat(self.env_r), atk_mask);
+            let env = f64x2_add(env_old, f64x2_mul(f64x2_sub(a, env_old), k_env));
+            v128_store(self.env.as_mut_ptr() as *mut v128, env);
+            let u = f64x2_min(f64x2_max(f64x2_div(h, f64x2_add(env, f64x2_splat(1e-5))), f64x2_splat(-4.0)), f64x2_splat(4.0));
+            let t_u = f64x2_mul(ctanh2(f64x2_mul(f64x2_splat(1.8), u)), f64x2_splat(INV_1_8));
+            let bent = f64x2_mul(f64x2_add(t_u, f64x2_sub(f64x2_mul(f64x2_mul(f64x2_splat(0.3), u), u), u)), env);
+            y = f64x2_add(y, f64x2_mul(self.ex3.run2(bent), f64x2_splat(wp.ex_k)));
+        }
+        if wp.air_on { self.air_s.run2(y) } else { y }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(never)]
+    unsafe fn run_simd128(&mut self, l: &mut [f32], r: &mut [f32], n: usize, on: f64, mix: f64, out: f64, wp: &WetParams) {
+        use core::arch::wasm32::*;
+        let full_wet = (mix - 1.0).abs() < 1e-12;
+        let mix_v = f64x2_splat(mix);
+        let out_v = f64x2_splat(out);
+        let two_v = f64x2_splat(2.0);
+        let dc_a_v = f64x2_splat(self.dc_a);
+        let mut dc_v = v128_load(self.dc.as_ptr() as *const v128);
+        let mut gc_v = f64x2_splat(self.gc);
+        for s in 0..n {
+            self.byp = crate::fmadd(on - self.byp, 0.004, self.byp);
+            let b_v = f64x2_splat(self.byp);
+            if s & 15 == 0 {
+                let m = if self.ms_in > 1e-8 { (self.ms_in / self.ms_out.max(1e-12)).sqrt() } else { 1. };
+                self.gc = crate::fmadd(m.clamp(0.25, 4.) - self.gc, 0.05, self.gc);
+                gc_v = f64x2_splat(self.gc);
+            }
+            let x = f64x2(*l.get_unchecked(s) as f64, *r.get_unchecked(s) as f64);
+            // k = 0
+            let u0 = self.up[0].run2(f64x2_mul(two_v, x));
+            let v0 = self.up[1].run2(u0);
+            let w0 = self.wet2(v0, wp, gc_v);
+            let m0 = if full_wet { w0 } else { f64x2_add(v0, f64x2_mul(f64x2_sub(w0, v0), mix_v)) };
+            let d0 = self.dn[0].run2(m0);
+            let o = self.dn[1].run2(d0);
+            // k = 1 (zero-stuffed)
+            let u1 = self.up[0].run_zero2();
+            let v1 = self.up[1].run2(u1);
+            let w1 = self.wet2(v1, wp, gc_v);
+            let m1 = if full_wet { w1 } else { f64x2_add(v1, f64x2_mul(f64x2_sub(w1, v1), mix_v)) };
+            let d1 = self.dn[0].run2(m1);
+            let _ = self.dn[1].run2(d1);
+            // DC blocker + bypass blend
+            dc_v = f64x2_add(dc_v, f64x2_mul(f64x2_sub(o, dc_v), dc_a_v));
+            let oo = f64x2_mul(f64x2_sub(o, dc_v), out_v);
+            let y = f64x2_add(x, f64x2_mul(f64x2_sub(oo, x), b_v));
+            *l.get_unchecked_mut(s) = f64x2_extract_lane::<0>(y) as f32;
+            *r.get_unchecked_mut(s) = f64x2_extract_lane::<1>(y) as f32;
+        }
+        v128_store(self.dc.as_mut_ptr() as *mut v128, dc_v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branchless_ctanh_matches_exact_bounds() {
+        for &x in &[-100.0, -3.5, -3.0, -2.5, -1.0, -0.1, 0.0, 0.1, 1.0, 2.5, 3.0, 3.5, 100.0] {
+            let expected = if x > 3. { 1. } else if x < -3. { -1. } else {
+                let x2 = x * x; x * (27. + x2) / (27. + 9. * x2)
+            };
+            assert!((ctanh(x) - expected).abs() < 1e-15, "x={x}: got {} expected {expected}", ctanh(x));
         }
     }
 }
