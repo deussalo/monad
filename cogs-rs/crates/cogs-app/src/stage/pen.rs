@@ -273,6 +273,116 @@ impl<'a> Pen<'a> {
         }
         self.p.add(Shape::mesh(m));
     }
+    /// Append a direct anti-aliased feathered stroke circle centred at `(0, 0)` with screen-space radius `rs`.
+    pub fn append_feathered_circle(m: &mut Mesh, rs: f32, w: f32, ppp: f32, c: Color32) {
+        if rs <= 0.25 || w <= 0.0 || c.a() == 0 { return; }
+        let f = 1.0 / ppp.max(0.5);
+        // Sub-pixel chord sagitta tolerance (~0.30 physical px)
+        let tol = (0.30 / ppp.max(1.0)).max(0.10);
+        let cos_a = (1.0 - tol / rs.max(1.0)).clamp(-1.0, 1.0) as f64;
+        let n = ((std::f64::consts::PI / cos_a.acos()).ceil() as usize).clamp(24, 128);
+        let da = TAU / n as f64;
+        let (dc, ds) = (da.cos(), da.sin());
+        let (mut ca, mut sa) = (1.0f64, 0.0f64);
+        let base = m.vertices.len() as u32;
+        let n32 = n as u32;
+        if w > f {
+            let hi = 0.5 * (w - f);
+            let ho = 0.5 * (w + f);
+            let r0 = (rs - ho).max(0.0);
+            let r1 = (rs - hi).max(0.0);
+            let r2 = rs + hi;
+            let r3 = rs + ho;
+            m.vertices.reserve(4 * n);
+            m.indices.reserve(18 * n);
+            for _ in 0..n {
+                let (cx, sy) = (ca as f32, sa as f32);
+                m.colored_vertex(pos2(cx * r0, sy * r0), Color32::TRANSPARENT);
+                m.colored_vertex(pos2(cx * r1, sy * r1), c);
+                m.colored_vertex(pos2(cx * r2, sy * r2), c);
+                m.colored_vertex(pos2(cx * r3, sy * r3), Color32::TRANSPARENT);
+                let nca = ca * dc - sa * ds;
+                sa = sa * dc + ca * ds;
+                ca = nca;
+            }
+            for i in 0..n32 {
+                let j = (i + 1) % n32;
+                let a = base + 4 * i;
+                let b = base + 4 * j;
+                for k in 0..3u32 {
+                    m.add_triangle(a + k, a + k + 1, b + k);
+                    m.add_triangle(a + k + 1, b + k + 1, b + k);
+                }
+            }
+        } else {
+            let cc = c.gamma_multiply((w / f).clamp(0.0, 1.0));
+            let r0 = (rs - f).max(0.0);
+            let r1 = rs;
+            let r2 = rs + f;
+            m.vertices.reserve(3 * n);
+            m.indices.reserve(12 * n);
+            for _ in 0..n {
+                let (cx, sy) = (ca as f32, sa as f32);
+                m.colored_vertex(pos2(cx * r0, sy * r0), Color32::TRANSPARENT);
+                m.colored_vertex(pos2(cx * r1, sy * r1), cc);
+                m.colored_vertex(pos2(cx * r2, sy * r2), Color32::TRANSPARENT);
+                let nca = ca * dc - sa * ds;
+                sa = sa * dc + ca * ds;
+                ca = nca;
+            }
+            for i in 0..n32 {
+                let j = (i + 1) % n32;
+                let a = base + 3 * i;
+                let b = base + 3 * j;
+                m.add_triangle(a, a + 1, b);
+                m.add_triangle(a + 1, b + 1, b);
+                m.add_triangle(a + 1, a + 2, b + 1);
+                m.add_triangle(a + 2, b + 2, b + 1);
+            }
+        }
+    }
+    /// Append a direct anti-aliased feathered line segment in screen coordinates into `m`.
+    pub fn append_feathered_seg(m: &mut Mesh, a: Pos2, b: Pos2, w: f32, ppp: f32, c: Color32) {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len <= 1e-4 || w <= 0.0 || c.a() == 0 { return; }
+        let inv = 1.0 / len;
+        let (nx, ny) = (-dy * inv, dx * inv);
+        let f = 1.0 / ppp.max(0.5);
+        let base = m.vertices.len() as u32;
+        if w > f {
+            let hi = 0.5 * (w - f);
+            let ho = 0.5 * (w + f);
+            let (inx, iny) = (nx * hi, ny * hi);
+            let (onx, ony) = (nx * ho, ny * ho);
+            m.colored_vertex(pos2(a.x - onx, a.y - ony), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(a.x - inx, a.y - iny), c);
+            m.colored_vertex(pos2(a.x + inx, a.y + iny), c);
+            m.colored_vertex(pos2(a.x + onx, a.y + ony), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(b.x - onx, b.y - ony), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(b.x - inx, b.y - iny), c);
+            m.colored_vertex(pos2(b.x + inx, b.y + iny), c);
+            m.colored_vertex(pos2(b.x + onx, b.y + ony), Color32::TRANSPARENT);
+            for k in 0..3u32 {
+                m.add_triangle(base + k, base + k + 1, base + k + 4);
+                m.add_triangle(base + k + 1, base + k + 5, base + k + 4);
+            }
+        } else {
+            let cc = c.gamma_multiply((w / f).clamp(0.0, 1.0));
+            let (onx, ony) = (nx * f, ny * f);
+            m.colored_vertex(pos2(a.x - onx, a.y - ony), Color32::TRANSPARENT);
+            m.colored_vertex(a, cc);
+            m.colored_vertex(pos2(a.x + onx, a.y + ony), Color32::TRANSPARENT);
+            m.colored_vertex(pos2(b.x - onx, b.y - ony), Color32::TRANSPARENT);
+            m.colored_vertex(b, cc);
+            m.colored_vertex(pos2(b.x + onx, b.y + ony), Color32::TRANSPARENT);
+            m.add_triangle(base, base + 1, base + 3);
+            m.add_triangle(base + 1, base + 4, base + 3);
+            m.add_triangle(base + 1, base + 2, base + 4);
+            m.add_triangle(base + 2, base + 5, base + 4);
+        }
+    }
     /// Build a radial glow mesh centred at `center` with screen-space radius `rs`.
     pub fn build_radial_mesh(center: Pos2, rs: f32, stops: &[(f64, Color32)]) -> Option<Mesh> {
         let skip = if stops[0].0 == 0.0 { 1 } else { 0 };
@@ -280,7 +390,7 @@ impl<'a> Pen<'a> {
         if rings.is_empty() {
             return None;
         }
-        let n = ((rs * 0.5).ceil() as usize).clamp(32, 256);
+        let n = ((rs * 0.25).ceil() as usize).clamp(24, 64);
         let mut unit = [(0.0f32, 0.0f32); 256];
         let da = TAU / n as f64;
         let (dc, ds) = (da.cos(), da.sin());

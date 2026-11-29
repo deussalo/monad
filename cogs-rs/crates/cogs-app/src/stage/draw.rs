@@ -18,6 +18,8 @@ struct CogKey {
     div: u64,
     note: bool,
     root_mask: u64,
+    roll_neg: bool,
+    dots_hash: u64,
     s: u64,
     ppp: u32,
     theme: usize,
@@ -27,6 +29,20 @@ struct CachedCog {
     key: CogKey,
     static_mesh: Mesh,
     rot_mesh: Mesh,
+    /// Per-dot index range `(start, end)` inside `rot_mesh.indices` so flashing dots can be skipped cleanly with zero double-blend.
+    dot_ranges: Vec<(u32, u32)>,
+}
+
+#[inline]
+fn hash_dots(dots: &[cogs_sim::Dot]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (dots.len() as u64);
+    for d in dots {
+        for v in [d.ring, d.a, d.p, d.v, d.len] {
+            h ^= v.to_bits();
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -90,6 +106,8 @@ impl WorldMeshCache {
                 }
             }
         }
+        let roll_neg = c.w < 0.0;
+        let dots_hash = if !c.is_deck() { c.track.as_ref().map_or(0, |t| hash_dots(&t.dots)) } else { 0 };
         let key = CogKey {
             n: c.n.to_bits(),
             tooth: c.tooth.to_bits(),
@@ -100,6 +118,8 @@ impl WorldMeshCache {
             div: div.to_bits(),
             note,
             root_mask,
+            roll_neg,
+            dots_hash,
             s: s.to_bits(),
             ppp: ppp.to_bits(),
             theme: super::theme::theme_index(),
@@ -108,16 +128,14 @@ impl WorldMeshCache {
         if needs_build {
             let r = c.radius();
             let ink = if c.jam { pal().bad } else { pal().dim };
-            let static_mesh = self.tess_centered(live_ctx, s, ppp, |pen| {
-                if c.layer != 0.0 {
-                    pen.dashed_circle(0.0, 0.0, r, 1.0, ink, 4.0, 3.0);
-                } else {
-                    pen.circle(0.0, 0.0, r, 1.0, ink);
-                }
-                if !c.is_deck() {
-                    if let Some(t) = &c.track {
-                        let gap = ring_gap(c);
-                        if note {
+            let mut static_mesh = if c.layer != 0.0 || (note && root_mask != 0) {
+                self.tess_centered(live_ctx, s, ppp, |pen| {
+                    if c.layer != 0.0 {
+                        pen.dashed_circle(0.0, 0.0, r, 1.0, ink, 4.0, 3.0);
+                    }
+                    if note && !c.is_deck() {
+                        if let Some(t) = &c.track {
+                            let gap = ring_gap(c);
                             let base = (t.base() as i64).rem_euclid(12);
                             for i in 0..rings {
                                 if (t.ring_note(i as i64) as i64).rem_euclid(12) == base {
@@ -126,45 +144,93 @@ impl WorldMeshCache {
                                 }
                             }
                         }
-                        for i in 0..rings {
-                            pen.circle(0.0, 0.0, c.ring_r(i as f64), 1.0, pal().faint);
-                        }
                     }
+                })
+            } else {
+                Mesh::default()
+            };
+            if c.layer == 0.0 {
+                Pen::append_feathered_circle(&mut static_mesh, (r * s) as f32, 1.0, ppp, ink);
+            }
+            if !c.is_deck() && rings > 0 {
+                let faint = pal().faint;
+                for i in 0..rings {
+                    Pen::append_feathered_circle(&mut static_mesh, (c.ring_r(i as f64) * s) as f32, 1.0, ppp, faint);
                 }
-            });
-            let rot_mesh = self.tess_centered(live_ctx, s, ppp, |pen| {
-                let n = c.n.max(0.0) as usize;
-                if n > 0 {
-                    let a0 = c.tooth;
-                    let da = TAU / c.n;
+            }
+
+            let mut rot_mesh = Mesh::default();
+            let n = c.n.max(0.0) as usize;
+            if n > 0 {
+                let a0 = c.tooth;
+                let da = TAU / c.n;
+                let (dc, ds) = (da.cos(), da.sin());
+                let (mut ca, mut sa) = (a0.cos(), a0.sin());
+                let (r0, r1) = ((r - 3.0) * s, (r + 3.0) * s);
+                for _ in 0..n {
+                    Pen::append_feathered_seg(
+                        &mut rot_mesh,
+                        pos2((ca * r0) as f32, (sa * r0) as f32),
+                        pos2((ca * r1) as f32, (sa * r1) as f32),
+                        1.0, ppp, ink,
+                    );
+                    let nca = ca * dc - sa * ds;
+                    sa = sa * dc + ca * ds;
+                    ca = nca;
+                }
+            }
+            let mut dot_ranges = Vec::new();
+            if !c.is_deck() {
+                if let Some(t) = &c.track {
+                    let (r_in, r_out) = (c.ring_r(0.0) * s, c.ring_r((rings - 1) as f64) * s);
+                    let d_cnt = t.div.max(1.0) as usize;
+                    let da = TAU / t.div;
                     let (dc, ds) = (da.cos(), da.sin());
-                    let (mut ca, mut sa) = (a0.cos(), a0.sin());
-                    let (r0, r1) = (r - 3.0, r + 3.0);
-                    for _ in 0..n {
-                        pen.line(ca * r0, sa * r0, ca * r1, sa * r1, 1.0, ink);
+                    let (mut ca, mut sa) = (1.0f64, 0.0f64);
+                    let (dim, faint) = (pal().dim, pal().faint);
+                    for k in 0..d_cnt {
+                        Pen::append_feathered_seg(
+                            &mut rot_mesh,
+                            pos2((ca * r_in) as f32, (sa * r_in) as f32),
+                            pos2((ca * r_out) as f32, (sa * r_out) as f32),
+                            1.0, ppp, if note && k % 4 == 0 { dim } else { faint },
+                        );
                         let nca = ca * dc - sa * ds;
                         sa = sa * dc + ca * ds;
                         ca = nca;
                     }
-                }
-                if !c.is_deck() {
-                    if let Some(t) = &c.track {
-                        let (r_in, r_out) = (c.ring_r(0.0), c.ring_r((rings - 1) as f64));
-                        let d_cnt = t.div.max(1.0) as usize;
-                        let da = TAU / t.div;
-                        let (dc, ds) = (da.cos(), da.sin());
-                        let (mut ca, mut sa) = (1.0f64, 0.0f64);
-                        let (dim, faint) = (pal().dim, pal().faint);
-                        for k in 0..d_cnt {
-                            pen.line(ca * r_in, sa * r_in, ca * r_out, sa * r_out, 1.0, if note && k % 4 == 0 { dim } else { faint });
-                            let nca = ca * dc - sa * ds;
-                            sa = sa * dc + ca * ds;
-                            ca = nca;
+                    // Pre-tessellate all unlit dots & long note-tail arcs at th=0 with per-dot index ranges.
+                    dot_ranges.reserve(t.dots.len());
+                    let px = 1.0 / s;
+                    let gap = ring_gap(c);
+                    let base_r = if note { (gap * 0.32).clamp(1.5, 4.5) } else { 1.5 * px };
+                    let fg = pal().fg;
+                    let rdir = if roll_neg { -1.0 } else { 1.0 };
+                    for d in &t.dots {
+                        let i_start = rot_mesh.indices.len() as u32;
+                        let dm = self.tess_centered(live_ctx, s, ppp, |pen| {
+                            let rr = c.ring_r(d.ring);
+                            let a = d.a;
+                            let (dx, dy) = (a.cos() * rr, a.sin() * rr);
+                            let pr = base_r * if note { 0.6 + 0.4 * d.v } else { 1.0 + d.v };
+                            let col = alpha(fg, (0.3 + 0.7 * d.p) as f32);
+                            pen.fill(dx, dy, pr, col);
+                            if d.len > 1.0 {
+                                let tail = a - rdir * (d.len - 1.0) * TAU / t.div;
+                                pen.arc(0.0, 0.0, rr, a.min(tail), a.max(tail), pen.len(pr), col);
+                            }
+                        });
+                        if !dm.indices.is_empty() {
+                            let vbase = rot_mesh.vertices.len() as u32;
+                            rot_mesh.vertices.extend_from_slice(&dm.vertices);
+                            rot_mesh.indices.extend(dm.indices.iter().map(|&idx| vbase + idx));
                         }
+                        let i_end = rot_mesh.indices.len() as u32;
+                        dot_ranges.push((i_start, i_end));
                     }
                 }
-            });
-            self.cogs.insert(c.id, CachedCog { key, static_mesh, rot_mesh });
+            }
+            self.cogs.insert(c.id, CachedCog { key, static_mesh, rot_mesh, dot_ranges });
         }
         self.cogs.get(&c.id).unwrap()
     }
@@ -222,7 +288,7 @@ fn append_translated(dst: &mut Mesh, src: &Mesh, cx: f32, cy: f32) {
 }
 
 #[inline]
-fn push_cog_meshes(p: &egui::Painter, st_mesh: &Mesh, rot_mesh: &Mesh, cx: f32, cy: f32, th: f64) {
+fn push_cog_meshes(p: &egui::Painter, st_mesh: &Mesh, rot_mesh: &Mesh, skip_ranges: &[(u32, u32)], cx: f32, cy: f32, th: f64) {
     let nv = st_mesh.vertices.len() + rot_mesh.vertices.len();
     let ni = st_mesh.indices.len() + rot_mesh.indices.len();
     if ni == 0 { return; }
@@ -246,7 +312,21 @@ fn push_cog_meshes(p: &egui::Painter, st_mesh: &Mesh, rot_mesh: &Mesh, cx: f32, 
             out.pos.y = x * st + y * ct + cy;
             out
         }));
-        m.indices.extend(rot_mesh.indices.iter().map(|&idx| base + idx));
+        if skip_ranges.is_empty() {
+            m.indices.extend(rot_mesh.indices.iter().map(|&idx| base + idx));
+        } else {
+            let mut cursor = 0usize;
+            for &(s0, s1) in skip_ranges {
+                let (s0, s1) = (s0 as usize, s1 as usize);
+                if s0 > cursor {
+                    m.indices.extend(rot_mesh.indices[cursor..s0].iter().map(|&idx| base + idx));
+                }
+                cursor = cursor.max(s1);
+            }
+            if cursor < rot_mesh.indices.len() {
+                m.indices.extend(rot_mesh.indices[cursor..].iter().map(|&idx| base + idx));
+            }
+        }
     }
     p.add(Shape::mesh(m));
 }
@@ -298,14 +378,59 @@ fn draw_cog_cached(pen: &Pen, c: &Cog, th: f64, marks: &Marks, cache: &mut World
     let note = !c.is_deck() && note_mode(c, pen.s) && pen.s >= marks.score_zoom;
     let ppp = pen.p.ctx().pixels_per_point();
     let center = pen.at(x, y);
+    // Identify the 0-3 currently flashing dots on this cog so we skip their cached unlit triangles (zero double-blend)
+    // and draw only flashing dots (plus any selected-dot halo) live.
+    let mut flashing: Vec<usize> = Vec::new();
+    if !c.is_deck() {
+        if let Some(t) = &c.track {
+            for (di, d) in t.dots.iter().enumerate() {
+                if pen.glow(d.flash) > 0.03 {
+                    flashing.push(di);
+                }
+            }
+        }
+    }
     {
         let entry = cache.cog_entry(pen.p.ctx(), c, pen.s, ppp, note);
-        push_cog_meshes(pen.p, &entry.static_mesh, &entry.rot_mesh, center.x, center.y, th);
+        let mut skip_ranges: Vec<(u32, u32)> = Vec::with_capacity(flashing.len());
+        for &di in &flashing {
+            if let Some(&rng) = entry.dot_ranges.get(di) {
+                if rng.1 > rng.0 { skip_ranges.push(rng); }
+            }
+        }
+        push_cog_meshes(pen.p, &entry.static_mesh, &entry.rot_mesh, &skip_ranges, center.x, center.y, th);
     }
     if c.is_deck() {
         super::deck::draw_deck_face(pen, c, th, x, y, marks.lib.as_deref());
     } else if let Some(t) = &c.track {
-        draw_disc_dots(pen, c, t, th, x, y, note, marks);
+        let gap = ring_gap(c);
+        let base = if note { (gap * 0.32).clamp(1.5, 4.5) } else { 1.5 * px };
+        for &di in &flashing {
+            let d = &t.dots[di];
+            let rr = c.ring_r(d.ring);
+            let a = th + d.a;
+            let (dx, dy) = (x + a.cos() * rr, y + a.sin() * rr);
+            let pr = base * if note { 0.6 + 0.4 * d.v } else { 1.0 + d.v } + 2.0 * pen.glow(d.flash) * px;
+            let col = alpha(pen.hot(d.flash, pal().fg), (0.3 + 0.7 * d.p) as f32);
+            pen.fill(dx, dy, pr, col);
+            if d.len > 1.0 {
+                let tail = a - roll_dir(c) * (d.len - 1.0) * TAU / t.div;
+                pen.arc(x, y, rr, a.min(tail), a.max(tail), pen.len(pr), col);
+            }
+        }
+        if let Some((mid, mring, ma)) = marks.dot {
+            if mid == c.id {
+                for d in &t.dots {
+                    if mring == d.ring && (wrap_pi(ma - d.a)).abs() < 1e-6 {
+                        let rr = c.ring_r(d.ring);
+                        let a = th + d.a;
+                        let (dx, dy) = (x + a.cos() * rr, y + a.sin() * rr);
+                        let pr = base * if note { 0.6 + 0.4 * d.v } else { 1.0 + d.v } + 2.0 * pen.glow(d.flash) * px;
+                        pen.circle(dx, dy, pr + 3.0 * px, 1.0, pal().sel);
+                    }
+                }
+            }
+        }
     }
     pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, pal().fg);
     if marks.grid && c.free {

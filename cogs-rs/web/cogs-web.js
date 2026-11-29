@@ -6,22 +6,24 @@
   const BLE_MIDI_SERVICE = '03b80e5a-ede8-4b33-a751-6ce34ec4c700', BLE_MIDI_CHAR = '7772e5db-3868-4112-a1a9-f2669d106bf3';
   const enc = new TextEncoder(), dec = new TextDecoder();
   const inline = window.COGS_INLINE || null;
+  const ver = window.COGS_VER ? ('?v=' + window.COGS_VER) : '';
+  const asset = name => name + ver;
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-  const bytes = async name => inline ? b64(inline[name]) : new Uint8Array(await (await fetch(name)).arrayBuffer());
+  const bytes = async name => inline ? b64(inline[name]) : new Uint8Array(await (await fetch(asset(name))).arrayBuffer());
   // Pre-compile worklet.wasm (streaming off the audio thread) and pre-fetch worklet.js into a Blob URL on page load
   // so the first tap starts sound with zero network roundtrip and zero AudioWorklet compilation stall.
   const compileWorklet = () => {
     if (!inline && typeof WebAssembly.compileStreaming === 'function') {
-      return WebAssembly.compileStreaming(fetch('worklet.wasm')).catch(() => bytes('worklet.wasm').then(b => WebAssembly.compile(b)));
+      return WebAssembly.compileStreaming(fetch(asset('worklet.wasm'))).catch(() => bytes('worklet.wasm').then(b => WebAssembly.compile(b)));
     }
     return bytes('worklet.wasm').then(b => WebAssembly.compile(b));
   };
   let workletMod = compileWorklet().catch(() => null);
   const workletUrl = inline
     ? Promise.resolve('data:text/javascript;charset=utf-8,' + encodeURIComponent(inline['worklet.js']))
-    : fetch('worklet.js').then(r => r.ok ? r.text() : null)
-        .then(t => t ? URL.createObjectURL(new Blob([t], { type: 'text/javascript' })) : 'worklet.js')
-        .catch(() => 'worklet.js');
+    : fetch(asset('worklet.js')).then(r => r.ok ? r.text() : null)
+        .then(t => t ? URL.createObjectURL(new Blob([t], { type: 'text/javascript' })) : asset('worklet.js'))
+        .catch(() => asset('worklet.js'));
   const cogs = window.cogs = {
     ctx: null, node: null, st: null, inbox: [], _taps: null, _balls: null, _state: null, live: false, starting: null, err: '', midiMsg: '', devices: new Map(), keys: 0,
     send(s) { if (this.live) this.node.port.postMessage(enc.encode(s)); },
@@ -254,8 +256,15 @@
   for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'])
     addEventListener(ev, e => { if (e.pointerType === 'touch') e.stopPropagation(); }, { capture: true });
   cogs.initSamples();
+  // Pre-create an opaque, non-MSAA, zero-depth WebGL2 context before eframe grabs it: egui already performs
+  // analytical per-vertex feathering AA and the stage fills opaque bg, so disabling default 4x MSAA + alpha + depth
+  // eliminates ~4x Retina framebuffer bandwidth & resolve overhead per frame (vital for 120 FPS ProMotion).
+  try {
+    const cv = document.getElementById('cogs');
+    if (cv) cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+  } catch (e) {}
   (async () => {
-    await wasm_bindgen(inline ? { module_or_path: b64(inline['cogs_bg.wasm']) } : { module_or_path: 'cogs_bg.wasm' });
+    await wasm_bindgen(inline ? { module_or_path: b64(inline['cogs_bg.wasm']) } : { module_or_path: asset('cogs_bg.wasm') });
     wasm_bindgen.start('cogs');
   })();
 })();

@@ -24,4 +24,25 @@ if [ -n "$OPT" ]; then
 else echo "no wasm-opt: the wasm is as cargo made it"; fi
 cp web/index.html web/cogs-web.js web/worklet.js web/dist/
 python3 web/single.py web/dist
+# Cache-bust dist/index.html script & wasm URLs with a short content hash (kept out of cogs.html inline build)
+python3 - <<'PYEOF'
+import hashlib, pathlib
+d = pathlib.Path("web/dist")
+h = hashlib.sha256()
+for f in ("cogs.js", "cogs_bg.wasm", "cogs-web.js", "worklet.js", "worklet.wasm"):
+    p = d / f
+    if p.exists(): h.update(p.read_bytes())
+v = h.hexdigest()[:8]
+idx = d / "index.html"
+txt = idx.read_text()
+txt = txt.replace(
+    '<script src="cogs.js"></script>
+<script src="cogs-web.js"></script>',
+    f'<script>window.COGS_VER="{v}";</script>
+<script src="cogs.js?v={v}"></script>
+<script src="cogs-web.js?v={v}"></script>',
+)
+idx.write_text(txt)
+print("stamped cache-bust version:", v)
+PYEOF
 ls -la web/dist
