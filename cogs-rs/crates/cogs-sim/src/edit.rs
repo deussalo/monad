@@ -15,7 +15,6 @@ pub enum PartRef {
     Pad(u32),
     Reader(u32),
     Belt(u32),
-    Cam(u32),
     Pit(u32),
     Probe(u32),
     Field(u32),
@@ -146,17 +145,6 @@ impl World {
         self.solve();
         Some(id)
     }
-    /// A cam dropped on a cog: it rides that cog, its follower where it was let go.
-    pub fn add_cam(&mut self, x: f64, y: f64) -> Option<u32> {
-        let c = self.pick_cog(x, y, false, 0.0)?;
-        let id = self.take_id();
-        let mut m = crate::motion::new_cam(id);
-        m.cog = self.cogs[c].id;
-        m.ang = (y - self.cogs[c].y).atan2(x - self.cogs[c].x);
-        self.cams.push(m);
-        self.solve();
-        Some(id)
-    }
     pub fn add_pit(&mut self, x: f64, y: f64) -> u32 {
         let id = self.take_id();
         self.pits.push(crate::pit::new_pit(id, x, y));
@@ -193,27 +181,18 @@ impl World {
         Some(id)
     }
 
-    /// stage.js removeObj: a cog takes its arms, cams and belts; a reader lets go of its cams; dead probes go.
+    /// stage.js removeObj: a cog takes its arms and belts (an LFO locked to it runs free); dead probes go.
     pub fn remove(&mut self, p: PartRef) {
         match p {
             PartRef::Cog(id) => {
                 self.cogs.retain(|c| c.id != id);
                 self.arms.retain(|a| a.cog != id);
-                self.cams.retain(|m| m.cog != id);
                 self.belts.retain(|b| b.a != id && b.b != id);
             }
-            PartRef::Reader(id) => {
-                self.readers.retain(|r| r.id != id);
-                for m in &mut self.cams {
-                    if m.to == Some(id) {
-                        m.to = None;
-                    }
-                }
-            }
+            PartRef::Reader(id) => self.readers.retain(|r| r.id != id),
             PartRef::Arm(id) => self.arms.retain(|o| o.id != id),
             PartRef::Pad(id) => self.pads.retain(|o| o.id != id),
             PartRef::Belt(id) => self.belts.retain(|o| o.id != id),
-            PartRef::Cam(id) => self.cams.retain(|o| o.id != id),
             PartRef::Pit(id) => self.pits.retain(|o| o.id != id),
             PartRef::Probe(id) => self.probes.retain(|o| o.id != id),
             PartRef::Field(id) => self.fields.retain(|o| o.id != id),
@@ -252,8 +231,8 @@ impl World {
         Some((ring, wrap(js_round(wrap(ang) / step) * step)))
     }
 
-    /// The macro slot (1-based) a cam or probe linking to voice v takes: its first free one (no routes, knob at 0),
-    /// else the first no other cam or probe link uses.
+    /// The macro slot (1-based) a probe linking to voice v takes: its first free one (no routes, knob at 0), else the
+    /// first no other probe or LFO link uses.
     fn free_macro(&self, target: Part, except: crate::motion::MotionFrom) -> i64 {
         self.pick_macro(target, Some(except)).unwrap_or(1)
     }
@@ -263,12 +242,6 @@ impl World {
         use crate::motion::MotionFrom;
         let mut used = [false; 9];
         let mut mark = |m: i64| used[m.clamp(1, 8) as usize] = true;
-        for m in &self.cams {
-            if m.to.map(Part::Reader) == Some(target) && skip != Some(MotionFrom::Cam(m.id)) {
-                mark(m.macro_);
-            }
-            for l in m.more.iter().filter(|l| l.to == target) { mark(l.macro_); }
-        }
         for p in &self.probes {
             if p.to == Some(target) && skip != Some(MotionFrom::Probe(p.id)) {
                 mark(p.macro_);
@@ -299,7 +272,7 @@ impl World {
         }
         (1..=8).find(|&i| !used[i as usize])
     }
-    /// Link a cam or probe to one more synth macro, on target's first free one: its first link if it has none.
+    /// Link a probe or LFO to one more synth macro, on target's first free one: a probe's first link if it has none.
     /// Ok(the 1-based slot), or Err(why not).
     pub fn add_macro_link(&mut self, from: crate::motion::MotionFrom, target: Part) -> Result<i64, &'static str> {
         use crate::motion::MotionFrom;
@@ -307,10 +280,6 @@ impl World {
             return Err("that part is not a synth or a deck");
         }
         let (first, n) = match from {
-            MotionFrom::Cam(id) => match self.cams.iter().find(|m| m.id == id) {
-                Some(m) => (m.to.map(Part::Reader), m.more.len()),
-                None => return Err("no such cam"),
-            },
             MotionFrom::Probe(id) => match self.probes.iter().find(|p| p.id == id) {
                 Some(p) => (p.to.filter(|&t| self.takes_macros(t)), p.more.len()),
                 None => return Err("no such probe"),
@@ -320,53 +289,30 @@ impl World {
                 None => return Err("no such lfo"),
             },
         };
-        // a cam's first link is a reader's: a deck is one more
         // an LFO's links are all `more`
-        let cam_deck = matches!((from, target), (MotionFrom::Cam(_), Part::Deck(_)) | (MotionFrom::Lfo(_), _));
-        if first.is_none() && !cam_deck {
-            let ok = match (from, target) {
-                (MotionFrom::Cam(id), Part::Reader(r)) => self.link_cam(id, r),
-                (MotionFrom::Probe(id), t) => self.link_probe(id, t),
-                _ => false,
-            };
-            if !ok { return Err("that part can't take this link") }
-            return Ok(match from {
-                MotionFrom::Cam(id) => self.cams.iter().find(|m| m.id == id).map_or(1, |m| m.macro_),
-                MotionFrom::Probe(id) => self.probes.iter().find(|p| p.id == id).map_or(1, |p| p.macro_),
-                MotionFrom::Lfo(_) => 1,
-            });
+        if first.is_none() {
+            if let MotionFrom::Probe(id) = from {
+                if !self.link_probe(id, target) { return Err("that part can't take this link") }
+                return Ok(self.probes.iter().find(|p| p.id == id).map_or(1, |p| p.macro_));
+            }
         }
-        if n + 1 >= MACRO_LINKS {
+        // (a probe's first link counts: an LFO's are all `more`)
+        if n + first.is_some() as usize >= MACRO_LINKS {
             return Err("it already turns 64 macros");
         }
         let Some(slot) = self.pick_macro(target, None) else { return Err("all 8 macros of that synth are taken") };
         let l = MacroLink { to: target, macro_: slot };
         match from {
-            MotionFrom::Cam(id) => if let Some(m) = self.cams.iter_mut().find(|m| m.id == id) { m.more.push(l) },
             MotionFrom::Probe(id) => if let Some(p) = self.probes.iter_mut().find(|p| p.id == id) { p.more.push(l) },
             MotionFrom::Lfo(id) => if let Some(o) = self.lfos.iter_mut().find(|o| o.id == id) { o.more.push(l) },
         }
         self.solve();
         Ok(slot)
     }
-    /// Take away link i of a cam or probe (0: its first; the next becomes first where it can).
+    /// Take away link i of a probe (0: its first; the next becomes first) or LFO (from 1).
     pub fn remove_macro_link(&mut self, from: crate::motion::MotionFrom, i: usize) {
         use crate::motion::MotionFrom;
         match from {
-            MotionFrom::Cam(id) => {
-                let Some(m) = self.cams.iter_mut().find(|m| m.id == id) else { return };
-                if i == 0 {
-                    m.to = None;
-                    m.to_ix = None;
-                    if let Some(k) = m.more.iter().position(|l| matches!(l.to, Part::Reader(_))) {
-                        let l = m.more.remove(k);
-                        m.to = Some(l.to.id());
-                        m.macro_ = l.macro_;
-                    }
-                } else if i - 1 < m.more.len() {
-                    m.more.remove(i - 1);
-                }
-            }
             MotionFrom::Probe(id) => {
                 let Some(p) = self.probes.iter_mut().find(|p| p.id == id) else { return };
                 if i == 0 {
@@ -395,9 +341,6 @@ impl World {
         use crate::motion::MotionFrom;
         let slot = slot.clamp(1, WAVE_MACROS as i64);
         match from {
-            MotionFrom::Cam(id) => if let Some(m) = self.cams.iter_mut().find(|m| m.id == id) {
-                if i == 0 { m.macro_ = slot } else if let Some(l) = m.more.get_mut(i - 1) { l.macro_ = slot }
-            },
             MotionFrom::Probe(id) => if let Some(p) = self.probes.iter_mut().find(|p| p.id == id) {
                 if i == 0 { p.macro_ = slot } else if let Some(l) = p.more.get_mut(i - 1) { l.macro_ = slot }
             },
@@ -405,20 +348,6 @@ impl World {
                 if let Some(l) = i.checked_sub(1).and_then(|i| o.more.get_mut(i)) { l.macro_ = slot }
             },
         }
-    }
-    /// linkCam: link a cam to a synth reader, on its first free macro. False if the reader is not a synth.
-    pub fn link_cam(&mut self, cam: u32, reader: u32) -> bool {
-        let Some(ri) = self.reader_ix(reader) else { return false };
-        if self.readers[ri].voice.kind != VoiceKind::Wave {
-            return false;
-        }
-        let Some(mi) = self.cams.iter().position(|m| m.id == cam) else { return false };
-        let slot = self.free_macro(Part::Reader(reader), crate::motion::MotionFrom::Cam(cam));
-        let m = &mut self.cams[mi];
-        m.to = Some(reader);
-        m.macro_ = slot;
-        self.solve();
-        true
     }
     /// linkProbe: a synth gives it a free macro; anything else, a knob (its `param`, or the preferred one).
     pub fn link_probe(&mut self, probe: u32, to: Part) -> bool {
@@ -445,7 +374,7 @@ impl World {
         self.solve();
         true
     }
-    /// probeAttach: pin probe i onto what is under (x, y): a cam's follower, a ball or an arm when close (in screen px
+    /// probeAttach: pin probe i onto what is under (x, y): an LFO disc's reader, a ball or an arm when close (in screen px
     /// at `zoom`), otherwise the cog or disc there. Over nothing it comes loose, or with `keep` stays where it was.
     pub fn probe_attach(&mut self, i: usize, x: f64, y: f64, zoom: f64, keep: bool) -> bool {
         let d = |qx: f64, qy: f64| hypot(qx - x, qy - y) * zoom;
@@ -455,9 +384,9 @@ impl World {
                 best = Some((dist, at.0, at.1, at.2, at.3, at.4));
             }
         };
-        for m in &self.cams {
-            let (tx, ty) = self.cam_tip(m);
-            take(d(tx, ty), 22.0, (Host::Cam, m.id, 0, 0.0, 0.0));
+        for l in &self.lfos {
+            let (rx, ry) = World::lfo_reader(l, l.at(self.lfo_u_drawn(l)));
+            take(d(rx, ry), 18.0, (Host::Lfo, l.id, 0, 0.0, 0.0));
         }
         for q in &self.pits {
             for b in &q.balls {
@@ -495,7 +424,7 @@ impl World {
         pr.a = a;
         pr.key = [f64::NAN; 13];
         if pr.host != was {
-            if host == Host::Cam {
+            if host == Host::Lfo {
                 pr.axis = Axis::Reach;
             } else if pr.axis == Axis::Reach && host != Host::Cog {
                 pr.axis = Axis::Y;

@@ -53,7 +53,6 @@ pub enum Sel {
     Pad(u32),
     Reader(u32),
     Belt(u32),
-    Cam(u32),
     Pit(u32),
     Probe(u32),
     Field(u32),
@@ -68,7 +67,6 @@ impl Sel {
             Sel::Pad(i) => PartRef::Pad(i),
             Sel::Reader(i) => PartRef::Reader(i),
             Sel::Belt(i) => PartRef::Belt(i),
-            Sel::Cam(i) => PartRef::Cam(i),
             Sel::Pit(i) => PartRef::Pit(i),
             Sel::Probe(i) => PartRef::Probe(i),
             Sel::Field(i) => PartRef::Field(i),
@@ -83,7 +81,6 @@ impl Sel {
             Sel::Pad(_) => "pad",
             Sel::Reader(_) => "reader",
             Sel::Belt(_) => "belt",
-            Sel::Cam(_) => "cam",
             Sel::Pit(_) => "sphere",
             Sel::Probe(_) => "probe",
             Sel::Field(_) => "fx",
@@ -314,8 +311,10 @@ pub struct Stage {
     panel_part: bool,
     bezel_at: f64,
     seal_at: f64,
-    /// A cam or probe waiting for the next tap to link it.
+    /// A probe or LFO waiting for the next tap to link it.
     linking: Option<Sel>,
+    /// An LFO waiting for the next tap on a cog to lock to it.
+    locking: Option<u32>,
     pub sheet: Option<sheet::Sheet>,
     pub roll: Option<roll::Roll>,
     /// How the next take records: add or replace, and its own quantize (off by default).
@@ -405,7 +404,7 @@ impl Stage {
             scrap: false, bin_hot: false, bin_live: false, bin_a: 0.0, bin_k: 0.0, bin_t: 0.0, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
             io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, shelf_cache: shelf::ShelfCache::default(), world_cache: draw::WorldMeshCache::default(), icons: icons::Icons::default(), readout: None, readout_held: false,
-            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), hub_edits: std::cell::Cell::new(false), panel_part: false, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_arm: None, deck_cue_edit: None, deck_cue_press: None, deck_say: None, roll_content: 400.0,
+            mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), hub_edits: std::cell::Cell::new(false), panel_part: false, bezel_at: 0.0, seal_at: -9.0, linking: None, locking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_arm: None, deck_cue_edit: None, deck_cue_press: None, deck_say: None, roll_content: 400.0,
         }
     }
 
@@ -521,7 +520,7 @@ impl Stage {
         if self.sheet.take().is_some() {
             return true;
         }
-        if self.linking.take().is_some() || self.armed.take().is_some() {
+        if self.linking.take().is_some() || self.locking.take().is_some() || self.armed.take().is_some() {
             self.readout = None;
             return true;
         }
@@ -1165,12 +1164,6 @@ impl Stage {
                         halo(&pen, t.0, t.1, 3.3);
                     }
                 }
-                Sel::Cam(i) => {
-                    if let Some(m) = w.cams.iter().find(|p| p.id == i) {
-                        let t = cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix));
-                        halo(&pen, t.0, t.1, 3.3);
-                    }
-                }
                 Sel::Probe(i) => {
                     if let Some(pr) = w.probes.iter().find(|p| p.id == i) {
                         if w.probe_alive(pr) {
@@ -1198,6 +1191,17 @@ impl Stage {
                 Sel::Lfo(i) => {
                     if let Some(p) = w.lfos.iter().find(|p| p.id == i) {
                         halo(&pen, p.x, p.y, p.r + 2.4);
+                        // locked: a tether to the cog it turns with, rim to rim
+                        if let Some(c) = w.lfo_cog(p) {
+                            let (dx, dy) = (c.x - p.x, c.y - p.y);
+                            let d = dx.hypot(dy).max(1e-9);
+                            let (ux, uy) = (dx / d, dy / d);
+                            let (a, b) = (p.r + 3.0, d - c.radius() - 3.0);
+                            if b > a {
+                                pen.dashed(p.x + ux * a, p.y + uy * a, p.x + ux * b, p.y + uy * b, 1.0, alpha(pal().green, 0.7), 3.0, 3.0, 0.0);
+                            }
+                            halo(&pen, c.x, c.y, c.radius() + 2.4);
+                        }
                     }
                 }
                 _ => {}
@@ -1271,12 +1275,6 @@ impl Stage {
                 Sel::Arm(i) => {
                     if let Some(ai) = w.arms.iter().position(|o| o.id == i) {
                         let t = w.arm_tip(ai);
-                        ring(t.0, t.1, 7.0)
-                    }
-                }
-                Sel::Cam(i) => {
-                    if let Some(m) = w.cams.iter().find(|o| o.id == i) {
-                        let t = cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix));
                         ring(t.0, t.1, 7.0)
                     }
                 }
@@ -1357,7 +1355,6 @@ pub(crate) fn exists(w: &World, s: Sel) -> bool {
         Sel::Pad(i) => w.pads.iter().any(|o| o.id == i),
         Sel::Reader(i) => w.readers.iter().any(|o| o.id == i),
         Sel::Belt(i) => w.belts.iter().any(|o| o.id == i),
-        Sel::Cam(i) => w.cams.iter().any(|o| o.id == i),
         Sel::Pit(i) => w.pits.iter().any(|o| o.id == i),
         Sel::Probe(i) => w.probes.iter().any(|o| o.id == i),
         Sel::Field(i) => w.fields.iter().any(|o| o.id == i),

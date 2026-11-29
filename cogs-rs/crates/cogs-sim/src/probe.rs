@@ -1,4 +1,4 @@
-//! probe.js: a probe pins onto something that moves (an arm, a point on a cog, a cam's follower, a ball) and reads
+//! probe.js: a probe pins onto something that moves (an arm, a point on a cog, a ball, an LFO disc's reader) and reads
 //! one axis of its travel as 0..1, driving a synth's macro (a motion program) or, on any other voice, one knob set
 //! at each strike.
 
@@ -16,18 +16,19 @@ pub fn new_probe(id: u32) -> Probe {
     }
 }
 
-/// A cam's or probe's further links, as saved: [{"to":"reader:3","macro":2}, ...].
+/// A probe's or LFO's further links, as saved: [{"to":"reader:3","macro":2}, ...].
 pub fn links_out(more: &[MacroLink]) -> Value {
     Value::Array(more.iter().map(|l| json!({"to":target_key(l.to),"macro":l.macro_})).collect())
 }
-/// Read back what `links_out` wrote; parts that are gone are dropped later, by `relink`.
-pub fn links_in(v: Option<&Value>) -> Vec<MacroLink> {
+/// Read back what `links_out` wrote, at most `cap` (a probe's beside its first: MACRO_LINKS - 1; an LFO's, all of
+/// them: MACRO_LINKS); parts that are gone are dropped later, by `relink`.
+pub fn links_in(v: Option<&Value>, cap: usize) -> Vec<MacroLink> {
     let mut out = Vec::new();
     for l in v.and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
         let Some(to) = l.get("to").and_then(|t| t.as_str()).and_then(parse_key) else { continue };
         let m = to_int32(js_num(l.get("macro")));
         let l = MacroLink { to, macro_: clamp(if m == 0 { 1.0 } else { m as f64 }, 1.0, WAVE_MACROS as f64) as i64 };
-        if out.len() < MACRO_LINKS - 1 && !out.contains(&l) {
+        if out.len() < cap && !out.contains(&l) {
             out.push(l);
         }
     }
@@ -65,14 +66,14 @@ pub fn probes_in(j: &Map<String, Value>, next: &World) -> Vec<Probe> {
         let host = match p.get("host").and_then(|h| h.as_str()) {
             Some("arm") => Host::Arm,
             Some("cog") => Host::Cog,
-            Some("cam") => Host::Cam,
+            Some("lfo") => Host::Lfo,
             Some("ball") => Host::Ball,
             _ => continue,
         };
         let found = match host {
             Host::Arm => next.arms.iter().any(|o| o.id as f64 == on),
             Host::Cog => next.cogs.iter().any(|o| o.id as f64 == on),
-            Host::Cam => next.cams.iter().any(|o| o.id as f64 == on),
+            Host::Lfo => next.lfos.iter().any(|o| o.id as f64 == on),
             Host::Ball => next.pits.iter().any(|o| o.id as f64 == on),
         };
         if !found {
@@ -117,7 +118,7 @@ pub fn probes_in(j: &Map<String, Value>, next: &World) -> Vec<Probe> {
         pr.to = to;
         let m = to_int32(js_num(p.get("macro")));
         pr.macro_ = clamp(if m == 0 { 1.0 } else { m as f64 }, 1.0, WAVE_MACROS as f64) as i64;
-        pr.more = links_in(p.get("more"));
+        pr.more = links_in(p.get("more"), MACRO_LINKS - 1);
         pr.param = p.get("param").and_then(|x| x.as_str()).map(|s| s.to_string());
         pr.lo = clamp(or0("lo"), 0.0, 1.0);
         pr.hi = clamp(if matches!(p.get("hi"), None | Some(Value::Null)) { 1.0 } else { js_num(p.get("hi")) }, 0.0, 1.0);
@@ -134,8 +135,7 @@ impl World {
         match pr.host? {
             Host::Arm => Some(self.arms.get(o)?.cog_ix),
             Host::Cog => Some(o),
-            Host::Cam => Some(self.cams.get(o)?.cog_ix),
-            Host::Ball => None,
+            Host::Ball | Host::Lfo => None,
         }
     }
     pub fn probe_ball(&self, pr: &Probe) -> Option<&Ball> {
@@ -149,7 +149,7 @@ impl World {
         match pr.host {
             Some(Host::Arm) => self.arms.get(o).map_or(false, |a| a.id == pr.on),
             Some(Host::Cog) => self.cogs.get(o).map_or(false, |a| a.id == pr.on),
-            Some(Host::Cam) => self.cams.get(o).map_or(false, |a| a.id == pr.on),
+            Some(Host::Lfo) => self.lfos.get(o).map_or(false, |a| a.id == pr.on),
             Some(Host::Ball) => self.pits.get(o).map_or(false, |a| a.id == pr.on) && self.probe_ball(pr).is_some(),
             None => false,
         }
@@ -168,15 +168,36 @@ impl World {
         self.probes = probes;
     }
 
+    /// The LFO disc it rides, if it rides one.
+    pub fn probe_lfo(&self, pr: &Probe) -> Option<&crate::lfo::Lfo> {
+        if pr.host != Some(Host::Lfo) {
+            return None;
+        }
+        self.lfos.get(pr.on_ix?).filter(|l| l.id == pr.on)
+    }
+    /// The middle of what it rides (a cog's axle, a sphere's or an LFO disc's centre), which stands still.
+    pub fn probe_centre(&self, pr: &Probe) -> Option<(f64, f64)> {
+        let o = pr.on_ix?;
+        match pr.host? {
+            Host::Ball => self.pits.get(o).map(|p| (p.x, p.y)),
+            Host::Lfo => self.lfos.get(o).map(|l| (l.x, l.y)),
+            _ => self.probe_cog(pr).map(|ci| (self.cogs[ci].x, self.cogs[ci].y)),
+        }
+    }
+    /// Its table read at u (0 .. 1) of an LFO's table: stepped where the LFO's wave is.
+    fn lfo_tab_at(pr: &Probe, l: &crate::lfo::Lfo, u: f64) -> f64 {
+        let t = &pr.tab;
+        let n = t.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let x = (u - u.floor()) * n as f64;
+        let i = (x.floor() as usize) % n;
+        if l.stepped() { t[i] } else { t[i] + (t[(i + 1) % n] - t[i]) * (x - x.floor()) }
+    }
     /// Where the probe is when the cog it rides has turned to th.
     pub fn probe_point_at(&self, pr: &Probe, th: f64) -> (f64, f64) {
         let o = pr.on_ix.unwrap();
-        if pr.host == Some(Host::Cam) {
-            let m = &self.cams[o];
-            let l = self.cam_roll(m, m.at(m.u(th))) + 14.0;
-            let c = &self.cogs[m.cog_ix];
-            return (c.x + m.ang.cos() * l, c.y + m.ang.sin() * l);
-        }
         let c = &self.cogs[self.probe_cog(pr).unwrap()];
         let (ang, l) = if pr.host == Some(Host::Arm) {
             let a = &self.arms[o];
@@ -200,14 +221,13 @@ impl World {
                 k[5] = a.r0;
                 k[6] = a.len;
             }
-            Some(Host::Cam) => {
-                let m = &self.cams[o];
-                k[7] = m.ang;
-                k[8] = m.ver as f64;
-                k[9] = m.phase;
-                k[10] = self.cam_rb(m);
-                k[11] = m.stepped() as i32 as f64;
-                k[12] = m.prof.iter().fold(0.0, |h, x| h * 1.000003 + x);
+            Some(Host::Lfo) => {
+                let l = &self.lfos[o];
+                k[7] = l.id as f64;
+                k[8] = l.ver as f64;
+                k[9] = l.prof.len() as f64;
+                k[10] = l.r;
+                k[12] = l.prof.iter().fold(0.0, |h, x| h * 1.000003 + x);
             }
             _ => {}
         }
@@ -222,6 +242,21 @@ impl World {
             }
             let key = self.probe_key(pr);
             if key == pr.key {
+                continue;
+            }
+            // on an LFO's reader: its wave, point for point, scaled to its own travel (every axis reads the reader's
+            // way in and out)
+            if let Some(l) = self.probe_lfo(pr) {
+                let lo = l.prof.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = l.prof.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let span = hi - lo;
+                let tab: Vec<f64> = l.prof.iter().map(|v| if span > 1e-6 { to_fixed((v - lo) / span, 5) } else { 0.5 }).collect();
+                let (a, b) = (World::lfo_reader(l, lo), World::lfo_reader(l, hi));
+                let tbox = [-2.0, 2.0, b.1 - l.y, a.1 - l.y];
+                let pr = &mut self.probes[i];
+                pr.tab = tab;
+                pr.key = key;
+                pr.tbox = tbox;
                 continue;
             }
             let c = &self.cogs[self.probe_cog(pr).unwrap()];
@@ -276,6 +311,9 @@ impl World {
             let (x, y) = crate::pit::ball_at(b, self.clock.view);
             return self.ball_value(pr, x, y);
         }
+        if let Some(l) = self.probe_lfo(pr) {
+            return World::lfo_tab_at(pr, l, self.lfo_u_drawn(l));
+        }
         World::probe_tab_at(pr, self.render_th(self.probe_cog(pr).unwrap()))
     }
     /// Its value at sim time t (a strike being scheduled).
@@ -286,6 +324,9 @@ impl World {
         if let Some(b) = self.probe_ball(pr) {
             return self.ball_value(pr, b.x, b.y);
         }
+        if let Some(l) = self.probe_lfo(pr) {
+            return World::lfo_tab_at(pr, l, self.lfo_u(l, t));
+        }
         let c = &self.cogs[self.probe_cog(pr).unwrap()];
         World::probe_tab_at(pr, c.th + c.w * (t - self.clock.sim_t))
     }
@@ -293,6 +334,9 @@ impl World {
     pub fn probe_point(&self, pr: &Probe) -> (f64, f64) {
         if let Some(b) = self.probe_ball(pr) {
             return crate::pit::ball_at(b, self.clock.view);
+        }
+        if let Some(l) = self.probe_lfo(pr) {
+            return World::lfo_reader(l, l.at(self.lfo_u_drawn(l)));
         }
         self.probe_point_at(pr, self.render_th(self.probe_cog(pr).unwrap()))
     }
@@ -337,9 +381,14 @@ impl World {
                 lo: pr.lo, hi: pr.hi, glide: 0.03, sig: y.to_bits(),
             });
         }
+        let sig = pr.key.iter().fold(0u64, |h, x| h.wrapping_mul(1099511628211).wrapping_add(x.to_bits()));
+        if let Some(l) = self.probe_lfo(pr) {
+            // the LFO's own program, read through the probe's travel
+            let (t0, ph0, rate) = self.lfo_clock(l);
+            return Some(Motion { target: to, slot, from: MotionFrom::Probe(pr.id), table: &pr.tab, value: 0.0, step: l.stepped(), t0, ph0, rate, lo: pr.lo, hi: pr.hi, glide: 0.0, sig });
+        }
         let ci = self.probe_cog(pr)?;
         let c = &self.cogs[ci];
-        let sig = pr.key.iter().fold(0u64, |h, x| h.wrapping_mul(1099511628211).wrapping_add(x.to_bits()));
         let (t0, ph0, rate) = if self.clock.paused || c.w == 0.0 {
             (0.0, self.render_th(ci) / TAU, 0.0)
         } else {

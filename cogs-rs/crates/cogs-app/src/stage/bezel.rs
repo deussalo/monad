@@ -27,10 +27,9 @@ pub enum Key {
     Track(u32, &'static str),
     /// A deck disc's record: level, hold, flip.
     Deck(u32, &'static str),
-    Cam(u32, &'static str),
     Probe(u32, &'static str),
     Field(u32, &'static str),
-    /// An LFO disc: shape, sync, rate, phase, lo, hi.
+    /// An LFO disc: shape, sync, rate, phase, lo, hi, r.
     Lfo(u32, &'static str),
     Dot(u32, f64, f64, &'static str),
     Space(&'static str),
@@ -81,6 +80,8 @@ pub enum Act {
     Patch,
     /// Open a deck's sheet: its sample and loop.
     Deck,
+    /// An LFO disc: lock it to the next cog tapped (one cycle a turn), or free a locked one.
+    Lock(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -226,16 +227,6 @@ pub fn get(w: &World, k: &Key) -> Val {
                 "octave" => num(t.octave),
                 "range" => num(t.range),
                 _ => num(t.div),
-            },
-            None => num(0.0),
-        },
-        Key::Cam(id, key) => match w.cams.iter().find(|m| m.id == *id) {
-            Some(m) => match *key {
-                "shape" => Val::S(m.shape.clone()),
-                "phase" => num(m.phase),
-                "lo" => num(m.lo),
-                "hi" => num(m.hi),
-                _ => num(m.macro_ as f64),
             },
             None => num(0.0),
         },
@@ -389,19 +380,6 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                 }
                 t.trim_dots();
             }
-        }
-        Key::Cam(id, key) => {
-            if let Some(m) = w.cams.iter_mut().find(|m| m.id == *id) {
-                match (*key, v) {
-                    ("shape", Val::S(s)) => m.set_shape(&s),
-                    ("phase", _) => m.phase = x,
-                    ("lo", _) => m.lo = x,
-                    ("hi", _) => m.hi = x,
-                    ("macro", _) => m.macro_ = x as i64,
-                    _ => {}
-                }
-            }
-            return true;
         }
         Key::Probe(id, key) => {
             if let Some(p) = w.probes.iter_mut().find(|m| m.id == *id) {
@@ -644,35 +622,16 @@ impl Stage {
                 let what = if r.tines != 0.0 { "comb" } else { "reader" };
                 self.beside(w, ((r.x1, r.y1), (r.x2, r.y2)), 0.0, None, sec, s, (format!("{what} {i}"), voice_name(&r.voice)))
             }),
-            Some(s @ Sel::Cam(i)) => w.cams.iter().find(|o| o.id == i).map(|m| {
-                let k = |key| Key::Cam(i, key);
-                let mut shapes = cogs_sim::motion::CAM_SHAPE_NAMES.to_vec();
-                shapes.push("drawn");
-                let link = match m.to {
-                    Some(r) => format!("linked to reader {r}: tap to relink"),
-                    None if m.more.is_empty() => "link to a synth reader or a deck".into(),
-                    None => format!("turns {} macro{}: tap to link another", m.more.len(), if m.more.len() == 1 { "" } else { "s" }),
-                };
-                let sec = vec![
-                    Sector::choice("sweep", "shape", k("shape"), strs(&shapes), Fmt::Plain),
-                    Sector::num("odds", "phase", k("phase"), 0.0, 1.0, 0.01),
-                    Sector::num("level", "low", k("lo"), 0.0, 1.0, 0.01),
-                    Sector::num("level", "high", k("hi"), 0.0, 1.0, 0.01),
-                    Sector::step("knob", "macro", k("macro"), 1.0, 8.0, Fmt::Macro),
-                    Sector::action("link", link, Act::Link(s)),
-                ];
-                // placed by its cog, which stands still; the leader follows the moving follower
-                let c = &w.cogs[m.cog_ix];
-                let tip = cam_tip(m, c, w.render_th(m.cog_ix));
-                self.beside(w, ((c.x, c.y), (c.x, c.y)), c.radius(), Some(tip), sec, s, (format!("cam {i}"), m.shape.clone()))
-            }),
             Some(s @ Sel::Probe(i)) => w.probes.iter().find(|o| o.id == i).filter(|pr| w.probe_alive(pr)).map(|pr| {
                 let k = |key| Key::Probe(i, key);
-                let mut sec = vec![
-                    Sector::choice("sweep", "axis", k("axis"), strs(&["y", "x", "reach"]), Fmt::Axis),
+                // on an LFO disc's reader it reads the reach whatever its axis: no axis to choose
+                let mut sec = if pr.host == Some(cogs_sim::Host::Lfo) { vec![] } else {
+                    vec![Sector::choice("sweep", "axis", k("axis"), strs(&["y", "x", "reach"]), Fmt::Axis)]
+                };
+                sec.extend([
                     Sector::num("level", "low", k("lo"), 0.0, 1.0, 0.01),
                     Sector::num("level", "high", k("hi"), 0.0, 1.0, 0.01),
-                ];
+                ]);
                 let to_kind = pr.to.and_then(|t| w.voice(t)).map(|v| v.kind);
                 match to_kind {
                     _ if matches!(pr.to, Some(Part::Deck(_))) => sec.push(Sector::step("knob", "macro", k("macro"), 1.0, 8.0, Fmt::Macro)),
@@ -691,9 +650,10 @@ impl Stage {
                 };
                 sec.push(Sector::action("link", link, Act::Link(s)));
                 // placed by what it rides, which stands still
-                let (at, clear) = match w.probe_cog(pr) {
-                    Some(ci) => ((w.cogs[ci].x, w.cogs[ci].y), w.cogs[ci].radius()),
-                    None => {
+                let (at, clear) = match (w.probe_cog(pr), w.probe_lfo(pr)) {
+                    (Some(ci), _) => ((w.cogs[ci].x, w.cogs[ci].y), w.cogs[ci].radius()),
+                    (None, Some(l)) => ((l.x, l.y), l.r),
+                    (None, None) => {
                         let p = &w.pits[pr.on_ix.unwrap()];
                         ((p.x, p.y), p.w / 2.0)
                     }
@@ -708,15 +668,24 @@ impl Stage {
                     0 => "link to a synth or a deck".to_string(),
                     n => format!("turns {n} macro{}: tap to link another", if n == 1 { "" } else { "s" }),
                 };
-                let mut sec = vec![
-                    Sector::choice("sweep", "shape", k("shape"), strs(&LFO_SHAPES), Fmt::Plain),
-                    Sector::choice("tempo", "sync", k("sync"), strs(&syncs), Fmt::Plain),
-                ];
-                if l.sync == "free" { sec.push(Sector::num("tempo", "rate Hz", k("rate"), LFO_RATE_MIN, LFO_RATE_MAX, 0.001)) }
+                // a drawn table (a cam's, from an old machine) is one of its shapes while it has one
+                let mut shapes = LFO_SHAPES.to_vec();
+                if l.shape == LFO_DRAWN { shapes.push(LFO_DRAWN) }
+                let mut sec = vec![Sector::choice("sweep", "shape", k("shape"), strs(&shapes), Fmt::Plain)];
+                // locked to a cog it runs at that cog's turn: no rate of its own
+                if l.lock.is_none() {
+                    sec.push(Sector::choice("tempo", "sync", k("sync"), strs(&syncs), Fmt::Plain));
+                    if l.sync == "free" { sec.push(Sector::num("tempo", "rate Hz", k("rate"), LFO_RATE_MIN, LFO_RATE_MAX, 0.001)) }
+                }
+                let lock = match l.lock {
+                    Some(c) => format!("turns with cog {c}: tap to free"),
+                    None => "lock to a cog's turn".to_string(),
+                };
                 sec.extend([
                     Sector::num("odds", "phase", k("phase"), 0.0, 1.0, 0.01),
                     Sector::num("level", "low", k("lo"), 0.0, 1.0, 0.01),
                     Sector::num("level", "high", k("hi"), 0.0, 1.0, 0.01),
+                    Sector::action("lock", lock, Act::Lock(i)),
                     Sector::action("link", link, Act::Link(s)),
                 ]);
                 let at = (l.x, l.y);
@@ -943,9 +912,26 @@ impl Stage {
             match a {
                 Act::Link(o) => {
                     self.linking = Some(*o);
+                    self.locking = None;
                     self.buzz(6);
                     let say = if matches!(o, Sel::Probe(_)) { "tap a reader, pad, sphere or deck to drive it" } else { "tap a synth reader or a deck to link it" };
                     self.say(format!("{} {}: {say}", o.name(), super::shelf::sel_id(*o)), true);
+                }
+                Act::Lock(id) => {
+                    let id = *id;
+                    match w.lfos.iter().find(|l| l.id == id).and_then(|l| l.lock) {
+                        Some(c) => {
+                            w.lock_lfo(id, None);
+                            self.buzz(6);
+                            self.say(format!("lfo {id}: free of cog {c}, at its own rate"), false);
+                        }
+                        None => {
+                            self.locking = Some(id);
+                            self.linking = None;
+                            self.buzz(6);
+                            self.say(format!("lfo {id}: tap a cog to turn with it"), true);
+                        }
+                    }
                 }
                 Act::Share => self.share(w),
                 Act::Patch => {

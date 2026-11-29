@@ -7,7 +7,6 @@ use std::collections::VecDeque;
 
 pub const TAU: f64 = std::f64::consts::PI * 2.0;
 pub const TOOTH: f64 = 12.0;
-pub const CAM_N: usize = 64;
 pub const PROBE_N: usize = 128;
 pub const FIELD_SLOTS_N: usize = 8;
 pub const WAVE_MACROS: i64 = 8;
@@ -369,28 +368,6 @@ pub struct Belt {
 }
 
 #[derive(Clone, Debug)]
-pub struct Cam {
-    pub id: u32,
-    pub cog: u32,
-    pub ang: f64,
-    pub phase: f64,
-    pub shape: String,
-    pub prof: Vec<f64>,
-    /// The reader it turns a macro of.
-    pub to: Option<u32>,
-    /// 1-based macro slot.
-    pub macro_: i64,
-    /// The macros it turns beside its first (`to`, `macro_`): up to MACRO_LINKS in all.
-    pub more: Vec<MacroLink>,
-    pub lo: f64,
-    pub hi: f64,
-    /// Bumped when its profile changes.
-    pub ver: u32,
-    pub cog_ix: usize,
-    pub to_ix: Option<usize>,
-}
-
-#[derive(Clone, Debug)]
 pub struct Ball {
     pub id: u32,
     pub note: i32,
@@ -427,16 +404,17 @@ pub struct Pit {
 pub enum Host {
     Arm,
     Cog,
-    Cam,
     Ball,
+    /// An LFO disc's reader (where a cam's follower was): it moves in and out with the wave, and every axis reads that.
+    Lfo,
 }
 impl Host {
     pub fn name(self) -> &'static str {
         match self {
             Host::Arm => "arm",
             Host::Cog => "cog",
-            Host::Cam => "cam",
             Host::Ball => "ball",
+            Host::Lfo => "lfo",
         }
     }
 }
@@ -455,9 +433,9 @@ impl Axis {
         }
     }
 }
-/// How many macros one cam or probe may turn, its first link included.
+/// How many macros one probe or LFO may turn, its first link included.
 pub const MACRO_LINKS: usize = 64;
-/// One more macro a cam or probe turns: a synth part (or a deck) and its 1-based macro slot.
+/// One more macro a probe or LFO turns: a synth part (or a deck) and its 1-based macro slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroLink {
     pub to: Part,

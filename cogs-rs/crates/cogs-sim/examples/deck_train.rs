@@ -3,7 +3,7 @@ use cogs_sim::{CogKind, World};
 fn main() {
     let mut w = World::demo();
     let mut j = w.serialize();
-    for k in ["cogs", "arms", "pads", "readers", "belts", "cams", "pits", "probes", "fields"] { j[k] = serde_json::json!([]); }
+    for k in ["cogs", "arms", "pads", "readers", "belts", "pits", "probes", "fields"] { j[k] = serde_json::json!([]); }
     w.reload(&j).unwrap();
     let m = w.add_cog(CogKind::Motor, 0., 0., 1.);
     let r = w.cogs[0].radius();

@@ -162,7 +162,6 @@ fn main() {
             "pad" => Sel::Pad(id),
             "reader" => Sel::Reader(id),
             "arm" => Sel::Arm(id),
-            "cam" => Sel::Cam(id),
             "pit" => Sel::Pit(id),
             "probe" => Sel::Probe(id),
             "field" => Sel::Field(id),

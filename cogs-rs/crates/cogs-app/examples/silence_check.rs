@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 const SR: f64 = 48000.;
 fn main() {
     let mut j: Value = serde_json::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
-    for k in ["cogs", "arms", "pads", "readers", "belts", "cams", "pits", "probes", "fields"] { j[k] = json!([]); }
+    for k in ["cogs", "arms", "pads", "readers", "belts", "pits", "probes", "fields", "lfos"] { j[k] = json!([]); }
     let w = World::from_str(&j.to_string()).unwrap();
     let mut a = AudioSide::new(SR as f32);
     // first the default machine playing for a while, as a session would be, then every part taken away

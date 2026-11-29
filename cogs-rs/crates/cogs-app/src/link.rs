@@ -480,13 +480,6 @@ pub fn world_sig(w: &World) -> u64 {
     }
     h.usize(w.belts.len());
     for b in &w.belts { h.u32(b.id); h.u32(b.a); h.u32(b.b); h.bool(b.cross); }
-    h.usize(w.cams.len());
-    for m in &w.cams {
-        h.u32(m.id); h.u32(m.cog); h.f64(m.ang); h.f64(m.phase); h.str(&m.shape);
-        for &x in &m.prof { h.f64(x); }
-        match m.to { Some(id) => { h.byte(1); h.u32(id); } None => h.byte(0) }
-        h.i64(m.macro_); h.links(&m.more); h.f64(m.lo); h.f64(m.hi);
-    }
     h.usize(w.pits.len());
     for p in &w.pits {
         h.u32(p.id); h.f64(p.x); h.f64(p.y); h.f64(p.w); h.f64(p.h);
@@ -516,6 +509,9 @@ pub fn world_sig(w: &World) -> u64 {
     for l in &w.lfos {
         h.u32(l.id); h.f64(l.x); h.f64(l.y); h.f64(l.r); h.str(&l.shape); h.str(&l.sync);
         h.f64(l.rate); h.f64(l.phase); h.f64(l.lo); h.f64(l.hi); h.links(&l.more);
+        match l.lock { Some(id) => { h.byte(1); h.u32(id); } None => h.byte(0) }
+        // its table, drawn or a cam's under a named shape: either is sent as "prof"
+        h.usize(l.prof.len()); for &x in &l.prof { h.f64(x); }
     }
     h.bool(w.clock.paused);
     h.bool(w.clock.at_start);

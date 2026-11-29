@@ -1,9 +1,10 @@
-//! Deck knobs under automation, through the app's own audio path: a cam linked to a deck turns one of its macros, the
+//! Deck knobs under automation, through the app's own audio path: an LFO locked to a cog and linked to a deck turns
+//! one of its macros, the
 //! deck sheet's routes carry the macro to its knobs, and the audio side moves them smoothly.
 //!  - saves: a deck without routes saves as before (no new keys); one with them comes back the same
-//!  - links: a cam or probe links to a deck as to a synth (`add_macro_link`), on a free macro; its program targets the deck
-//!  - level: a square cam on M1, routed to the level, gates the deck (loud half a turn, quiet the other)
-//!  - no zipper: a fast cam routed to the level, or to the filter, leaves no steps in the output (the second
+//!  - links: an LFO or probe links to a deck as to a synth (`add_macro_link`), on a free macro; its program targets the deck
+//!  - level: a square LFO on M1, routed to the level, gates the deck (loud half a turn, quiet the other)
+//!  - no zipper: a fast LFO routed to the level, or to the filter, leaves no steps in the output (the second
 //!    difference stays at a pure sine's, where block steps of the same motion would show)
 //!  - pitch: M1 routed to pitch +12 st (of a 72 st sweep: 1/6) at rest 1 plays an octave up
 //!   cargo run -p cogs-app --release --example deck_mod_check
@@ -83,30 +84,31 @@ fn main() {
     edit_deck(&mut w, on, |d| d.mods = Default::default());
 
     // ---------- links ----------
-    // (on another cog: a cam on the deck's own disc would do as well, but a disc does not take a cam dropped on it)
+    // (an LFO locked to another cog, one cycle a turn of it)
     let pc = w.cogs.iter().find(|x| x.id != on && x.w != 0.0 && x.track.is_none()).unwrap().clone();
-    let cam = w.add_cam(pc.x + pc.radius() * 0.5, pc.y).unwrap();
-    let slot = w.add_macro_link(MotionFrom::Cam(cam), Part::Deck(on));
+    let cam = w.add_lfo(pc.x, pc.y + pc.radius() + 80.0);
+    assert!(w.lock_lfo(cam, Some(pc.id)));
+    let slot = w.add_macro_link(MotionFrom::Lfo(cam), Part::Deck(on));
     let mut got = Vec::new();
-    w.motions(&mut |m| if m.from == MotionFrom::Cam(cam) { got.push((m.target, m.slot)) });
-    ok &= say(slot == Ok(1) && got == vec![(Part::Deck(on), 0)], format!("a cam links to deck {on}: macro {slot:?}, programs {got:?}"));
+    w.motions(&mut |m| if m.from == MotionFrom::Lfo(cam) { got.push((m.target, m.slot)) });
+    ok &= say(slot == Ok(1) && got == vec![(Part::Deck(on), 0)], format!("a locked LFO links to deck {on}: macro {slot:?}, programs {got:?}"));
     let probe = w.add_probe(pc.x + pc.radius() * 0.5, pc.y, 1.0).unwrap();
     let ps = w.add_macro_link(MotionFrom::Probe(probe), Part::Deck(on));
     let back = World::from_str(&w.to_string()).unwrap();
     let pr = back.probes.iter().find(|p| p.id == probe).unwrap();
-    let cm = back.cams.iter().find(|m| m.id == cam).unwrap();
-    ok &= say(ps == Ok(2) && pr.to == Some(Part::Deck(on)) && cm.more.len() == 1 && cm.more[0].to == Part::Deck(on),
+    let cm = back.lfos.iter().find(|m| m.id == cam).unwrap();
+    ok &= say(ps == Ok(2) && pr.to == Some(Part::Deck(on)) && cm.more.len() == 1 && cm.more[0].to == Part::Deck(on) && cm.lock == Some(pc.id),
         format!("a probe takes the next free macro ({ps:?}); both links come back from the save"));
     w.remove(PartRef::Probe(probe));
     // a deck gone: the links come loose
     let mut gone = w.clone();
     gone.remove(PartRef::Cog(on));
-    ok &= say(gone.cams.iter().all(|m| m.more.is_empty()), "the deck removed, its links come loose".into());
+    ok &= say(gone.lfos.iter().filter(|m| m.id == cam).all(|m| m.more.is_empty()), "the deck removed, its links come loose".into());
 
-    // ---------- level: a square cam gates it ----------
+    // ---------- level: a square LFO gates it ----------
     let ci = w.cog_ix(on).unwrap();
     let turn = TAU / w.cogs[ci].w.abs();
-    if let Some(m) = w.cams.iter_mut().find(|m| m.id == cam) { m.set_shape("square") }
+    if let Some(m) = w.lfos.iter_mut().find(|m| m.id == cam) { m.set_shape("square") }
     let steady = play(&w, &tone, 3.0);
     edit_deck(&mut w, on, |d| d.mods.set(0, 0, -0.8 / 1.5));
     let gated = play(&w, &tone, 3.0);
@@ -114,18 +116,19 @@ fn main() {
     let lv = |x: &[f32]| { let v: Vec<f64> = x[(0.5 * SR) as usize..].chunks(win).map(rms).collect(); (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(0., f64::max)) };
     let (s0, s1) = lv(&steady);
     let (g0, g1) = lv(&gated);
-    ok &= say(s1 - s0 < 0.02 && s1 > 0.1, format!("unrouted, the cam leaves the level alone: rms {s0:.3} .. {s1:.3}"));
-    ok &= say(g0 < 0.01 && g1 > 0.15, format!("M1 → level −53%: the square cam gates it, rms {g0:.4} .. {g1:.3} (one turn {turn:.2} s)"));
+    ok &= say(s1 - s0 < 0.02 && s1 > 0.1, format!("unrouted, the LFO leaves the level alone: rms {s0:.3} .. {s1:.3}"));
+    ok &= say(g0 < 0.01 && g1 > 0.15, format!("M1 → level −53%: the square LFO gates it, rms {g0:.4} .. {g1:.3} (one turn {turn:.2} s)"));
 
-    // ---------- no zipper: a fast cam on the level, then on the filter ----------
-    // the cam on the fastest cog there is, a sine
+    // ---------- no zipper: a fast LFO on the level, then on the filter ----------
+    // locked to the fastest cog there is, a sine
     let fast = w.cogs.iter().filter(|x| x.id != on).max_by(|a, b| a.w.abs().total_cmp(&b.w.abs())).unwrap().clone();
-    let fcam = w.add_cam(fast.x + fast.radius() * 0.5, fast.y).unwrap();
-    w.cams.retain(|m| m.id != cam);
+    let fcam = w.add_lfo(fast.x, fast.y + fast.radius() + 80.0);
+    assert!(w.lock_lfo(fcam, Some(fast.id)));
+    w.remove(PartRef::Lfo(cam));
     // (M1 has a route now, so the link takes a free macro: routed afresh)
-    let fs = (w.add_macro_link(MotionFrom::Cam(fcam), Part::Deck(on)).unwrap() - 1) as u8;
+    let fs = (w.add_macro_link(MotionFrom::Lfo(fcam), Part::Deck(on)).unwrap() - 1) as u8;
     edit_deck(&mut w, on, |d| { d.mods.routes.clear(); d.mods.set(fs, 0, -0.8 / 1.5 * 0.5) });
-    let rate = w.cams.iter().find(|m| m.id == fcam).and_then(|m| w.cog(m.cog)).map_or(0.0, |c| c.w.abs()) / TAU;
+    let rate = w.lfos.iter().find(|m| m.id == fcam).and_then(|m| w.lfo_cog(m)).map_or(0.0, |c| c.w.abs()) / TAU;
     let pure = (2. * (std::f64::consts::PI * 440. / SR).sin()).powi(2);
     let lvl = play(&w, &tone, 3.0);
     let s = &lvl[SR as usize..];
@@ -137,7 +140,7 @@ fn main() {
     let stepped: Vec<f32> = st.iter().enumerate().map(|(i, v)| { let t = (i / blk * blk) as f64 / SR; let g = 1. - 0.5 * (0.5 - 0.5 * (TAU * rate * t).cos()); v * g as f32 }).collect();
     let (z, zs) = (steps(s), steps(&stepped));
     let span = { let v: Vec<f64> = s.chunks(win).map(rms).collect(); (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(0., f64::max)) };
-    ok &= say(span.1 > 1.6 * span.0 && z < pure * 1.15, format!("M1 → level, cam at {rate:.2} Hz: the level swings (rms {:.3} .. {:.3}); steps {:.5} against a pure sine's {pure:.5} (stepped once a block: {zs:.5}; peak {lo:.2})", span.0, span.1, z));
+    ok &= say(span.1 > 1.6 * span.0 && z < pure * 1.15, format!("M1 → level, LFO at {rate:.2} Hz: the level swings (rms {:.3} .. {:.3}); steps {:.5} against a pure sine's {pure:.5} (stepped once a block: {zs:.5}; peak {lo:.2})", span.0, span.1, z));
     edit_deck(&mut w, on, |d| { d.mods.routes.clear(); d.mods.set(fs, 2, -0.9); d.res = 0.3 });
     let flt = play(&w, &tone, 3.0);
     let s = &flt[SR as usize..];
@@ -146,7 +149,7 @@ fn main() {
     ok &= say(span.1 > 3.0 * span.0 && z < pure * 1.3, format!("M1 → filter −90%: the low-pass sweeps the tone (rms {:.4} .. {:.3}); steps {z:.5} against a pure sine's {pure:.5}", span.0, span.1));
 
     // ---------- pitch: an octave up, at rest ----------
-    w.cams.clear();
+    w.lfos.clear();
     edit_deck(&mut w, on, |d| { d.mods.routes.clear(); d.res = 0.0; d.mods.set(0, 1, 12.0 / 72.0); d.mods.mac[0] = 1.0 });
     let up = play(&w, &tone, 3.0);
     let f = hz(&up[SR as usize..]);

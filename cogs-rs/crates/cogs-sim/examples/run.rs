@@ -39,7 +39,7 @@ fn main() {
             }).or_default() += 1;
         }
         println!("{name}: {} parts loaded in {:?}; round trip {}; {} events in {secs} s ({} steps) in {:?}",
-            w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.cams.len() + w.pits.len() + w.probes.len() + w.fields.len(),
+            w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.lfos.len() + w.pits.len() + w.probes.len() + w.fields.len(),
             load, if same { "identical" } else { "DIFFERS" }, evs.len(), w.stats.steps, run);
         println!("  per source: {per:?}");
         for e in evs.iter().take(8) {

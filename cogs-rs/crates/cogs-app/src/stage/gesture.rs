@@ -23,7 +23,6 @@ pub(crate) enum Gesture {
     Bezel { i: usize, v0: super::bezel::Val, s0: (f64, f64), owner: Option<Sel> },
     /// A press that has done its work (a link made or cancelled).
     Nothing,
-    Cam(u32),
     Probe(u32),
     Field { id: u32, off: (f64, f64), edge: bool },
     /// An LFO disc: its body moves it, its rim sizes it.
@@ -82,7 +81,6 @@ impl Gesture {
     /// The part it acts on, for double taps and the group.
     pub(crate) fn owner(&self) -> Option<Sel> {
         Some(match *self {
-            Gesture::Cam(i) => Sel::Cam(i),
             Gesture::Probe(i) => Sel::Probe(i),
             Gesture::Field { id, .. } => Sel::Field(id),
             Gesture::Lfo { id, .. } => Sel::Lfo(id),
@@ -506,6 +504,12 @@ impl Stage {
                 return Gesture::Nothing;
             }
         }
+        if let Some(id) = self.locking.take() {
+            if !self.off_stage(s) {
+                self.lock_gesture(w, id, s);
+                return Gesture::Nothing;
+            }
+        }
         if let Some(kind) = self.armed {
             if !self.off_stage(s) {
                 let mut g = Gesture::Carry { kind, made: None, belt_a: None };
@@ -559,9 +563,6 @@ impl Stage {
             let (ux, uy) = (ang.cos(), ang.sin());
             let sd = seg_dist(p, c.x + ux * r0, c.y + uy * r0, c.x + ux * r1, c.y + uy * r1) * z + 10.0;
             near(sd, 22.0, Gesture::Arm { id: a.id, shaft: Some((a.a, (p.1 - c.y).atan2(p.0 - c.x))) });
-        }
-        for m in &w.cams {
-            near(d(cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix))) - 3.0 * z, 20.0, Gesture::Cam(m.id));
         }
         for pr in &w.probes {
             if w.probe_alive(pr) {
@@ -816,13 +817,6 @@ impl Stage {
                 if self.now > last.1 {
                     *v = (last.0 - s.0) / (self.now - last.1);
                     *last = (s.0, self.now);
-                }
-            }
-            Gesture::Cam(id) => {
-                self.scrap = self.scrap_at(s);
-                if let Some(m) = w.cams.iter_mut().find(|m| m.id == *id) {
-                    let c = &w.cogs[m.cog_ix];
-                    m.ang = (q.1 - c.y).atan2(q.0 - c.x);
                 }
             }
             Gesture::Probe(id) => {
@@ -1155,7 +1149,6 @@ impl Stage {
                     self.shelf_fling = Some((*v, self.now));
                 }
             }
-            Gesture::Cam(id) => self.end_scrap(w, PartRef::Cam(*id)),
             Gesture::Probe(id) => self.end_scrap(w, PartRef::Probe(*id)),
             Gesture::Field { id, edge, .. } => {
                 if *edge { self.changed(w, false) } else { self.end_scrap(w, PartRef::Field(*id)) }
@@ -1375,16 +1368,14 @@ impl Stage {
                 self.focus(w, Sel::Cog(*id), s);
                 true
             }
-            Gesture::Cam(id) => {
-                if let Some(m) = w.cams.iter().find(|m| m.id == *id) {
-                    self.focus(w, Sel::Cog(m.cog), s);
-                }
-                true
-            }
             Gesture::Probe(id) => {
                 if let Some(pr) = w.probes.iter().find(|p| p.id == *id) {
                     if w.probe_alive(pr) {
-                        let t = if pr.host == Some(Host::Ball) { Sel::Pit(pr.on) } else { Sel::Cog(w.cogs[w.probe_cog(pr).unwrap()].id) };
+                        let t = match pr.host {
+                            Some(Host::Ball) => Sel::Pit(pr.on),
+                            Some(Host::Lfo) => Sel::Lfo(pr.on),
+                            _ => Sel::Cog(w.cogs[w.probe_cog(pr).unwrap()].id),
+                        };
                         self.focus(w, t, s);
                     }
                 }
@@ -1701,20 +1692,6 @@ impl Stage {
                     *made = None;
                 }
             },
-            ("cam", Some(PartRef::Cam(id))) => match w.pick_cog(p.0, p.1, false, 0.0) {
-                Some(ci) => {
-                    let (cx, cy, cid) = (w.cogs[ci].x, w.cogs[ci].y, w.cogs[ci].id);
-                    if let Some(m) = w.cams.iter_mut().find(|m| m.id == id) {
-                        m.cog = cid;
-                        m.ang = (p.1 - cy).atan2(p.0 - cx);
-                    }
-                    w.solve();
-                }
-                None => {
-                    w.remove(PartRef::Cam(id));
-                    *made = None;
-                }
-            },
             ("probe", Some(PartRef::Probe(id))) => {
                 if let Some(i) = idx(&w.probes, |q| q.id == id) {
                     if !w.probe_attach(i, p.0, p.1, z, false) {
@@ -1723,10 +1700,9 @@ impl Stage {
                     }
                 }
             }
-            ("arm" | "cam" | "probe", None) => {
+            ("arm" | "probe", None) => {
                 let id = match *kind {
                     "arm" => w.add_arm(p.0, p.1).map(PartRef::Arm),
-                    "cam" => w.add_cam(p.0, p.1).map(PartRef::Cam),
                     _ => w.add_probe(p.0, p.1, z).map(PartRef::Probe),
                 };
                 if id.is_some() {
@@ -1821,8 +1797,8 @@ impl Stage {
         self.select(Some(o));
         self.reveal(w);
     }
-    /// The tap after a cam's or probe's link sector: a reader (a cam), or a reader, pad or sphere (a probe), takes the
-    /// link; anywhere else cancels it.
+    /// The tap after a probe's or LFO's link sector: a reader, pad, sphere or deck takes the link; anywhere else
+    /// cancels it.
     fn link_gesture(&mut self, w: &mut World, m: Sel, s: (f64, f64)) {
         let p = self.to_world(w, s);
         let z = w.s.zoom;
@@ -1851,11 +1827,10 @@ impl Stage {
                 take(20.0, 24.0, Part::Deck(c.id));
             }
         }
-        // a synth takes one more macro link (a cam or probe turns up to 64); a probe on any other voice drives a knob
+        // a synth takes one more macro link (a probe or LFO turns up to 64); a probe on any other voice drives a knob
         let mut add = |w: &mut World, from: cogs_sim::MotionFrom, o: Part| match w.add_macro_link(from, o) {
             Ok(slot) => {
                 let n = match from {
-                    cogs_sim::MotionFrom::Cam(id) => w.cams.iter().find(|m| m.id == id).map_or(0, |m| m.to.is_some() as usize + m.more.len()),
                     cogs_sim::MotionFrom::Probe(id) => w.probes.iter().find(|p| p.id == id).map_or(0, |p| p.to.is_some() as usize + p.more.len()),
                     cogs_sim::MotionFrom::Lfo(id) => w.lfos.iter().find(|o| o.id == id).map_or(0, |o| o.more.len()),
                 };
@@ -1865,7 +1840,6 @@ impl Stage {
             Err(why) => { self.say(format!("link: {why}"), false); false }
         };
         let ok = match (m, best) {
-            (Sel::Cam(c), Some((_, o @ (Part::Reader(_) | Part::Deck(_))))) => add(w, cogs_sim::MotionFrom::Cam(c), o),
             (Sel::Probe(pr), Some((_, o @ Part::Deck(_)))) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) if w.voice(o).map(|v| v.kind) == Some(cogs_sim::VoiceKind::Wave) => add(w, cogs_sim::MotionFrom::Probe(pr), o),
             (Sel::Probe(pr), Some((_, o))) => w.link_probe(pr, o),
@@ -1879,7 +1853,6 @@ impl Stage {
             if let Some((_, Part::Deck(id))) = best {
                 // a deck: its sheet, on its macros, the macro just linked armed, so a knob dragged routes it
                 let slot = match m {
-                    Sel::Cam(c) => w.cams.iter().find(|x| x.id == c).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id))).map(|l| l.macro_),
                     Sel::Probe(pr) => w.probes.iter().find(|x| x.id == pr).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id)).map(|l| l.macro_)
                         .or_else(|| (x.to == Some(Part::Deck(id))).then_some(x.macro_))),
                     Sel::Lfo(l) => w.lfos.iter().find(|x| x.id == l).and_then(|x| x.more.iter().rev().find(|l| l.to == Part::Deck(id))).map(|l| l.macro_),
@@ -1898,14 +1871,24 @@ impl Stage {
                         self.out.push(StageOut::OpenEditor("patch"));
                     }
                 }
-            } else if let Sel::Cam(_) = m {
-                if let Some((_, o)) = best {
-                    self.select(Some(super::gesture::sel_of_part(o)));
-                    self.out.push(StageOut::OpenEditor("patch"));
-                }
             }
         } else if best.is_none() {
             self.say("link: cancelled".into(), false);
+        }
+    }
+
+    /// The tap after an LFO's lock sector: a cog there takes it (one cycle a turn of that cog); anywhere else cancels.
+    fn lock_gesture(&mut self, w: &mut World, id: u32, s: (f64, f64)) {
+        let p = self.to_world(w, s);
+        let Some(ci) = w.pick_cog(p.0, p.1, false, 14.0 / w.s.zoom) else {
+            self.say("lock: cancelled".into(), false);
+            return;
+        };
+        let cog = w.cogs[ci].id;
+        if w.lock_lfo(id, Some(cog)) {
+            self.buzz(12);
+            self.say(format!("lfo {id}: one cycle a turn of cog {cog}"), false);
+            self.changed(w, true);
         }
     }
 
@@ -2203,7 +2186,6 @@ impl Stage {
             Key::P => Some("pad"),
             Key::R => Some("reader"),
             Key::K => Some("comb"),
-            Key::E => Some("cam"),
             Key::O => Some("sphere"),
             Key::Y => Some("probe"),
             Key::F => Some("field"),
@@ -2311,7 +2293,6 @@ pub(super) fn sel_of(p: PartRef) -> Sel {
         PartRef::Pad(i) => Sel::Pad(i),
         PartRef::Reader(i) => Sel::Reader(i),
         PartRef::Belt(i) => Sel::Belt(i),
-        PartRef::Cam(i) => Sel::Cam(i),
         PartRef::Pit(i) => Sel::Pit(i),
         PartRef::Probe(i) => Sel::Probe(i),
         PartRef::Field(i) => Sel::Field(i),
@@ -2357,11 +2338,6 @@ pub(super) fn box_select(w: &World, a: (f64, f64), b: (f64, f64)) -> Vec<Sel> {
     for (i, o) in w.arms.iter().enumerate() {
         if inside(w.arm_tip(i)) {
             g.push(Sel::Arm(o.id));
-        }
-    }
-    for m in &w.cams {
-        if inside(cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix))) {
-            g.push(Sel::Cam(m.id));
         }
     }
     for o in &w.probes {

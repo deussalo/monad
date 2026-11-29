@@ -1217,22 +1217,11 @@ impl Stage {
                     ui.end_row();
                 }
             }
-            Sel::Cam(id) => {
-                let k = |key| Key::Cam(id, key);
-                let mut shapes = cogs_sim::motion::CAM_SHAPE_NAMES.to_vec();
-                shapes.push("drawn");
-                ch |= choice_row_s(ui, "shape", &k("shape"), w, &shapes);
-                for (key, l) in [("phase", "phase"), ("lo", "low"), ("hi", "high")] {
-                    ch |= key_row(ui, l, &k(key), w, 0.0, 1.0, 0.01);
-                }
-                st |= link_rows(ui, w, cogs_sim::MotionFrom::Cam(id), false);
-                if let Some(m) = w.cams.iter().find(|m| m.id == id) {
-                    ro_row(ui, "travel", format!("{}%", (w.cam_lift(m) * 100.0).round()));
-                }
-            }
             Sel::Probe(id) => {
                 let k = |key| Key::Probe(id, key);
-                ch |= choice_row_s(ui, "axis", &k("axis"), w, &["y", "x", "reach"]);
+                if w.probes.iter().any(|p| p.id == id && p.host != Some(cogs_sim::Host::Lfo)) {
+                    ch |= choice_row_s(ui, "axis", &k("axis"), w, &["y", "x", "reach"]);
+                }
                 let targets: Vec<Part> = w.readers.iter().map(|o| Part::Reader(o.id)).chain(w.pads.iter().map(|o| Part::Pad(o.id))).chain(w.pits.iter().map(|o| Part::Pit(o.id)))
                     .chain(w.cogs.iter().filter(|c| c.is_deck()).map(|c| Part::Deck(c.id))).collect();
                 let cur = w.probes.iter().find(|p| p.id == id).and_then(|p| p.to);
@@ -1277,19 +1266,44 @@ impl Stage {
             Sel::Lfo(id) => {
                 use cogs_sim::lfo::*;
                 let k = |key| Key::Lfo(id, key);
-                ch |= choice_row_s(ui, "shape", &k("shape"), w, &LFO_SHAPES);
-                let syncs: Vec<&str> = LFO_SYNCS.iter().map(|s| s.0).collect();
-                ch |= choice_row_s(ui, "sync", &k("sync"), w, &syncs);
-                if w.lfos.iter().any(|l| l.id == id && l.sync == "free") {
-                    ch |= key_row(ui, "rate Hz", &k("rate"), w, LFO_RATE_MIN, LFO_RATE_MAX, 0.001);
+                let (drawn, lock) = w.lfos.iter().find(|l| l.id == id).map_or((false, None), |l| (l.shape == LFO_DRAWN, l.lock));
+                // a drawn table (a cam's, from an old machine) is one of its shapes while it has one
+                let mut shapes = LFO_SHAPES.to_vec();
+                if drawn { shapes.push(LFO_DRAWN) }
+                ch |= choice_row_s(ui, "shape", &k("shape"), w, &shapes);
+                // the cog it turns with (one cycle a turn), or its own rate
+                ui.label("turns with");
+                egui::ComboBox::from_id_salt("lfo-lock").selected_text(lock.map_or("its own rate".into(), |c| format!("cog {c}"))).show_ui(ui, |ui| {
+                    if ui.selectable_label(lock.is_none(), "its own rate").clicked() && lock.is_some() {
+                        st |= w.lock_lfo(id, None);
+                    }
+                    let cogs: Vec<u32> = w.cogs.iter().map(|c| c.id).collect();
+                    for c in cogs {
+                        if ui.selectable_label(lock == Some(c), format!("cog {c}")).clicked() && lock != Some(c) {
+                            st |= w.lock_lfo(id, Some(c));
+                        }
+                    }
+                });
+                ui.end_row();
+                if lock.is_none() {
+                    let syncs: Vec<&str> = LFO_SYNCS.iter().map(|s| s.0).collect();
+                    ch |= choice_row_s(ui, "sync", &k("sync"), w, &syncs);
+                    if w.lfos.iter().any(|l| l.id == id && l.sync == "free") {
+                        ch |= key_row(ui, "rate Hz", &k("rate"), w, LFO_RATE_MIN, LFO_RATE_MAX, 0.001);
+                    }
                 }
                 for (key, l) in [("phase", "phase"), ("lo", "low"), ("hi", "high")] {
                     ch |= key_row(ui, l, &k(key), w, 0.0, 1.0, 0.01);
                 }
                 st |= link_rows(ui, w, cogs_sim::MotionFrom::Lfo(id), false);
                 if let Some(l) = w.lfos.iter().find(|l| l.id == id) {
-                    let p = w.lfo_period(l);
-                    ro_row(ui, "cycle", if p >= 1.0 { format!("{p:.2} s") } else { format!("{:.0} ms", p * 1000.0) });
+                    // locked: a turn of its cog, at the speed it has now
+                    let p = match w.lfo_cog(l) { Some(c) if c.w != 0.0 => Some(std::f64::consts::TAU / c.w.abs()), Some(_) => None, None => Some(w.lfo_period(l)) };
+                    ro_row(ui, "cycle", match p {
+                        Some(p) if p >= 1.0 => format!("{p:.2} s"),
+                        Some(p) => format!("{:.0} ms", p * 1000.0),
+                        None => "its cog stands".into(),
+                    });
                     ro_row(ui, "value", format!("{}%", ((l.lo + (l.hi - l.lo) * w.lfo_value(l)) * 100.0).round()));
                 }
             }
@@ -1411,7 +1425,7 @@ impl Stage {
                 self.loaded(w);
                 self.fly_fit(w);
                 self.out.push(StageOut::Changed);
-                let n = w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.belts.len() + w.cams.len() + w.probes.len();
+                let n = w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.belts.len() + w.probes.len() + w.lfos.len();
                 format!("machine loaded: {n} part{}", if n == 1 { "" } else { "s" })
             }
             Err(e) => format!("not loaded: {e}"),
@@ -1506,18 +1520,16 @@ fn part_name(p: Part) -> String {
         Part::Deck(i) => format!("deck {i}"),
     }
 }
-/// A cam's or probe's synth macros, a row each (its synth, which macro, a cross to take it away), then a picker to
+/// A probe's or LFO's synth macros, a row each (its synth, which macro, a cross to take it away), then a picker to
 /// add one more, up to MACRO_LINKS. `skip_first`: its first link is a knob of another voice, shown elsewhere.
 fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_first: bool) -> bool {
     use cogs_sim::MotionFrom;
     let links: Vec<(Part, i64)> = match from {
-        MotionFrom::Cam(id) => w.cams.iter().find(|m| m.id == id).map(|m| m.to.map(|r| (Part::Reader(r), m.macro_)).into_iter().chain(m.more.iter().map(|l| (l.to, l.macro_))).collect()),
         MotionFrom::Probe(id) => w.probes.iter().find(|p| p.id == id).map(|p| p.to.map(|t| (t, p.macro_)).into_iter().chain(p.more.iter().map(|l| (l.to, l.macro_))).collect()),
         MotionFrom::Lfo(id) => w.lfos.iter().find(|o| o.id == id).map(|o| o.more.iter().map(|l| (l.to, l.macro_)).collect()),
     }.unwrap_or_default();
-    // the first link's place in `links`, when it is shown: a cam with none has no first entry at all
+    // the first link's place in `links`, when it is shown: a probe with none (and an LFO) has no first entry at all
     let has_first = match from {
-        MotionFrom::Cam(id) => w.cams.iter().any(|m| m.id == id && m.to.is_some()),
         MotionFrom::Probe(id) => w.probes.iter().any(|p| p.id == id && p.to.is_some()),
         MotionFrom::Lfo(_) => false,
     };
@@ -1544,10 +1556,9 @@ fn link_rows(ui: &mut egui::Ui, w: &mut World, from: cogs_sim::MotionFrom, skip_
     if n >= cogs_sim::MACRO_LINKS {
         ui.label(RichText::new(format!("{} macros: the most", cogs_sim::MACRO_LINKS)).color(pal().caption));
     } else {
-        let cams = matches!(from, MotionFrom::Cam(_));
         let synths: Vec<Part> = w.readers.iter().filter(|o| o.voice.kind == VoiceKind::Wave).map(|o| Part::Reader(o.id))
-            .chain(w.pads.iter().filter(|o| !cams && o.voice.kind == VoiceKind::Wave).map(|o| Part::Pad(o.id)))
-            .chain(w.pits.iter().filter(|o| !cams && o.voice.kind == VoiceKind::Wave).map(|o| Part::Pit(o.id)))
+            .chain(w.pads.iter().filter(|o| o.voice.kind == VoiceKind::Wave).map(|o| Part::Pad(o.id)))
+            .chain(w.pits.iter().filter(|o| o.voice.kind == VoiceKind::Wave).map(|o| Part::Pit(o.id)))
             .chain(w.cogs.iter().filter(|c| c.is_deck()).map(|c| Part::Deck(c.id))).collect();
         let mut add = None;
         egui::ComboBox::from_id_salt(("link-add", format!("{from:?}"))).selected_text(if n == 0 { "nothing: add a synth or deck" } else { "+ another macro" }).show_ui(ui, |ui| {

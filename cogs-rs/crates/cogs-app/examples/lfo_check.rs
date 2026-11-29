@@ -1,4 +1,5 @@
-//! The LFO disc: a part that runs on the machine's clock and turns synth macros and deck knobs as cams and probes do.
+//! The LFO disc: a part that runs on the machine's clock and turns synth macros and deck knobs as probes do
+//! (or, locked to a cog, one cycle a turn of it, as the cams it replaced did).
 //!  - saves: a world without one saves as before (no `lfos` key); one with comes back the same, links and all
 //!  - timing: a synced LFO's cycle is its division of the bar at the machine's bpm; a free one's is 1/rate
 //!  - program: what it sends (the motion) reads the same as the disc shows, at any time; it lines up with the bar
@@ -32,7 +33,8 @@ fn play(world: &World, tone: &[f32], secs: f64) -> Vec<f32> {
 fn deck_world() -> (World, u32, Vec<f32>) {
     let mut j: Value = serde_json::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
     j["SPACE"]["wet"] = json!(0);
-    for k in ["pads", "pits"] { j[k] = json!([]); }
+    // (its own LFOs, and the old cam it has, which loads as one: the one added here is the only one)
+    for k in ["pads", "pits", "cams", "lfos"] { j[k] = json!([]); }
     for r in j["readers"].as_array_mut().unwrap() { r["voice"] = json!({"kind":"kick","level":0}) }
     let probe = World::from_str(&j.to_string()).unwrap();
     let on = probe.readers[0].on.unwrap();
@@ -137,6 +139,49 @@ fn main() {
     p.motions(&mut |m| if m.from == MotionFrom::Lfo(id) { held = Some((m.rate, m.value_at(0.0), m.value_at(100.0))) });
     let (r, v0, v1) = held.unwrap();
     ok &= say(r == 0.0 && v0 == v1 && (v0 - p.lfo_value(&p.lfos[0])).abs() < 1e-3, format!("paused, it holds at {v0:.3} (rate {r})"));
+
+    // ---------- locked to a cog ----------
+    // one cycle a turn of the cog, from where its wave is when locked; the program reads as the disc shows; saved
+    // with it; free again (where it is) when unlocked or when its cog goes
+    let mut k = w.clone();
+    k.clock.view = k.clock.sim_t;
+    let lc = k.cogs.iter().find(|c| c.w != 0.0 && c.id != on).unwrap().id;
+    let val = |k: &World| k.lfo_value(k.lfos.iter().find(|l| l.id == id).unwrap());
+    let v0 = val(&k);
+    let locked = k.lock_lfo(id, Some(lc));
+    let v1 = val(&k);
+    ok &= say(locked && (v0 - v1).abs() < 1e-9, format!("locked to cog {lc}, it stays where it was: {v0:.4} → {v1:.4}"));
+    let turn = TAU / k.cog(lc).unwrap().w.abs();
+    let (mut worst, mut cyc) = (0.0f64, 0.0f64);
+    let t0 = k.clock.sim_t;
+    for i in 1..=12 {
+        let t = t0 + i as f64 * 0.137;
+        k.advance(t, &mut |_| {});
+        k.clock.view = k.clock.sim_t;
+        let l = k.lfos.iter().find(|l| l.id == id).unwrap();
+        let shown = l.lo + (l.hi - l.lo) * k.lfo_value(l);
+        let mut sent = None;
+        k.motions(&mut |m| if m.from == MotionFrom::Lfo(id) { sent = Some(m) });
+        let m = sent.unwrap();
+        worst = worst.max((m.value_at(k.clock.sim_t) - shown).abs());
+        for dt in [0.05, 0.3] {
+            let at = l.lo + (l.hi - l.lo) * l.at(k.lfo_u(l, k.clock.sim_t + dt));
+            worst = worst.max((m.value_at(k.clock.sim_t + dt) - at).abs());
+        }
+        let d = k.lfo_u(l, k.clock.sim_t + turn) - k.lfo_u(l, k.clock.sim_t);
+        cyc = cyc.max((d - d.round()).abs());
+    }
+    ok &= say(worst < 1e-3 && cyc < 1e-9, format!("running, the program reads as the disc shows (worst {worst:.2e}); a turn of its cog ({turn:.2} s) is a cycle ({cyc:.1e})"));
+    let back = World::from_str(&k.to_string()).unwrap();
+    let bl = back.lfos.iter().find(|l| l.id == id).unwrap();
+    ok &= say(bl.lock == Some(lc) && bl.lock_ix.is_some(), "the lock comes back from the save".into());
+    let v2 = val(&k);
+    k.lock_lfo(id, None);
+    let v3 = val(&k);
+    ok &= say(k.lfos.iter().any(|l| l.id == id && l.lock.is_none()) && (v2 - v3).abs() < 1e-9, format!("unlocked, it runs at its own rate from where it was: {v2:.4} → {v3:.4}"));
+    k.lock_lfo(id, Some(lc));
+    k.remove(PartRef::Cog(lc));
+    ok &= say(k.lfos.iter().any(|l| l.id == id && l.lock_ix.is_none()), "its cog removed, it runs free".into());
 
     // ---------- shapes ----------
     let mut bad = Vec::new();

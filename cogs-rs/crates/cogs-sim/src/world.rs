@@ -1,5 +1,6 @@
 //! The world, and its persistence: `serialize` / `deserialize` / `migrateSpace` / `climaxIn` from sim.js, with the
-//! cam, pit, probe and field parts of each from their own files.
+//! pit, probe, field and LFO parts of each from their own files. An older save's cams load as LFO discs locked to
+//! their cogs (`cams_in`).
 
 use crate::model::*;
 use crate::voice::{js_num, num, truthy};
@@ -21,7 +22,6 @@ pub struct World {
     pub pads: Vec<Pad>,
     pub readers: Vec<Reader>,
     pub belts: Vec<Belt>,
-    pub cams: Vec<Cam>,
     pub pits: Vec<Pit>,
     pub probes: Vec<Probe>,
     pub fields: Vec<Field>,
@@ -296,34 +296,9 @@ impl World {
                 comb_scale: s(r, "combScale", "major"), seat: None, on_ix: None, hits: 0, last_v: 0.0, last_midi: 0.0, flash: f64::NEG_INFINITY,
             });
         }
-        // cams: one on a missing cog is dropped, a link to a missing reader comes loose
-        let mut cams = Vec::new();
-        for mv in arr(j, "cams") {
-            let Some(m) = mv.as_object() else { continue };
-            let cogv = js_num(m.get("cog"));
-            if !(cogv.is_finite() && cogv >= 0.0 && has_cog(cogv as u32)) {
-                continue;
-            }
-            let mut o = crate::motion::new_cam(id(m));
-            o.cog = cogv as u32;
-            o.ang = f(m, "ang", 0.0);
-            o.phase = f(m, "phase", 0.0);
-            o.shape = s(m, "shape", "sine");
-            o.lo = f(m, "lo", 0.0);
-            o.hi = f(m, "hi", 1.0);
-            o.prof = match m.get("prof") {
-                Some(Value::Array(p)) if p.len() == CAM_N => p.iter().map(|x| {
-                    let v = js_num(Some(x));
-                    clamp(if v.is_nan() { 0.0 } else { v }, 0.0, 1.0)
-                }).collect(),
-                _ => crate::motion::cam_shape(if crate::motion::shape_known(&o.shape) { &o.shape } else { "sine" }),
-            };
-            o.macro_ = clamp(to_int32(js_num(m.get("macro"))) as f64, 1.0, WAVE_MACROS as f64) as i64;
-            o.more = crate::probe::links_in(m.get("more"));
-            let to = js_num(m.get("to"));
-            o.to = readers.iter().find(|r| r.id as f64 == to).map(|r| r.id);
-            cams.push(o);
-        }
+        // an older save's cams: one on a missing cog is dropped, a link to a missing reader comes loose; they become
+        // LFO discs locked to their cogs, below
+        let mut cams = cams_in(j, &cogs, &readers);
         // A save from before seats: a reader lying wholly on a disc is seated on it.
         let readers_j = arr(j, "readers");
         for (i, r) in readers.iter_mut().enumerate() {
@@ -355,9 +330,6 @@ impl World {
         // A save from before styluses: the readers on a deck become its styluses, and go.
         let gone = crate::deck::migrate_styluses(&mut cogs, &mut readers);
         for m in &mut cams {
-            if m.to.map_or(false, |t| gone.contains(&t)) {
-                m.to = None;
-            }
             m.more.retain(|l| !matches!(l.to, Part::Reader(t) if gone.contains(&t)));
         }
         // ball pits
@@ -367,9 +339,16 @@ impl World {
             pits.push(crate::pit::pit_in(p)?);
         }
         let mut next = World {
-            cogs, arms, belts, pads, readers, cams, pits, ..World::new()
+            cogs, arms, belts, pads, readers, pits, ..World::new()
         };
-        next.probes = crate::probe::probes_in(j, &next);
+        next.lfos = arr(j, "lfos").iter().filter_map(|v| v.as_object()).map(crate::lfo::lfo_in).collect();
+        for m in &cams {
+            let l = cam_lfo(&next, m);
+            next.lfos.push(l);
+        }
+        // a probe that rode a cam's follower rides that cam's LFO disc's reader now
+        let rehosted = rehost_cam_probes(j, &cams);
+        next.probes = crate::probe::probes_in(rehosted.as_ref().unwrap_or(j), &next);
         for p in &mut next.probes {
             if p.to.map_or(false, |t| matches!(t, Part::Reader(r) if gone.contains(&r))) {
                 p.to = None;
@@ -377,7 +356,6 @@ impl World {
             p.more.retain(|l| !matches!(l.to, Part::Reader(t) if gone.contains(&t)));
         }
         next.fields = arr(j, "fields").iter().filter_map(|v| v.as_object()).map(crate::field::field_in).collect();
-        next.lfos = arr(j, "lfos").iter().filter_map(|v| v.as_object()).map(crate::lfo::lfo_in).collect();
 
         // swap in
         self.cogs = std::mem::take(&mut next.cogs);
@@ -385,7 +363,6 @@ impl World {
         self.belts = std::mem::take(&mut next.belts);
         self.pads = std::mem::take(&mut next.pads);
         self.readers = std::mem::take(&mut next.readers);
-        self.cams = std::mem::take(&mut next.cams);
         self.pits = std::mem::take(&mut next.pits);
         self.probes = std::mem::take(&mut next.probes);
         self.fields = std::mem::take(&mut next.fields);
@@ -457,7 +434,6 @@ impl World {
             .chain(self.belts.iter().map(|o| o.id))
             .chain(self.pads.iter().map(|o| o.id))
             .chain(self.readers.iter().map(|o| o.id))
-            .chain(self.cams.iter().map(|o| o.id))
             .chain(self.pits.iter().map(|o| o.id))
             .chain(self.probes.iter().map(|o| o.id))
             .chain(self.fields.iter().map(|o| o.id))
@@ -516,13 +492,11 @@ impl World {
         let readers: Vec<Value> = self.readers.iter().map(|r| json!({"id":r.id,"on":r.on,"x1":num(r.x1),"y1":num(r.y1),"x2":num(r.x2),"y2":num(r.y2),
             "voice":r.voice.to_json(),"tines":num(r.tines),"combBase":num(r.comb_base),"combScale":r.comb_scale})).collect();
         let belts: Vec<Value> = self.belts.iter().map(|b| json!({"id":b.id,"a":b.a,"b":b.b,"cross":b.cross})).collect();
-        let cams: Vec<Value> = self.cams.iter().map(|m| json!({"id":m.id,"cog":m.cog,"ang":num(m.ang),"phase":num(m.phase),"shape":m.shape,
-            "prof":m.prof.iter().map(|x| num(*x)).collect::<Vec<_>>(),"to":m.to,"macro":m.macro_,"more":crate::probe::links_out(&m.more),"lo":num(m.lo),"hi":num(m.hi)})).collect();
         let pits: Vec<Value> = self.pits.iter().map(crate::pit::pit_out).collect();
         let probes: Vec<Value> = self.probes.iter().filter(|p| self.probe_alive(p)).map(|p| crate::probe::probe_out(p)).collect();
         let fields: Vec<Value> = self.fields.iter().map(crate::field::field_out).collect();
         let mut out = json!({"S":sj,"SPACE":self.space,"climax":self.climax,"view":view,"cogs":cogs,"arms":arms,"pads":pads,"readers":readers,
-            "belts":belts,"cams":cams,"pits":pits,"probes":probes,"fields":fields});
+            "belts":belts,"pits":pits,"probes":probes,"fields":fields});
         // only when there are any: a world without one saves as before
         if !self.lfos.is_empty() {
             out["lfos"] = Value::Array(self.lfos.iter().map(crate::lfo::lfo_out).collect());
@@ -574,8 +548,8 @@ impl World {
         }
     }
 
-    /// Resolve every id reference to an index. Arms, belts and cams on a missing cog are dropped, cam and probe
-    /// links to missing parts come loose (sim.js removeObj). A probe whose host is gone stays, dead, until
+    /// Resolve every id reference to an index. Arms and belts on a missing cog are dropped, an LFO locked to one runs
+    /// free, probe and LFO links to missing parts come loose (sim.js removeObj). A probe whose host is gone stays, dead, until
     /// `prune_probes` (as in the JS, it is not saved).
     pub fn relink(&mut self) {
         let cogs = &self.cogs;
@@ -589,13 +563,10 @@ impl World {
             b.a_ix = ix(b.a).unwrap();
             b.b_ix = ix(b.b).unwrap();
         }
-        self.cams.retain(|m| ix(m.cog).is_some());
-        let readers = &self.readers;
-        for m in &mut self.cams {
-            m.cog_ix = ix(m.cog).unwrap();
-            m.to_ix = m.to.and_then(|t| readers.iter().position(|r| r.id == t));
-            if m.to_ix.is_none() {
-                m.to = None;
+        for l in &mut self.lfos {
+            l.lock_ix = l.lock.and_then(ix);
+            if l.lock_ix.is_none() {
+                l.lock = None;
             }
         }
         for r in &mut self.readers {
@@ -605,8 +576,8 @@ impl World {
             p.on_ix = match p.host {
                 Some(Host::Arm) => self.arms.iter().position(|o| o.id == p.on),
                 Some(Host::Cog) => ix(p.on),
-                Some(Host::Cam) => self.cams.iter().position(|o| o.id == p.on),
                 Some(Host::Ball) => self.pits.iter().position(|o| o.id == p.on),
+                Some(Host::Lfo) => self.lfos.iter().position(|o| o.id == p.on),
                 None => None,
             };
         }
@@ -621,13 +592,6 @@ impl World {
         self.probes = probes;
         // further macro links to parts that have gone come loose
         let gone = |w: &World, l: &MacroLink| !w.part_exists(l.to);
-        for k in 0..self.cams.len() {
-            if self.cams[k].more.iter().any(|l| gone(self, l)) {
-                let mut more = std::mem::take(&mut self.cams[k].more);
-                more.retain(|l| !gone(self, l));
-                self.cams[k].more = more;
-            }
-        }
         for k in 0..self.probes.len() {
             if self.probes[k].more.iter().any(|l| gone(self, l)) {
                 let mut more = std::mem::take(&mut self.probes[k].more);
@@ -659,4 +623,143 @@ impl<'de> serde::Deserialize<'de> for World {
 
 pub(crate) fn new_trail() -> VecDeque<[f64; 3]> {
     VecDeque::with_capacity(256)
+}
+
+// ---------- an older save's cams ----------
+/// A cam as an older save has it: a profile on a cog, read by a follower at `ang`.
+struct OldCam {
+    id: u32,
+    cog: u32,
+    ang: f64,
+    phase: f64,
+    shape: String,
+    /// its profile, CAM_N points: as saved, else its named shape's (motion.js camShape)
+    prof: Vec<f64>,
+    more: Vec<MacroLink>,
+    lo: f64,
+    hi: f64,
+}
+const CAM_N: usize = 64;
+/// motion.js shapeAt: a cam's named shape at u (0 .. 1 of a turn); a name it did not know was a sine.
+fn cam_shape_at(name: &str, u: f64) -> f64 {
+    match name {
+        "ramp up" => u,
+        "ramp down" => 1.0 - u,
+        "triangle" => 1.0 - (2.0 * u - 1.0).abs(),
+        "square" => if u < 0.5 { 1.0 } else { 0.0 },
+        "steps 4" => (u * 4.0).floor() / 3.0,
+        "steps 8" => (u * 8.0).floor() / 7.0,
+        "random" => {
+            let k = (u * 8.0).floor();
+            let x = (k * 12.9898 + 78.233).sin() * 43758.5453;
+            x - x.floor()
+        }
+        _ => 0.5 - 0.5 * (TAU * u).cos(),
+    }
+}
+/// The saved cams: one on a missing cog is dropped; its first link (a reader) leads its others.
+fn cams_in(j: &Map<String, Value>, cogs: &[Cog], readers: &[Reader]) -> Vec<OldCam> {
+    let mut out = Vec::new();
+    for mv in arr(j, "cams") {
+        let Some(m) = mv.as_object() else { continue };
+        let cogv = js_num(m.get("cog"));
+        if !(cogv.is_finite() && cogv >= 0.0 && cogs.iter().any(|c| c.id == cogv as u32)) {
+            continue;
+        }
+        let shape = s(m, "shape", "sine");
+        let prof = match m.get("prof") {
+            Some(Value::Array(p)) if p.len() == CAM_N => p.iter().map(|x| {
+                let v = js_num(Some(x));
+                clamp(if v.is_nan() { 0.0 } else { v }, 0.0, 1.0)
+            }).collect(),
+            _ => (0..CAM_N).map(|i| to_fixed(cam_shape_at(&shape, i as f64 / CAM_N as f64), 3)).collect(),
+        };
+        let mut more = Vec::new();
+        let to = js_num(m.get("to"));
+        if let Some(r) = readers.iter().find(|r| r.id as f64 == to) {
+            more.push(MacroLink { to: Part::Reader(r.id), macro_: clamp(to_int32(js_num(m.get("macro"))) as f64, 1.0, WAVE_MACROS as f64) as i64 });
+        }
+        for l in crate::probe::links_in(m.get("more"), MACRO_LINKS - 1) {
+            if !more.contains(&l) { more.push(l) }
+        }
+        more.truncate(MACRO_LINKS);
+        out.push(OldCam { id: id(m), cog: cogv as u32, ang: f(m, "ang", 0.0), phase: f(m, "phase", 0.0), shape, prof, more,
+            lo: f(m, "lo", 0.0), hi: f(m, "hi", 1.0) });
+    }
+    out
+}
+/// The probes as saved, with any that rode a cam's follower moved onto the reader of the LFO disc that cam became;
+/// None when there are none such. It read the follower's travel along its axis, scaled to its own travel: the reader's
+/// way in and out is the same wave, turned over where the follower ran down the axis (lo and hi swapped for that).
+fn rehost_cam_probes(j: &Map<String, Value>, cams: &[OldCam]) -> Option<Map<String, Value>> {
+    let probes = j.get("probes")?.as_array()?;
+    if !probes.iter().any(|p| p.get("host").and_then(|h| h.as_str()) == Some("cam")) {
+        return None;
+    }
+    let mut out = j.clone();
+    let list: Vec<Value> = probes.iter().filter_map(|p| {
+        if p.get("host").and_then(|h| h.as_str()) != Some("cam") {
+            return Some(p.clone());
+        }
+        let on = js_num(p.get("on"));
+        let m = cams.iter().find(|m| m.id as f64 == on)?;
+        let flip = match p.get("axis").and_then(|a| a.as_str()) {
+            Some("reach") => false,
+            Some("x") => m.ang.cos() < 0.0,
+            _ => m.ang.sin() > 0.0,
+        };
+        let mut q = p.clone();
+        q["host"] = json!("lfo");
+        q["axis"] = json!("reach");
+        if flip {
+            let (lo, hi) = (q.get("lo").cloned().unwrap_or(json!(0)), q.get("hi").cloned().unwrap_or(json!(1)));
+            q["lo"] = hi;
+            q["hi"] = lo;
+        }
+        Some(q)
+    }).collect();
+    out.insert("probes".into(), Value::Array(list));
+    Some(out)
+}
+/// A cam as an LFO disc locked to its cog: its shape (a drawn or random one's profile as it was), its phase where its
+/// follower read it, its links; set down beside its cog where the follower stood, or the nearest clear place round it.
+fn cam_lfo(w: &World, m: &OldCam) -> crate::lfo::Lfo {
+    use crate::lfo::*;
+    let c = w.cogs.iter().find(|c| c.id == m.cog).expect("cams_in keeps cams on cogs there");
+    let r = 36.0;
+    let reach = c.radius() + r + 14.0;
+    let clear = |x: f64, y: f64| {
+        w.cogs.iter().all(|o| hypot(o.x - x, o.y - y) >= o.radius() + r + 6.0)
+            && w.pads.iter().all(|o| hypot(o.x - x, o.y - y) >= o.r + r + 6.0)
+            && w.pits.iter().all(|o| hypot(o.x - x, o.y - y) >= o.w / 2.0 + r + 6.0)
+            && w.lfos.iter().all(|o| hypot(o.x - x, o.y - y) >= o.r + r + 6.0)
+    };
+    let at = |k: i32| {
+        let a = m.ang + k as f64 * 0.35;
+        (c.x + a.cos() * reach, c.y + a.sin() * reach)
+    };
+    let (x, y) = (0..18).flat_map(|k| [k, -k]).map(at).find(|p| clear(p.0, p.1)).unwrap_or_else(|| at(0));
+    let mut l = new_lfo(m.id, to_fixed(x, 2), to_fixed(y, 2));
+    l.r = r;
+    // the cam's own table, read as it read it (stepped for its square, steps and random; else in a line), under the
+    // LFO shape that reads it so: what it played, it plays
+    let named = match m.shape.as_str() {
+        "sine" => "sine",
+        "ramp up" => "saw up",
+        "ramp down" => "saw down",
+        "triangle" => "triangle",
+        "square" => "square",
+        "steps 4" => "steps 4",
+        "steps 8" | "random" => "steps 8",
+        _ => LFO_DRAWN,
+    };
+    l.set_table(named, m.prof.clone());
+    l.ver = 0;
+    let ph = m.ang / TAU - m.phase;
+    l.phase = ph - ph.floor();
+    l.lo = clamp(m.lo, 0.0, 1.0);
+    l.hi = clamp(m.hi, 0.0, 1.0);
+    l.more = m.more.clone();
+    l.lock = Some(m.cog);
+    l
 }

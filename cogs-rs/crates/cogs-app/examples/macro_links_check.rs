@@ -1,4 +1,4 @@
-//! One cam or probe turning many synth macros, through the code the app runs:
+//! One LFO or probe turning many synth macros, through the code the app runs:
 //!   cargo run -p cogs-app --release --example macro_links_check
 use cogs_dsp::WavePatch;
 use cogs_sim::{MotionFrom, Part, World, MACRO_LINKS};
@@ -15,8 +15,9 @@ fn main() {
     let readers: Vec<u32> = w.readers.iter().map(|r| r.id).collect();
     assert!(readers.len() >= 2, "the default world has {} readers", readers.len());
     let c = w.cogs[0].clone();
-    let cam = w.add_cam(c.x, c.y).unwrap();
-    let from = MotionFrom::Cam(cam);
+    let cam = w.add_lfo(c.x, c.y + c.radius() + 80.0);
+    assert!(w.lock_lfo(cam, Some(c.id)));
+    let from = MotionFrom::Lfo(cam);
 
     // linking again adds a macro rather than moving the link
     let s1 = w.add_macro_link(from, Part::Reader(readers[0])).unwrap();
@@ -25,29 +26,30 @@ fn main() {
     assert_ne!(s1, s2, "a second macro on the same synth");
     let mut got: Vec<(Part, u8)> = Vec::new();
     w.motions(&mut |m| if m.from == from { got.push((m.target, m.slot)) });
-    println!("cam turns {got:?}");
+    println!("lfo turns {got:?}");
     assert_eq!(got.len(), 3);
     assert!(got.contains(&(Part::Reader(readers[0]), (s1 - 1) as u8)) && got.contains(&(Part::Reader(readers[0]), (s2 - 1) as u8)) && got.contains(&(Part::Reader(readers[1]), (s3 - 1) as u8)));
 
     // saved and read back, the links stay
     let back = World::from_str(&w.to_string()).unwrap();
-    let m = back.cams.iter().find(|m| m.id == cam).unwrap();
-    assert_eq!((m.to.is_some() as usize) + m.more.len(), 3, "the save keeps all three");
+    let m = back.lfos.iter().find(|m| m.id == cam).unwrap();
+    assert_eq!(m.more.len(), 3, "the save keeps all three");
+    assert_eq!(m.lock, Some(c.id), "and the lock");
 
     // a synth's 8 macros fill; past that it says no, and the cap of 64 holds across synths
     let mut n = 3;
     for &r in &readers { while w.add_macro_link(from, Part::Reader(r)).is_ok() { n += 1; } }
-    let m = w.cams.iter().find(|m| m.id == cam).unwrap();
+    let m = w.lfos.iter().find(|m| m.id == cam).unwrap();
     println!("after filling: {n} links over {} synths (cap {MACRO_LINKS})", readers.len());
-    assert_eq!(1 + m.more.len(), n);
+    assert_eq!(m.more.len(), n);
     assert!(n <= MACRO_LINKS && n == (8 * readers.len()).min(MACRO_LINKS));
 
-    // taking the first away promotes the next; a reader removed takes its links with it
-    w.remove_macro_link(from, 0);
-    assert!(w.cams.iter().find(|m| m.id == cam).unwrap().to.is_some());
+    // taking the first away (an LFO's links count from 1) leaves the rest; a reader removed takes its links with it
+    w.remove_macro_link(from, 1);
+    assert_eq!(w.lfos.iter().find(|m| m.id == cam).unwrap().more.len(), n - 1);
     w.remove(cogs_sim::PartRef::Reader(readers[1]));
-    let m = w.cams.iter().find(|m| m.id == cam).unwrap();
-    assert!(m.more.iter().all(|l| l.to != Part::Reader(readers[1])) && m.to != Some(readers[1]));
+    let m = w.lfos.iter().find(|m| m.id == cam).unwrap();
+    assert!(m.more.iter().all(|l| l.to != Part::Reader(readers[1])));
 
     // a probe too
     let c = w.cogs[0].clone();

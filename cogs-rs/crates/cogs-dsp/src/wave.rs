@@ -17,7 +17,7 @@ pub const WSLICE: usize = 32;
 pub const WVOICES: usize = 24;
 pub const WPOLY: usize = 16;
 pub const WSTREAMS: f64 = 64.;
-/// A cam's table has 64 points, a probe's 128.
+/// A motion's table: up to 128 points (an LFO's, a probe's).
 pub const MOTION_POINTS: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
@@ -187,12 +187,12 @@ impl CompiledPatch {
     }
 }
 
-/// A motion (a cam or a probe on a macro): a table read at a phase that moves linearly with the frame, mapped into
+/// A motion (an LFO or a probe on a macro): a table read at a phase that moves linearly with the frame, mapped into
 /// lo..hi, linear or stepped; posted once per change, evaluated every slice on the notes' own clock.
 #[derive(Clone, Copy, Debug)]
 pub struct MotionProg {
     pub table: [f32; MOTION_POINTS],
-    /// points used of `table` (64 for a cam, 128 for a probe, 1 for a ball's value)
+    /// points used of `table` (up to 128 for an LFO or a probe, 1 for a ball's value)
     pub len: usize,
     pub step: bool,
     /// the frame where the phase is ph0

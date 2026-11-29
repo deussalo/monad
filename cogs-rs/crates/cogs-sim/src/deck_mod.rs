@@ -1,6 +1,6 @@
 //! A deck's knobs as macro destinations, the way the wave synth's knobs are: a deck has eight macros (M1–M8, as a
 //! synth does), each with a resting value, and routes from a macro to a knob with a depth (-1 .. 1 of the knob's whole
-//! sweep). A cam, probe or LFO linked to the deck turns a macro (`MacroLink` to `Part::Deck`, the same motion programs
+//! sweep). A probe or LFO linked to the deck turns a macro (`MacroLink` to `Part::Deck`, the same motion programs
 //! a synth's macros take), and the audio side moves the knobs from there, smoothly (cogs-dsp deck.rs `DeckMod`).
 //!
 //! Saved inside the deck's own JSON, beside its other keys, only when set: `mac` (the macros' resting values) and
@@ -107,7 +107,7 @@ pub fn knob_moved(d: &Deck, k: usize, mac: &[f64; DECK_MACROS]) -> f64 {
 }
 
 impl crate::world::World {
-    /// Where deck cog `id`'s macros are at sim time t: each turned by a cam, probe or LFO linked to it, else at rest.
+    /// Where deck cog `id`'s macros are at sim time t: each turned by a probe or LFO linked to it, else at rest.
     pub fn deck_macros(&self, id: u32, t: f64) -> [f64; DECK_MACROS] {
         let mut m = self.cog(id).and_then(|c| c.deck()).map_or([0.0; DECK_MACROS], |d| d.mods.mac);
         let mut got = [false; DECK_MACROS];

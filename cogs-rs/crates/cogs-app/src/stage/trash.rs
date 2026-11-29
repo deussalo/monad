@@ -17,7 +17,7 @@ const BIN_GROW: f64 = 8.0;
 /// The gestures that carry a part about the stage, and so show the bin.
 fn carries(g: &Gesture) -> bool {
     match g {
-        Gesture::Group { .. } | Gesture::Carry { .. } | Gesture::Cam(_) | Gesture::Probe(_) | Gesture::Arm { .. } | Gesture::ArmBody(_) | Gesture::Belt(_) => true,
+        Gesture::Group { .. } | Gesture::Carry { .. } | Gesture::Probe(_) | Gesture::Arm { .. } | Gesture::ArmBody(_) | Gesture::Belt(_) => true,
         Gesture::Cog { .. } | Gesture::PitBox { .. } => true,
         Gesture::Shelf { mode, .. } => *mode == 1,
         Gesture::Field { edge, .. } => !*edge,
@@ -162,8 +162,8 @@ impl Stage {
     }
 }
 
-/// A part's middle and a radius that covers it, in world units; None for what has no body of its own to veil (a cam,
-/// a probe, a belt).
+/// A part's middle and a radius that covers it, in world units; None for what has no body of its own to veil (a
+/// probe, a belt).
 pub(super) fn part_disc(w: &World, o: Sel) -> Option<((f64, f64), f64)> {
     let seg = |x1: f64, y1: f64, x2: f64, y2: f64| (((x1 + x2) / 2.0, (y1 + y2) / 2.0), ((x2 - x1).hypot(y2 - y1) / 2.0).max(8.0));
     match o {

@@ -103,13 +103,12 @@ impl Stage {
         (self.cw - 32.0, self.shelf_top() - 32.0)
     }
 
-    /// The selection's editor: a disc's notes, a voice's patch, a cam's shape.
+    /// The selection's editor: a disc's notes, a voice's patch, a deck's sheet.
     pub fn editor_mode(&self, w: &World) -> Option<&'static str> {
         match self.sel? {
             Sel::Cog(i) if w.cog(i).map_or(false, |c| c.is_deck()) => Some("deck"),
             Sel::Cog(i) if w.cog(i).map_or(false, |c| c.track.is_some()) => Some("notes"),
             Sel::Pad(_) | Sel::Reader(_) | Sel::Pit(_) => Some("patch"),
-            Sel::Cam(_) => Some("shape"),
             _ => None,
         }
     }
@@ -559,10 +558,6 @@ impl Stage {
             }
             Gesture::Group { .. } => format!("move parts: {}", self.group.len()),
             Gesture::Marquee { .. } => format!("select parts: {}", self.group.len()),
-            Gesture::Cam(id) => {
-                let m = w.cams.iter().find(|m| m.id == *id)?;
-                format!("cam {} lift: {}%", m.id, (w.cam_lift(m) * 100.0).round())
-            }
             Gesture::Probe(id) => {
                 let pr = w.probes.iter().find(|m| m.id == *id)?;
                 let host = match pr.host {
@@ -609,7 +604,7 @@ impl Stage {
     }
 
     // ---------- copy and paste ----------
-    /// copyParts: a copied cog takes its arms and cams; a belt comes when both its cogs do.
+    /// copyParts: a copied cog takes its arms and the LFOs locked to it; a belt comes when both its cogs do.
     pub(super) fn copy_parts(&mut self, w: &World) -> bool {
         let items: Vec<Sel> = if !self.group.is_empty() { self.group.clone() } else { self.sel.into_iter().filter(|s| !matches!(s, Sel::Dot { .. })).collect() };
         if items.is_empty() {
@@ -622,8 +617,8 @@ impl Stage {
         self.clip = Some(json!({
             "cogs": list("cogs", &|v| has(v, "id")), "arms": list("arms", &|v| has(v, "id") || has(v, "cog")), "pads": list("pads", &|v| has(v, "id")),
             "readers": list("readers", &|v| has(v, "id")),
-            "belts": list("belts", &|v| has(v, "a") && has(v, "b")), "cams": list("cams", &|v| has(v, "id") || has(v, "cog")),
-            "pits": list("pits", &|v| has(v, "id")), "fields": list("fields", &|v| has(v, "id")), "lfos": list("lfos", &|v| has(v, "id")),
+            "belts": list("belts", &|v| has(v, "a") && has(v, "b")),
+            "pits": list("pits", &|v| has(v, "id")), "fields": list("fields", &|v| has(v, "id")), "lfos": list("lfos", &|v| has(v, "id") || has(v, "lock")),
         }));
         true
     }
@@ -693,27 +688,24 @@ impl Stage {
         for o in c["readers"].as_array_mut().unwrap() {
             o["on"] = json!(look(&map, o["on"].as_u64()));
         }
-        let live: Vec<u64> = w.cogs.iter().map(|c| c.id as u64).collect();
-        for k in ["arms", "cams"] {
-            let arr = c[k].as_array_mut().unwrap();
-            arr.retain(|a| a["cog"].as_u64().map_or(false, |i| look(&map, Some(i)).is_some() || live.contains(&i)));
-            for a in arr.iter_mut() {
-                match look(&map, a["cog"].as_u64()) {
-                    Some(n) => a["cog"] = json!(n),
-                    None => bump(a, if k == "arms" { "a" } else { "ang" }, 0.4),
-                }
-                if k == "cams" {
-                    if let Some(n) = look(&map, a["to"].as_u64()) {
-                        a["to"] = json!(n);
-                    }
-                }
+        // an LFO pasted with the cog it is locked to turns with the copy (else with the cog it had, still there)
+        for o in c["lfos"].as_array_mut().unwrap() {
+            if let Some(n) = look(&map, o["lock"].as_u64()) {
+                o["lock"] = json!(n);
             }
         }
-        for k in ["arms", "cams"] {
-            for a in c[k].as_array_mut().unwrap() {
-                let id = fresh(a["id"].as_u64().unwrap_or(0), &mut map);
-                a["id"] = json!(id);
+        let live: Vec<u64> = w.cogs.iter().map(|c| c.id as u64).collect();
+        let arr = c["arms"].as_array_mut().unwrap();
+        arr.retain(|a| a["cog"].as_u64().map_or(false, |i| look(&map, Some(i)).is_some() || live.contains(&i)));
+        for a in arr.iter_mut() {
+            match look(&map, a["cog"].as_u64()) {
+                Some(n) => a["cog"] = json!(n),
+                None => bump(a, "a", 0.4),
             }
+        }
+        for a in c["arms"].as_array_mut().unwrap() {
+            let id = fresh(a["id"].as_u64().unwrap_or(0), &mut map);
+            a["id"] = json!(id);
         }
         for b in c["belts"].as_array_mut().unwrap() {
             b["a"] = json!(look(&map, b["a"].as_u64()));
@@ -799,7 +791,7 @@ impl Stage {
 
 pub(super) fn sel_id(s: Sel) -> u32 {
     match s {
-        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::Belt(i) | Sel::Cam(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) | Sel::Lfo(i) => i,
+        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::Belt(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) | Sel::Lfo(i) => i,
         Sel::Dot { cog, .. } => cog,
     }
 }

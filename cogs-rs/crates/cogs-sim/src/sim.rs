@@ -359,14 +359,6 @@ impl World {
             mix(pr.r.to_bits());
             mix(pr.a.to_bits());
         }
-        mix(self.cams.len() as u64);
-        for m in &self.cams {
-            mix(m.cog_ix as u64);
-            mix(m.ang.to_bits());
-            mix(m.ver as u64);
-            mix(m.phase.to_bits());
-            mix(m.stepped() as u64);
-        }
         h
     }
 

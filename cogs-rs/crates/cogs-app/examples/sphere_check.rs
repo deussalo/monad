@@ -19,8 +19,10 @@ fn world() -> (World, u32, u32, u32) {
     w.set_paused(false);
     let reader = w.readers[0].id;
     let c = w.cogs[0].clone();
-    let cam = w.add_cam(c.x, c.y).expect("a cam on the first cog");
-    assert!(w.link_cam(cam, reader));
+    // an LFO locked to the first cog, on the reader's first macro
+    let cam = w.add_lfo(c.x, c.y + c.radius() + 80.0);
+    assert!(w.lock_lfo(cam, Some(c.id)));
+    assert!(w.add_macro_link(cogs_sim::MotionFrom::Lfo(cam), Part::Reader(reader)).is_ok());
     w.solve();
     let pit = w.add_pit(900., 900.);
     let p = w.pits.iter_mut().find(|p| p.id == pit).unwrap();
@@ -60,11 +62,11 @@ fn main() {
     }
     println!("sphere: notes retune at once, the frame carries its balls, the worklet follows");
 
-    // a turning cam moves its macro, and the editor can read it from the world alone
-    let slot = (ui.cams[0].macro_ - 1) as u8;
+    // a locked LFO, its cog turning, moves its macro, and the editor can read it from the world alone
+    let slot = (ui.lfos[0].more[0].macro_ - 1) as u8;
     let vals: Vec<f64> = (0..8).map(|i| { ui.advance(i as f64 * 0.11, &mut |_| {}); ui.macro_value(Part::Reader(reader), slot, ui.clock.sim_t).unwrap() }).collect();
     assert!(vals.iter().cloned().fold(f64::MIN, f64::max) - vals.iter().cloned().fold(f64::MAX, f64::min) > 0.05, "{vals:?}");
-    println!("cam macro over time: {:?}", vals.iter().map(|v| (v * 100.).round() / 100.).collect::<Vec<_>>());
+    println!("lfo macro over time: {:?}", vals.iter().map(|v| (v * 100.).round() / 100.).collect::<Vec<_>>());
 
     // the audio's word on the routed knobs: only while watched, moving while a note sounds
     let mut seen: Vec<Vec<f64>> = Vec::new();

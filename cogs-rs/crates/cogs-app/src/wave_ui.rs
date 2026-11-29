@@ -107,7 +107,7 @@ pub struct WaveEditor {
     pub safe_bottom: f32,
     /// Where the audio has the part's modulated knobs now, on its newest note: (knob, position 0..1). Set by the app.
     pub live: Vec<(u16, f32)>,
-    /// The macros a cam or probe is turning, and to where.
+    /// The macros a probe or LFO is turning, and to where.
     driven: [Option<f64>; WAVE_MACROS],
     pub part: Part,
     p: WavePatch,
@@ -377,7 +377,7 @@ impl WaveEditor {
     }
 
     // ---------- the knob ----------
-    /// The macro this knob is, if a cam or probe is turning it: where it has it.
+    /// The macro this knob is, if a probe or LFO is turning it: where it has it.
     fn driven_at(&self, i: usize) -> Option<f64> {
         i.checked_sub(P_MAC0).filter(|&m| m < WAVE_MACROS).and_then(|m| self.driven[m])
     }

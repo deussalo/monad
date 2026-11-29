@@ -131,7 +131,7 @@ fn main() {
     }
     for (i, m) in [48., 55., 63.].iter().enumerate() { mix.push(at(note(2, 50 + i as u32, *m, 0.5, 3.5), 0.)); }
     mix.push(at(Cmd::Modal { at: 0, key: 99, voice: bell, midi: 79., amp: 0.5, pan: -0.4, x: 0.8, hold: 0., dark: 0., sends: Sends::default() }, 2.));
-    // a patch edited while it plays, another part removed, a cam on the pluck's macro
+    // a patch edited while it plays, another part removed, a motion on the pluck's macro
     mix.push(at(patch(1, "wobble"), 3.)); mix.push(at(Cmd::RemovePart { part: 2 }, 5.));
     let mut table = [0f32; cogs_dsp::wave::MOTION_POINTS]; for (i, x) in table.iter_mut().enumerate().take(64) { *x = (i as f32 / 64.).sin(); }
     mix.push(at(Cmd::Motion { part: 1, slot: 0, prog: Some(MotionProg { table, len: 64, step: false, f0: 0., ph0: 0., rate: 0.5, lo: 0., hi: 1., glide: 0. }) }, 1.));

@@ -416,7 +416,7 @@ impl Stage {
                 }
                 if self.confirm_button(ui, "clear", "clear the machine", "tap again", half) {
                     let mut j = w.serialize();
-                    for k in ["cogs", "arms", "pads", "readers", "belts", "cams", "pits", "probes", "fields"] {
+                    for k in ["cogs", "arms", "pads", "readers", "belts", "pits", "probes", "fields", "lfos"] {
                         j[k] = serde_json::json!([]);
                     }
                     if w.reload(&j).is_ok() {
@@ -470,8 +470,8 @@ impl Stage {
                 });
                 legend(ui, "stats");
                 ui.label(RichText::new(format!("t={:.2} {} · events {} · steps {}", w.clock.view, if w.clock.paused { "paused" } else { "run" }, w.stats.events, w.stats.steps)).size(12.5).color(t.caption));
-                ui.label(RichText::new(format!("world: c{} a{} p{} r{} b{} cam{} sph{} pr{} fx{}", w.cogs.len(), w.arms.len(), w.pads.len(), w.readers.len(), w.belts.len(),
-                    w.cams.len(), w.pits.len(), w.probes.len(), w.fields.len())).size(12.5).color(t.caption));
+                ui.label(RichText::new(format!("world: c{} a{} p{} r{} b{} sph{} pr{} fx{} lfo{}", w.cogs.len(), w.arms.len(), w.pads.len(), w.readers.len(), w.belts.len(),
+                    w.pits.len(), w.probes.len(), w.fields.len(), w.lfos.len())).size(12.5).color(t.caption));
                 legend(ui, "json");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("export").clicked() {

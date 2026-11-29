@@ -1,4 +1,4 @@
-//! Every part's picture, from stage.js draw*(), motion.js drawCam, pit.js drawPit/drawBall, probe.js drawProbe and
+//! Every part's picture, from stage.js draw*(), pit.js drawPit/drawBall, probe.js drawProbe and
 //! field.js drawField. Lengths are world units; widths are screen px, as the canvas's PX.
 
 use super::pen::*;
@@ -636,54 +636,6 @@ pub fn halo(pen: &Pen, x: f64, y: f64, r: f64) {
     pen.circle(x, y, r + 3.0 * pen.px(), 1.5, pal().sel);
 }
 
-// ---------- the cam ----------
-pub fn cam_rb(c: &Cog) -> f64 {
-    (c.radius() * 0.78).max(8.0)
-}
-pub fn draw_cam(pen: &Pen, m: &cogs_sim::Cam, c: &Cog, th: f64) {
-    let px = pen.px();
-    let rb = cam_rb(c);
-    let roll = |y: f64| rb * (0.45 + 0.55 * y);
-    let n = cogs_sim::CAM_N;
-    let mut pts = Vec::with_capacity(n);
-    let w0 = th + TAU * m.phase;
-    let dw = TAU / n as f64;
-    let (dc, ds) = (dw.cos(), dw.sin());
-    let (mut ca, mut sa) = (w0.cos(), w0.sin());
-    for i in 0..n {
-        let r = roll(m.prof[i]);
-        pts.push(pen.at(c.x + ca * r, c.y + sa * r));
-        let nca = ca * dc - sa * ds;
-        sa = sa * dc + ca * ds;
-        ca = nca;
-    }
-    pen.closed(pts, 1.5, alpha(pal().hot, 0.85));
-    let mut lo = 0;
-    for i in 1..n {
-        if m.prof[i] < m.prof[lo] {
-            lo = i;
-        }
-    }
-    let w = th + TAU * (lo as f64 / n as f64 + m.phase);
-    let r = roll(m.prof[lo]);
-    pen.fill(c.x + w.cos() * r, c.y + w.sin() * r, 1.8 * px, pal().hot);
-    let y = m.at(m.u(th));
-    let r = roll(y);
-    let (ca, sa) = (m.ang.cos(), m.ang.sin());
-    pen.line(c.x + ca * r, c.y + sa * r, c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.0, pal().fg);
-    pen.circle(c.x + ca * r, c.y + sa * r, 2.2 * px, 1.0, pal().fg);
-    pen.fill(c.x + ca * (r + 14.0), c.y + sa * (r + 14.0), 2.6 * px, pal().fg);
-    let (g0, g1) = (roll(0.0) + 14.0, roll(1.0) + 14.0);
-    for s in [-1.0, 1.0] {
-        pen.line(c.x + ca * g0 + s * sa * 4.0 * px, c.y + sa * g0 - s * ca * 4.0 * px, c.x + ca * g1 + s * sa * 4.0 * px, c.y + sa * g1 - s * ca * 4.0 * px, 1.0, pal().dim);
-    }
-}
-pub fn cam_tip(m: &cogs_sim::Cam, c: &Cog, th: f64) -> (f64, f64) {
-    let rb = cam_rb(c);
-    let r = rb * (0.45 + 0.55 * m.at(m.u(th))) + 14.0;
-    (c.x + m.ang.cos() * r, c.y + m.ang.sin() * r)
-}
-
 // ---------- the ball pit ----------
 pub fn draw_pit(pen: &Pen, x: f64, y: f64, w: f64, flash: f64) {
     let r = w / 2.0;
@@ -824,14 +776,9 @@ pub fn draw_probe(pen: &Pen, w: &World, pr: &cogs_sim::Probe) {
     let q = w.probe_point(pr);
     let y = w.probe_now(pr);
     let g = 8.0 * px;
-    if pr.axis == cogs_sim::Axis::Reach {
-        let c = if pr.host == Some(Host::Ball) {
-            let p = &w.pits[pr.on_ix.unwrap()];
-            (p.x, p.y)
-        } else {
-            let c = &w.cogs[w.probe_cog(pr).unwrap()];
-            (c.x, c.y)
-        };
+    // on an LFO disc's reader every axis reads its reach: in and out with the wave
+    if pr.axis == cogs_sim::Axis::Reach || pr.host == Some(Host::Lfo) {
+        let c = w.probe_centre(pr).unwrap_or(q);
         pen.dashed(c.0, c.1, q.0, q.1, 1.0, alpha(pal().sel, 0.5), 2.0, 3.0, 0.0);
     } else {
         let (x0, x1, y0, y1) = if pr.host == Some(Host::Ball) {
@@ -913,16 +860,39 @@ pub fn lfo_face(pen: &Pen, l: &cogs_sim::lfo::Lfo, u_now: f64, live: bool) {
     pen.line(x, y - r - 2.0 * px, x, y - r + 6.0 * px, 2.0, pal().fg);
     pen.fill(x, y - rad(v), 3.0 * px, pal().hot);
 }
+/// A locked LFO's teeth: short ticks just outside its rim, at its cog's angle th.
+pub fn lfo_teeth(pen: &Pen, l: &cogs_sim::lfo::Lfo, th: f64) {
+    const N: usize = 24;
+    let (r0, r1) = (l.r + 0.6, l.r + 3.0);
+    let ink = alpha(pal().green, 0.7);
+    let da = TAU / N as f64;
+    let (dc, ds) = (da.cos(), da.sin());
+    let (mut ca, mut sa) = (th.cos(), th.sin());
+    for _ in 0..N {
+        pen.line(l.x + ca * r0, l.y + sa * r0, l.x + ca * r1, l.y + sa * r1, 1.5, ink);
+        let nca = ca * dc - sa * ds;
+        sa = sa * dc + ca * ds;
+        ca = nca;
+    }
+}
 pub fn fmt_rate(hz: f64) -> String {
     if hz >= 10.0 { format!("{hz:.1}") } else if hz >= 1.0 { format!("{hz:.2}") } else { format!("{hz:.3}") }
 }
 pub fn draw_lfo(pen: &Pen, w: &World, l: &cogs_sim::lfo::Lfo) {
     if pen.visible_circle(l.x, l.y, l.r, 20.0) {
-        lfo_face(pen, l, w.lfo_u_drawn(l), !l.more.is_empty());
-        // its rate under it, small (the face is the wave's)
+        lfo_face(pen, l, w.lfo_u_drawn(l), !l.more.is_empty() || w.probes.iter().any(|p| p.host == Some(Host::Lfo) && p.on == l.id));
         let px = pen.px();
+        // locked to a cog: a ring of teeth that turns with it
+        if let Some(ci) = l.lock_ix {
+            lfo_teeth(pen, l, w.render_th(ci));
+        }
+        // its rate under it, small (the face is the wave's)
         if l.r / px > 16.0 {
-            let rate = if l.sync == "free" { format!("{} Hz", fmt_rate(l.rate)) } else { l.sync.clone() };
+            let rate = match l.lock {
+                Some(c) => format!("cog {c}"),
+                None if l.sync == "free" => format!("{} Hz", fmt_rate(l.rate)),
+                None => l.sync.clone(),
+            };
             pen.text(l.x, l.y + l.r + 3.0 * px, &rate, 9.0, alpha(pal().green, 0.9), Align2::CENTER_TOP);
         }
     }
@@ -1039,27 +1009,6 @@ pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u
             draw_arm(pen, c.x, c.y, w.render_th(a.cog_ix) + a.a, a.r0, a.len, arm_bend(a.bend_t, a.bend_a, pen.now), a.flash);
         }
     }
-    for m in &w.cams {
-        let c = &w.cogs[m.cog_ix];
-        if pen.visible_circle(c.x, c.y, cam_rb(c) + 18.0, 8.0) {
-            draw_cam(pen, m, c, w.render_th(m.cog_ix));
-        }
-    }
-    for m in &w.cams {
-        let a = cam_tip(m, &w.cogs[m.cog_ix], w.render_th(m.cog_ix));
-        // one line to each part it turns, however many of its macros
-        let mut drawn: Vec<Part> = Vec::new();
-        for t in m.to.map(Part::Reader).into_iter().chain(m.more.iter().map(|l| l.to)) {
-            if drawn.contains(&t) { continue }
-            drawn.push(t);
-            let Some(b) = part_point(w, t) else { continue };
-            if pen.visible_seg(a.0, a.1, b.0, b.1, 6.0) {
-                let live = w.voice(t).map(|v| v.kind) == Some(VoiceKind::Wave);
-                pen.dashed(a.0, a.1, b.0, b.1, 1.0, alpha(pal().sel, if live { 0.7 } else { 0.3 }), 2.0, 3.0, 0.0);
-                pen.fill(b.0, b.1, 2.0 * pen.px(), pal().sel);
-            }
-        }
-    }
     let big = w.s.zoom >= 1.2;
     for p in &w.pits {
         if !pen.visible_circle(p.x, p.y, p.w * 0.5, 20.0) {
@@ -1081,7 +1030,7 @@ pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u
 }
 
 // ---------- the shelf's pictures ----------
-pub const PARTS: [&str; 14] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "reader", "comb", "cam", "sphere", "probe", "lfo", "field"];
+pub const PARTS: [&str; 13] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "reader", "comb", "sphere", "probe", "lfo", "field"];
 pub fn icon_scale(kind: &str) -> f64 {
     match kind {
         "disc" | "deck" => 0.235,
@@ -1129,16 +1078,6 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
             draw_cog(pen, &c, c.th, &m);
         }
         "arm" => draw_arm(pen, -14.0, 14.0, -PI / 4.0, 0.0, 40.0, 0.0, f64::NEG_INFINITY),
-        "cam" => {
-            let mut c = model_cog("cog");
-            c.y = 4.0;
-            c.th = 0.0;
-            let mut cam = cogs_sim::motion::new_cam(0);
-            cam.ang = -PI / 2.0;
-            cam.set_shape("ramp up");
-            draw_cog(pen, &c, 0.0, &m);
-            draw_cam(pen, &cam, &c, 0.0);
-        }
         "probe" => {
             pen.circle(-8.0, 6.0, 12.0, 1.0, pal().dim);
             let q = (-8.0 + (-1.0f64).cos() * 10.0, 6.0 + (-1.0f64).sin() * 10.0);

@@ -8,7 +8,7 @@ fn show(w: &World, what: &str) {
 fn empty() -> World {
     let mut w = World::demo();
     let mut j = w.serialize();
-    for k in ["cogs", "arms", "pads", "readers", "belts", "cams", "pits", "probes", "fields"] { j[k] = serde_json::json!([]); }
+    for k in ["cogs", "arms", "pads", "readers", "belts", "pits", "probes", "fields"] { j[k] = serde_json::json!([]); }
     w.reload(&j).unwrap();
     w
 }

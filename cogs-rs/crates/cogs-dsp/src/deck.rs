@@ -60,7 +60,7 @@ pub struct DeckSet { pub sample: Arc<Sample>, pub start: f64, pub len: f64, pub 
 pub const DECK_KNOBS: usize = 7;
 pub const DECK_MACROS: usize = 8;
 /// A deck's macros and routes, as the audio thread needs them: each knob's own place on its sweep (0 .. 1) and the
-/// sweep's ends in its units, the macros' resting values (a macro turned by a cam, probe or LFO takes its motion's
+/// sweep's ends in its units, the macros' resting values (a macro turned by a probe or LFO takes its motion's
 /// value instead, `Cmd::DeckMotion`), and how far each macro moves each knob (of its sweep, at the macro's full turn).
 /// A killed band stays killed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -185,7 +185,7 @@ struct Deck {
     eq_f: [[Svf; 6]; 2], eq_mix: f64, flt: [Svf; 2], flt_x: f64,
     /// keylock's stretcher (from the pool, while the deck lives) and its share (0 plain .. 1)
     kl: Option<Box<Keylock>>, kl_mix: f64,
-    /// the macros' motions (a cam, probe or LFO turning one), as the wave synth's: followed with a short glide
+    /// the macros' motions (a probe or LFO turning one), as the wave synth's: followed with a short glide
     mo: [Option<Motion>; DECK_MACROS],
     /// the knobs as heard, each following where the macros put it (NaN: not yet heard): the level and resonance
     /// glide sample by sample, the pitch and the isolator's gains ramp across a block

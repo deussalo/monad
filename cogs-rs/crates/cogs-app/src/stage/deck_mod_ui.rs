@@ -1,7 +1,7 @@
 //! The deck sheet's Mod page: the deck's eight macros and the knobs they move, the synth editor's way. Tap a macro's
 //! chip to arm it, then drag a knob to set how far that macro moves it (an arc inside the knob's ring, a route); double
 //! tap a knob with its macro armed to take the route away. Unarmed, a knob turns itself, as on the other pages. The
-//! macros' own knobs set where each rests; one a cam, probe or LFO turns shows where that has it, and by what.
+//! macros' own knobs set where each rests; one a probe or LFO turns shows where that has it, and by what.
 
 use super::pen::*;
 use super::*;
@@ -91,12 +91,11 @@ fn reset_knob(d: &mut Deck, k: usize) {
 }
 const KNOB_NAMES: [&str; 7] = ["level", "pitch", "filter", "resonance", "low", "mid", "high"];
 
-/// What turns each of deck `id`'s macros: "cam 3", "probe 5", "lfo 2".
+/// What turns each of deck `id`'s macros: "probe 5", "lfo 2".
 pub(super) fn deck_drivers(w: &World, id: u32) -> [Vec<String>; DECK_MACROS] {
     let mut who: [Vec<String>; DECK_MACROS] = Default::default();
     let me = Part::Deck(id);
     let mut put = |m: i64, s: String| { let i = (m - 1).clamp(0, 7) as usize; if !who[i].contains(&s) { who[i].push(s) } };
-    for m in &w.cams { for l in m.more.iter().filter(|l| l.to == me) { put(l.macro_, format!("cam {}", m.id)) } }
     for p in &w.probes {
         if p.to == Some(me) { put(p.macro_, format!("probe {}", p.id)) }
         for l in p.more.iter().filter(|l| l.to == me) { put(l.macro_, format!("probe {}", p.id)) }

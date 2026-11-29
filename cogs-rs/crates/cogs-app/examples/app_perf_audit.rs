@@ -308,7 +308,7 @@ fn bench_startup_and_sim() {
     }
     let ctx = egui::Context::default();
     let mut icons = cogs::stage::icons::Icons::default();
-    let sample_icons = ["play", "pause", "undo", "redo", "cog", "arm", "pad", "reader", "belt", "cam", "pit", "probe", "field", "deck", "notes", "trash", "menu", "share", "link"];
+    let sample_icons = ["play", "pause", "undo", "redo", "cog", "arm", "pad", "reader", "belt", "lfo", "pit", "probe", "field", "deck", "notes", "trash", "menu", "share", "link"];
     let t0 = Instant::now();
     let mut hit = 0usize;
     for name in sample_icons {

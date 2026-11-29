@@ -251,7 +251,7 @@ pub enum Cmd {
     Strike(Strike),
     /// A drum hit.
     Drum { at: u64, voice: DrumVoice, amp: f32, pan: f32, dark: f32, sends: Sends },
-    /// A motion part (a cam, a probe) turning a part's macro `slot` (0..7); None lets go of it.
+    /// A motion part (an LFO, a probe) turning a part's macro `slot` (0..7); None lets go of it.
     Motion { part: u32, slot: u8, prog: Option<MotionProg> },
     /// The machine's bpm (120 without a bpm lock): LFO and delay sync, field delays.
     Tempo { bpm: f32 },
@@ -278,7 +278,7 @@ pub enum Cmd {
     DeckTouch { part: u32, f: f64, ph: f64, release: bool },
     /// Where a turntable reader's sound goes besides the dry mix: the fields it stands in.
     DeckSends { part: u32, sends: Sends },
-    /// A deck's macro (0-based) turned by a cam, probe or LFO (as `Motion` for a synth's), or None: back to rest.
+    /// A deck's macro (0-based) turned by a probe or LFO (as `Motion` for a synth's), or None: back to rest.
     DeckMotion { part: u32, slot: u8, prog: Option<MotionProg> },
     /// Every voice off at once.
     Panic,
