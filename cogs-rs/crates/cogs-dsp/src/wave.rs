@@ -1318,6 +1318,192 @@ fn osc_plain(
     }
 }
 
+/// Fast f32 `u^exp` for `u in [0, 1]`, `exp in [1, 4]` (<1.1e-5 abs error = 0.02 wavetable samples).
+/// Uses degree-6 Chebyshev polynomial for `log2(1 + t)` on `[0, 1]` and degree-4 for `2^r` on `[0, 1]`.
+#[inline(always)]
+fn fast_pow_unit_f32(u: f32, exp: f32) -> f32 {
+    let u = u.max(1e-20);
+    let bits = u.to_bits();
+    let e = ((bits >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let t = m - 1.0;
+    let lg = crate::fmadd32(-0.024568535, t, 0.117613085);
+    let lg = crate::fmadd32(lg, t, -0.27269757);
+    let lg = crate::fmadd32(lg, t, 0.4545085);
+    let lg = crate::fmadd32(lg, t, -0.71731275);
+    let lg = crate::fmadd32(lg, t, 1.4424535);
+    let lg = crate::fmadd32(lg, t, 2.4434387e-6) + e;
+    let x = (lg * exp).max(-126.0);
+    let kf = x.floor();
+    let r = x - kf;
+    let p = crate::fmadd32(0.013670309, r, 0.051744998);
+    let p = crate::fmadd32(p, r, 0.24160436);
+    let p = crate::fmadd32(p, r, 0.6929729);
+    let p = crate::fmadd32(p, r, 1.0000035);
+    let scale = f32::from_bits(((kf as i32 + 127) as u32) << 23);
+    p * scale
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn bend_read4_acc<const FIRST: bool, const MONO: bool, const NEG: bool, const DUAL: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE], s: usize,
+    p0: u32, p1: u32, p2: u32, p3: u32,
+    exp: f32, ff: f32, wl: f32, wr: f32,
+) {
+    use core::arch::wasm32::*;
+    let one = f32x4_splat(1.0);
+    // Exact 24-bit mantissa phase in [0, 1)
+    let pv = u32x4(p0, p1, p2, p3);
+    let mut u = f32x4_mul(f32x4_convert_u32x4(u32x4_shr(pv, 8)), f32x4_splat(1.0 / 16_777_216.0));
+    if NEG { u = f32x4_sub(one, u); }
+    u = f32x4_max(u, f32x4_splat(1e-20));
+    // fast_log2(u) = e + poly6(m - 1)
+    let e = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(u, 23), i32x4_splat(127)));
+    let m = v128_or(v128_and(u, u32x4_splat(0x007f_ffff)), u32x4_splat(0x3f80_0000));
+    let t = f32x4_sub(m, one);
+    let lg = f32x4_add(f32x4_mul(f32x4_splat(-0.024568535), t), f32x4_splat(0.117613085));
+    let lg = f32x4_add(f32x4_mul(lg, t), f32x4_splat(-0.27269757));
+    let lg = f32x4_add(f32x4_mul(lg, t), f32x4_splat(0.4545085));
+    let lg = f32x4_add(f32x4_mul(lg, t), f32x4_splat(-0.71731275));
+    let lg = f32x4_add(f32x4_mul(lg, t), f32x4_splat(1.4424535));
+    let lg = f32x4_add(f32x4_add(f32x4_mul(lg, t), f32x4_splat(2.4434387e-6)), e);
+    // fast_exp2(lg * exp)
+    let x = f32x4_max(f32x4_mul(lg, f32x4_splat(exp)), f32x4_splat(-126.0));
+    let kf = f32x4_floor(x);
+    let r = f32x4_sub(x, kf);
+    let p = f32x4_add(f32x4_mul(f32x4_splat(0.013670309), r), f32x4_splat(0.051744998));
+    let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(0.24160436));
+    let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(0.6929729));
+    let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.0000035));
+    let scale = i32x4_shl(i32x4_add(i32x4_trunc_sat_f32x4(kf), i32x4_splat(127)), 23);
+    let mut q = f32x4_mul(p, scale);
+    if NEG { q = f32x4_sub(one, q); }
+    q = f32x4_min(f32x4_max(q, f32x4_splat(0.0)), f32x4_splat(0.99999994));
+    let pos = f32x4_mul(q, f32x4_splat(WN as f32));
+    let xi = u32x4_min(u32x4_trunc_sat_f32x4(pos), u32x4_splat((WN - 1) as u32));
+    let xf = f32x4_sub(pos, f32x4_convert_u32x4(xi));
+    let i0 = u32x4_extract_lane::<0>(xi) as usize;
+    let i1 = u32x4_extract_lane::<1>(xi) as usize;
+    let i2 = u32x4_extract_lane::<2>(xi) as usize;
+    let i3 = u32x4_extract_lane::<3>(xi) as usize;
+    let ap = ta.as_ptr();
+    let ap01 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i0) as *const u64), ap.add(i1) as *const u64);
+    let ap23 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i2) as *const u64), ap.add(i3) as *const u64);
+    let a0 = i32x4_shuffle::<0, 2, 4, 6>(ap01, ap23);
+    let a1 = i32x4_shuffle::<1, 3, 5, 7>(ap01, ap23);
+    let a = f32x4_add(a0, f32x4_mul(f32x4_sub(a1, a0), xf));
+    let y = if DUAL {
+        let bp = tb.as_ptr();
+        let bp01 = v128_load64_lane::<1>(v128_load64_zero(bp.add(i0) as *const u64), bp.add(i1) as *const u64);
+        let bp23 = v128_load64_lane::<1>(v128_load64_zero(bp.add(i2) as *const u64), bp.add(i3) as *const u64);
+        let b0 = i32x4_shuffle::<0, 2, 4, 6>(bp01, bp23);
+        let b1 = i32x4_shuffle::<1, 3, 5, 7>(bp01, bp23);
+        let b = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), xf));
+        f32x4_add(a, f32x4_mul(f32x4_sub(b, a), f32x4_splat(ff)))
+    } else {
+        a
+    };
+    let olp = ol.as_mut_ptr().add(s) as *mut v128;
+    if MONO {
+        v128_store(olp, y);
+    } else {
+        let orp = or.as_mut_ptr().add(s) as *mut v128;
+        let wlv = f32x4_splat(wl);
+        let wrv = f32x4_splat(wr);
+        if FIRST {
+            v128_store(olp, f32x4_mul(y, wlv));
+            v128_store(orp, f32x4_mul(y, wrv));
+        } else {
+            v128_store(olp, f32x4_add(v128_load(olp), f32x4_mul(y, wlv)));
+            v128_store(orp, f32x4_add(v128_load(orp), f32x4_mul(y, wrv)));
+        }
+    }
+}
+
+#[inline(always)]
+fn osc_bend_stream<const FIRST: bool, const MONO: bool, const NEG: bool>(
+    ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ol: &mut [f32; WSLICE], or: &mut [f32; WSLICE],
+    ff: f32, ph_slot: &mut f64, inc: f64, wl: f32, wr: f32, exp: f32, n: usize,
+) {
+    const TURN32: f64 = 4_294_967_296.0;
+    const INV24: f32 = 1.0 / 16_777_216.0;
+    let ph0 = wrap_pos1(*ph_slot);
+    *ph_slot = wrap_pos1(ph0 + inc * n as f64);
+    let mut p = (ph0 * TURN32) as u32;
+    let dp = (inc * TURN32 + 0.5) as u64 as u32;
+    let mut s = 0;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let chunks = n & !3;
+        if ff == 0.0 {
+            while s < chunks {
+                let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+                p = p3.wrapping_add(dp);
+                unsafe { bend_read4_acc::<FIRST, MONO, NEG, false>(ta, tb, ol, or, s, p0, p1, p2, p3, exp, 0.0, wl, wr); }
+                s += 4;
+            }
+        } else {
+            while s < chunks {
+                let p0 = p; let p1 = p0.wrapping_add(dp); let p2 = p1.wrapping_add(dp); let p3 = p2.wrapping_add(dp);
+                p = p3.wrapping_add(dp);
+                unsafe { bend_read4_acc::<FIRST, MONO, NEG, true>(ta, tb, ol, or, s, p0, p1, p2, p3, exp, ff, wl, wr); }
+                s += 4;
+            }
+        }
+    }
+    while s < n {
+        let u = ((p >> 8) as f32) * INV24;
+        let q = if NEG { 1.0 - fast_pow_unit_f32(1.0 - u, exp) } else { fast_pow_unit_f32(u, exp) };
+        let q = q.clamp(0.0, 0.99999994);
+        let pos = q * (WN as f32);
+        let i = (pos as usize).min(WN - 1);
+        let xf = pos - i as f32;
+        let a = crate::fmadd32(ta[i + 1] - ta[i], xf, ta[i]);
+        let y = if ff == 0.0 { a } else {
+            let b = crate::fmadd32(tb[i + 1] - tb[i], xf, tb[i]);
+            crate::fmadd32(b - a, ff, a)
+        };
+        if MONO { ol[s] = y; }
+        else if FIRST { ol[s] = y * wl; or[s] = y * wr; }
+        else { ol[s] = crate::fmadd32(y, wl, ol[s]); or[s] = crate::fmadd32(y, wr, or[s]); }
+        p = p.wrapping_add(dp);
+        s += 1;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn osc_bend(
+    o: &mut OscState, sc: &mut Scratch, ta: &[f32; WN + 1], tb: &[f32; WN + 1],
+    ff: f32, nu: usize, mono: bool, f: f64, inv_fs: f64, n: usize, warp: f64,
+) {
+    let f_inv = f * inv_fs;
+    if warp < 0. {
+        let exp = (1. - 3. * warp) as f32;
+        if mono {
+            osc_bend_stream::<true, true, true>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], 1., 0., exp, n);
+            return;
+        }
+        osc_bend_stream::<true, false, true>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], o.uni_gl[0] as f32, o.uni_gr[0] as f32, exp, n);
+        for j in 1..nu {
+            osc_bend_stream::<false, false, true>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[j], f_inv * o.uni_det[j], o.uni_gl[j] as f32, o.uni_gr[j] as f32, exp, n);
+        }
+    } else {
+        let exp = (1. + 3. * warp) as f32;
+        if mono {
+            osc_bend_stream::<true, true, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], 1., 0., exp, n);
+            return;
+        }
+        osc_bend_stream::<true, false, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[0], f_inv * o.uni_det[0], o.uni_gl[0] as f32, o.uni_gr[0] as f32, exp, n);
+        for j in 1..nu {
+            osc_bend_stream::<false, false, false>(ta, tb, &mut sc.ol, &mut sc.or, ff, &mut o.ph[j], f_inv * o.uni_det[j], o.uni_gl[j] as f32, o.uni_gr[j] as f32, exp, n);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1420,6 +1606,10 @@ fn osc(v: &mut Voice, cp: &CompiledPatch, sc: &mut Scratch, streams: &mut f64, u
         let ta_arr: &[f32; WN + 1] = ta.try_into().unwrap();
         let tb_arr: &[f32; WN + 1] = tb.try_into().unwrap();
         osc_plain(o, sc, ta_arr, tb_arr, if f0 == f1 { 0. } else { ff as f32 }, nu, mono, f, inv_fs, n);
+    } else if wm == 1 && (wm2 == 0 || (wm2 == 1 && w2 == 0.)) {
+        let ta_arr: &[f32; WN + 1] = ta.try_into().unwrap();
+        let tb_arr: &[f32; WN + 1] = tb.try_into().unwrap();
+        osc_bend(o, sc, ta_arr, tb_arr, if f0 == f1 { 0. } else { ff as f32 }, nu, mono, f, inv_fs, n, warp);
     } else {
         sc.ol[..n].fill(0.); if !mono { sc.or[..n].fill(0.); }
         let src = if i > 0 { 0 } else { OSC_N };
@@ -1958,6 +2148,38 @@ mod tests {
                 }
                 assert!(peak < 64.0, "SVF ft={ft} cut={cut} res=1.0 blew up: peak={peak}");
             }
+        }
+    }
+
+    #[test]
+    fn osc_bend_matches_osc_warped_high_accuracy() {
+        let mut ta = [0f32; WN + 1];
+        let mut tb = [0f32; WN + 1];
+        for i in 0..=WN {
+            let ph = i as f64 / WN as f64;
+            ta[i] = (TAU * ph).sin() as f32;
+            tb[i] = (TAU * 2.0 * ph).sin() as f32;
+        }
+        for &warp in &[-0.65, -0.18, 0.08, 0.35, 0.85] {
+            let mut o1 = OscState::default();
+            let mut o2 = OscState::default();
+            o1.ph[0] = 0.13; o1.ph[1] = 0.57;
+            o2.ph[0] = 0.13; o2.ph[1] = 0.57;
+            o1.uni_det = [0.994, 1.006, 1., 1., 1., 1., 1., 1.];
+            o2.uni_det = o1.uni_det;
+            o1.uni_gl = [0.6, 0.4, 0., 0., 0., 0., 0., 0.];
+            o1.uni_gr = [0.4, 0.6, 0., 0., 0., 0., 0., 0.];
+            o2.uni_gl = o1.uni_gl;
+            o2.uni_gr = o1.uni_gr;
+            let mut sc1 = Scratch { ol: [0.; WSLICE], or: [0.; WSLICE], mix_l: [0.; WSLICE], mix_r: [0.; WSLICE], bws: [0.; 8] };
+            let mut sc2 = Scratch { ol: [0.; WSLICE], or: [0.; WSLICE], mix_l: [0.; WSLICE], mix_r: [0.; WSLICE], bws: [0.; 8] };
+            osc_warped(&mut o1, &mut sc1, &ta, &tb, 0.37, 2, false, 220.0, 1.0 / 48000.0, WSLICE, 1, 0, warp, 0.0, 0.0);
+            osc_bend(&mut o2, &mut sc2, &ta, &tb, 0.37, 2, false, 220.0, 1.0 / 48000.0, WSLICE, warp);
+            let mut max_err = 0f32;
+            for s in 0..WSLICE {
+                max_err = max_err.max((sc1.ol[s] - sc2.ol[s]).abs()).max((sc1.or[s] - sc2.or[s]).abs());
+            }
+            assert!(max_err < 2e-4, "warp={warp}: max_err={max_err}");
         }
     }
 }
