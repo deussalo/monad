@@ -2,7 +2,7 @@
 //! field.js drawField. Lengths are world units; widths are screen px, as the canvas's PX.
 
 use super::pen::*;
-use cogs_sim::{pit::ball_r, Cog, Field, Host, Part, Str, Track, VoiceKind, World, SCALES, TAU};
+use cogs_sim::{pit::ball_r, Cog, Field, Host, Part, Track, VoiceKind, World, SCALES, TAU};
 use egui::{epaint::Mesh, pos2, vec2, Align2, Color32, Rect, Shape};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -616,23 +616,6 @@ pub fn draw_reader(pen: &Pen, x1: f64, y1: f64, x2: f64, y2: f64, tines: f64, fl
     pen.fill(x2, y2, 2.5 * px, pal().read);
 }
 
-pub fn draw_string(pen: &Pen, s: &Str) {
-    let px = pen.px();
-    let (ex, ey) = (s.x2 - s.x1, s.y2 - s.y1);
-    let l = {
-        let l = ex.hypot(ey);
-        if l == 0.0 { 1.0 } else { l }
-    };
-    let age = pen.now - if s.flash.is_finite() { s.flash } else { -9.0 };
-    let amp = if age >= 0.0 && age < 2.0 { (s.last_v / 60.0).min(8.0) * (-age / 0.35).exp() * (age * TAU * 11.0).sin() } else { 0.0 };
-    let u = if s.hits > 0 { s.last_u } else { 0.5 };
-    let (mx, my) = (s.x1 + ex * u - ey / l * amp, s.y1 + ey * u + ex / l * amp);
-    let w = if s.kind == "bar" { 4.0 } else { 1.5 };
-    pen.poly(vec![pen.at(s.x1, s.y1), pen.at(mx, my), pen.at(s.x2, s.y2)], w, pen.hot(s.flash, pal().fg));
-    pen.fill(s.x1, s.y1, 2.5 * px, pal().dim);
-    pen.fill(s.x2, s.y2, 2.5 * px, pal().dim);
-}
-
 pub fn draw_belt(pen: &Pen, lines: &[[f64; 4]], offset: f64) {
     // the canvas's lineDashOffset is in world units here; the dash is 6 px on, 5 off
     let period = 11.0f32;
@@ -891,7 +874,6 @@ pub fn part_point(w: &World, p: Part) -> Option<(f64, f64)> {
         Part::Reader(i) => w.readers.iter().find(|r| r.id == i).map(|r| ((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0)),
         Part::Pad(i) => w.pads.iter().find(|r| r.id == i).map(|r| (r.x, r.y)),
         Part::Pit(i) => w.pits.iter().find(|r| r.id == i).map(|r| (r.x, r.y)),
-        Part::String(i) => w.strings.iter().find(|r| r.id == i).map(|r| ((r.x1 + r.x2) / 2.0, (r.y1 + r.y2) / 2.0)),
         Part::Deck(i) => w.cog(i).map(|c| (c.x, c.y)),
     }
 }
@@ -1041,12 +1023,6 @@ pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u
         }
     }
     draw_windows(pen, w, windows);
-    let str_pad = pen.len(8.0) + 8.0;
-    for s in &w.strings {
-        if pen.visible_seg(s.x1, s.y1, s.x2, s.y2, str_pad) {
-            draw_string(pen, s);
-        }
-    }
     for r in &w.readers {
         if pen.visible_seg(r.x1, r.y1, r.x2, r.y2, 10.0) {
             draw_reader(pen, r.x1, r.y1, r.x2, r.y2, r.tines, r.flash);
@@ -1105,7 +1081,7 @@ pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u
 }
 
 // ---------- the shelf's pictures ----------
-pub const PARTS: [&str; 15] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "string", "reader", "comb", "cam", "sphere", "probe", "lfo", "field"];
+pub const PARTS: [&str; 14] = ["motor", "cog", "disc", "deck", "arm", "belt", "pad", "reader", "comb", "cam", "sphere", "probe", "lfo", "field"];
 pub fn icon_scale(kind: &str) -> f64 {
     match kind {
         "disc" | "deck" => 0.235,
@@ -1192,13 +1168,6 @@ pub fn draw_part_icon(pen: &Pen, kind: &str) {
             let d = (3.0 * pen.s) as f32;
             pen.dashed(-12.0, -9.0, 14.0, -6.0, w, pal().dim, d, d, 0.0);
             pen.dashed(-12.0, 9.0, 14.0, 6.0, w, pal().dim, d, d, 0.0);
-        }
-        "string" => {
-            let s = Str {
-                id: 0, x1: -20.0, y1: 14.0, x2: 20.0, y2: -14.0, kind: "string".into(), f200: 220.0, quant: true, decay: 1.0, damp: 0.5, hard: 0.5, level: 1.0,
-                vel_sense: 0.5, hits: 0, last_v: 0.0, last_u: 0.5, flash: f64::NEG_INFINITY,
-            };
-            draw_string(pen, &s);
         }
         "sphere" => {
             draw_pit(pen, 0.0, 0.0, 40.0, f64::NEG_INFINITY);

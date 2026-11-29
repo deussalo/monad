@@ -101,8 +101,7 @@ impl Stage {
             Grip::Lfo { id, .. } => Sel::Lfo(id),
             Grip::Pit { id, .. } => Sel::Pit(id),
             Grip::Arm { id, .. } => Sel::Arm(id),
-            Grip::SpanSeated { id, .. } | Grip::SpanFree { reader: true, id, .. } => Sel::Reader(id),
-            Grip::SpanFree { id, .. } => Sel::String(id),
+            Grip::SpanSeated { id, .. } | Grip::SpanFree { id, .. } => Sel::Reader(id),
         }
     }
 
@@ -174,7 +173,6 @@ pub(super) fn part_disc(w: &World, o: Sel) -> Option<((f64, f64), f64)> {
         Sel::Field(i) => w.fields.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.r)),
         Sel::Lfo(i) => w.lfos.iter().find(|p| p.id == i).map(|p| ((p.x, p.y), p.r)),
         Sel::Reader(i) => w.readers.iter().find(|r| r.id == i).map(|r| seg(r.x1, r.y1, r.x2, r.y2)),
-        Sel::String(i) => w.strings.iter().find(|r| r.id == i).map(|r| seg(r.x1, r.y1, r.x2, r.y2)),
         Sel::Arm(i) => {
             let ai = w.arms.iter().position(|a| a.id == i)?;
             Some((w.arm_tip(ai), 10.0))

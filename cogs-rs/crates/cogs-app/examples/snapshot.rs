@@ -167,7 +167,6 @@ fn main() {
             "probe" => Sel::Probe(id),
             "field" => Sel::Field(id),
             "lfo" => Sel::Lfo(id),
-            "string" => Sel::String(id),
             _ => panic!("sel kind"),
         });
     }

@@ -512,16 +512,11 @@ impl Stage {
                     format!("pad voice: {}{note}", kind_label(v.kind))
                 }
             }
-            Gesture::Span { reader, id, end, .. } => {
-                if *reader {
-                    let r = w.readers.iter().find(|a| a.id == *id)?;
-                    let len = (r.x2 - r.x1).hypot(r.y2 - r.y1).round();
-                    let what = if r.tines != 0.0 { "comb" } else { "reader" };
-                    if *end != 0 { format!("{what} length: {len} px") } else { format!("{what} voice: {}", kind_label(r.voice.kind)) }
-                } else {
-                    let s = w.strings.iter().find(|a| a.id == *id)?;
-                    format!("{} note: {} · {} px", s.kind, note_name(s.midi().round() as i64), s.len().round())
-                }
+            Gesture::Span { id, end, .. } => {
+                let r = w.readers.iter().find(|a| a.id == *id)?;
+                let len = (r.x2 - r.x1).hypot(r.y2 - r.y1).round();
+                let what = if r.tines != 0.0 { "comb" } else { "reader" };
+                if *end != 0 { format!("{what} length: {len} px") } else { format!("{what} voice: {}", kind_label(r.voice.kind)) }
             }
             Gesture::Belt(id) => format!("belt crossed: {}", on_off(w.belts.iter().find(|b| b.id == *id)?.cross)),
             Gesture::Stylus { id, k, .. } => {
@@ -607,10 +602,9 @@ impl Stage {
             Grip::Lfo { id, .. } => format!("lfo {id} radius {}", w.lfos.iter().find(|f| f.id == *id).map(|f| f.r.round()).unwrap_or(0.0)),
             Grip::Pit { id, .. } => format!("sphere: {} across", w.pits.iter().find(|p| p.id == *id).map(|p| p.w.round()).unwrap_or(0.0)),
             Grip::Arm { id, .. } => format!("arm length: {}", w.arms.iter().find(|f| f.id == *id).map(|f| f.len.round()).unwrap_or(0.0)),
-            Grip::SpanSeated { id, .. } | Grip::SpanFree { reader: true, id, .. } => {
+            Grip::SpanSeated { id, .. } | Grip::SpanFree { id, .. } => {
                 format!("reader length: {}", w.readers.iter().find(|f| f.id == *id).map(|r| (r.x2 - r.x1).hypot(r.y2 - r.y1).round()).unwrap_or(0.0))
             }
-            Grip::SpanFree { id, .. } => format!("string length: {}", w.strings.iter().find(|f| f.id == *id).map(|r| r.len().round()).unwrap_or(0.0)),
         }
     }
 
@@ -627,7 +621,7 @@ impl Stage {
         let list = |k: &str, f: &dyn Fn(&Value) -> bool| Value::Array(j[k].as_array().map(|a| a.iter().filter(|v| f(v)).cloned().collect()).unwrap_or_default());
         self.clip = Some(json!({
             "cogs": list("cogs", &|v| has(v, "id")), "arms": list("arms", &|v| has(v, "id") || has(v, "cog")), "pads": list("pads", &|v| has(v, "id")),
-            "readers": list("readers", &|v| has(v, "id")), "strings": list("strings", &|v| has(v, "id")),
+            "readers": list("readers", &|v| has(v, "id")),
             "belts": list("belts", &|v| has(v, "a") && has(v, "b")), "cams": list("cams", &|v| has(v, "id") || has(v, "cog")),
             "pits": list("pits", &|v| has(v, "id")), "fields": list("fields", &|v| has(v, "id")), "lfos": list("lfos", &|v| has(v, "id")),
         }));
@@ -653,7 +647,7 @@ impl Stage {
                 pts.push((get(o, "x"), get(o, "y")));
             }
         }
-        for k in ["readers", "strings"] {
+        for k in ["readers"] {
             for o in c[k].as_array().unwrap() {
                 pts.push(((get(o, "x1") + get(o, "x2")) / 2.0, (get(o, "y1") + get(o, "y2")) / 2.0));
             }
@@ -686,7 +680,7 @@ impl Stage {
                 }
             }
         }
-        for k in ["readers", "strings"] {
+        for k in ["readers"] {
             for o in c[k].as_array_mut().unwrap() {
                 let id = fresh(o["id"].as_u64().unwrap_or(0), &mut map);
                 o["id"] = json!(id);
@@ -786,14 +780,6 @@ impl Stage {
                             o.y2 += ey;
                         }
                     }
-                    Sel::String(i) => {
-                        if let Some(o) = w.strings.iter_mut().find(|o| o.id == i) {
-                            o.x1 += ex;
-                            o.y1 += ey;
-                            o.x2 += ex;
-                            o.y2 += ey;
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -813,7 +799,7 @@ impl Stage {
 
 pub(super) fn sel_id(s: Sel) -> u32 {
     match s {
-        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::String(i) | Sel::Belt(i) | Sel::Cam(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) | Sel::Lfo(i) => i,
+        Sel::Cog(i) | Sel::Arm(i) | Sel::Pad(i) | Sel::Reader(i) | Sel::Belt(i) | Sel::Cam(i) | Sel::Pit(i) | Sel::Probe(i) | Sel::Field(i) | Sel::Lfo(i) => i,
         Sel::Dot { cog, .. } => cog,
     }
 }

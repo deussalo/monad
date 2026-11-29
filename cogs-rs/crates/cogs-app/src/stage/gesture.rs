@@ -32,7 +32,7 @@ pub(crate) enum Gesture {
     /// The finger left on an arm after a two-finger grab: it only carries the arm to the shelf.
     ArmBody(u32),
     Pad { id: u32, off: (f64, f64), rim: bool },
-    Span { reader: bool, id: u32, p0: (f64, f64), k: [f64; 4], end: u8, note: i64, turn: f64 },
+    Span { id: u32, p0: (f64, f64), k: [f64; 4], end: u8, turn: f64 },
     Belt(u32),
     Cog { id: u32, p0: (f64, f64), start: Vec<(u32, f64, f64)>, last: Option<(f64, f64)> },
     Rim { id: u32, grow: Option<cogs_sim::Resizer>, blocked: Option<Option<u32>> },
@@ -75,7 +75,7 @@ pub(crate) enum Grip {
     Pit { id: u32, x: f64, y: f64, d: f64 },
     Arm { id: u32, l: f64 },
     SpanSeated { id: u32, mid: f64, half: f64 },
-    SpanFree { reader: bool, id: u32, mx: f64, my: f64, hx: f64, hy: f64, l: f64, note: i64 },
+    SpanFree { id: u32, mx: f64, my: f64, hx: f64, hy: f64, l: f64 },
 }
 
 impl Gesture {
@@ -88,8 +88,7 @@ impl Gesture {
             Gesture::Lfo { id, .. } => Sel::Lfo(id),
             Gesture::Arm { id, .. } | Gesture::ArmBody(id) => Sel::Arm(id),
             Gesture::Pad { id, .. } => Sel::Pad(id),
-            Gesture::Span { reader: true, id, .. } => Sel::Reader(id),
-            Gesture::Span { reader: false, id, .. } => Sel::String(id),
+            Gesture::Span { id, .. } => Sel::Reader(id),
             Gesture::Belt(i) => Sel::Belt(i),
             Gesture::Cog { id, .. } | Gesture::Rim { id, .. } | Gesture::Knob { id, .. } | Gesture::Notes { id, .. } => Sel::Cog(id),
             Gesture::PitBox { id, .. } | Gesture::PitIn { id, .. } => Sel::Pit(id),
@@ -579,21 +578,16 @@ impl Stage {
             let r = o.r * z;
             near(dd - r, (22.0 - r).max(8.0), Gesture::Lfo { id: o.id, off: (o.x - p.0, o.y - p.1), rim: !touch && r >= 18.0 && dd >= r - 8.0 });
         }
-        let span = |reader: bool, id: u32, x1: f64, y1: f64, x2: f64, y2: f64, end: u8| Gesture::Span {
-            reader, id, p0: p, k: [x1, y1, x2, y2], end, note: 0, turn: 0.0,
+        let span = |id: u32, x1: f64, y1: f64, x2: f64, y2: f64, end: u8| Gesture::Span {
+            id, p0: p, k: [x1, y1, x2, y2], end, turn: 0.0,
         };
         for o in &w.readers {
             // a reader lying on a plate takes only a press close to it: the rest of the face is the plate's
             let on_plate = o.on_ix.map_or(false, |ci| dist(p, (w.cogs[ci].x, w.cogs[ci].y)) <= w.cogs[ci].radius());
             let (end, body) = if on_plate { (16.0, 20.0) } else { (22.0, 22.0) };
-            near(d((o.x1, o.y1)), end, span(true, o.id, o.x1, o.y1, o.x2, o.y2, 1));
-            near(d((o.x2, o.y2)), end, span(true, o.id, o.x1, o.y1, o.x2, o.y2, 2));
-            near(seg_dist(p, o.x1, o.y1, o.x2, o.y2) * z + 8.0, body, span(true, o.id, o.x1, o.y1, o.x2, o.y2, 0));
-        }
-        for o in &w.strings {
-            near(d((o.x1, o.y1)), 22.0, span(false, o.id, o.x1, o.y1, o.x2, o.y2, 1));
-            near(d((o.x2, o.y2)), 22.0, span(false, o.id, o.x1, o.y1, o.x2, o.y2, 2));
-            near(seg_dist(p, o.x1, o.y1, o.x2, o.y2) * z + 8.0, 22.0, span(false, o.id, o.x1, o.y1, o.x2, o.y2, 0));
+            near(d((o.x1, o.y1)), end, span(o.id, o.x1, o.y1, o.x2, o.y2, 1));
+            near(d((o.x2, o.y2)), end, span(o.id, o.x1, o.y1, o.x2, o.y2, 2));
+            near(seg_dist(p, o.x1, o.y1, o.x2, o.y2) * z + 8.0, body, span(o.id, o.x1, o.y1, o.x2, o.y2, 0));
         }
         for (i, o) in w.belts.iter().enumerate() {
             for l in w.belt_lines(i).unwrap_or([[f64::NAN; 4]; 2]) {
@@ -656,18 +650,14 @@ impl Stage {
     fn started(&mut self, w: &mut World, g: Gesture, s: (f64, f64)) -> Gesture {
         match g {
             Gesture::Knob { id, .. } => self.knob_gesture(w, id, s),
-            Gesture::Span { reader: true, id, p0, k, end, .. } => {
+            Gesture::Span { id, p0, k, end, .. } => {
                 let ri = idx(&w.readers, |r| r.id == id).unwrap();
                 let r = &w.readers[ri];
                 let turn = match (r.on_ix, r.seat) {
                     (Some(ci), Some(seat)) => seat.ang - (p0.1 - w.cogs[ci].y).atan2(p0.0 - w.cogs[ci].x),
                     _ => 0.0,
                 };
-                Gesture::Span { reader: true, id, p0, k, end, note: 0, turn }
-            }
-            Gesture::Span { reader: false, id, p0, k, end, .. } => {
-                let note = w.strings.iter().find(|r| r.id == id).map_or(0, |s| s.midi().round() as i64);
-                Gesture::Span { reader: false, id, p0, k, end, note, turn: 0.0 }
+                Gesture::Span { id, p0, k, end, turn }
             }
             g => g,
         }
@@ -718,7 +708,6 @@ impl Stage {
                 Sel::Lfo(i) => w.lfos.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Pit(i) => w.pits.iter().find(|o| o.id == i).map(|o| [o.x, o.y, 0.0, 0.0]),
                 Sel::Reader(i) => w.readers.iter().find(|o| o.id == i).map(|o| [o.x1, o.y1, o.x2, o.y2]),
-                Sel::String(i) => w.strings.iter().find(|o| o.id == i).map(|o| [o.x1, o.y1, o.x2, o.y2]),
                 _ => None,
             };
             if let Some(k) = k {
@@ -790,14 +779,6 @@ impl Stage {
                         }
                         Sel::Reader(i) => {
                             if let Some(c) = w.readers.iter_mut().find(|o| o.id == i) {
-                                c.x1 = k[0] + dx;
-                                c.y1 = k[1] + dy;
-                                c.x2 = k[2] + dx;
-                                c.y2 = k[3] + dy;
-                            }
-                        }
-                        Sel::String(i) => {
-                            if let Some(c) = w.strings.iter_mut().find(|o| o.id == i) {
                                 c.x1 = k[0] + dx;
                                 c.y1 = k[1] + dy;
                                 c.x2 = k[2] + dx;
@@ -906,12 +887,12 @@ impl Stage {
                     }
                 }
             }
-            Gesture::Span { reader, id, p0, k, end, note, turn } => {
+            Gesture::Span { id, p0, k, end, turn } => {
                 let (dx, dy) = (q.0 - p0.0, q.1 - p0.1);
                 if *end == 0 {
                     self.scrap = self.scrap_at(s);
                 }
-                if *reader {
+                {
                     let Some(ri) = idx(&w.readers, |r| r.id == *id) else { return };
                     if let (Some(ci), Some(_)) = (w.readers[ri].on_ix, w.readers[ri].seat) {
                         let c = w.cogs[ci].clone();
@@ -959,24 +940,6 @@ impl Stage {
                             *turn = 0.0;
                             place_seated(r, &d);
                             self.buzz(8);
-                        }
-                    }
-                } else {
-                    let Some(si) = idx(&w.strings, |r| r.id == *id) else { return };
-                    let r = &mut w.strings[si];
-                    if *end != 2 {
-                        r.x1 = k[0] + dx;
-                        r.y1 = k[1] + dy;
-                    }
-                    if *end != 1 {
-                        r.x2 = k[2] + dx;
-                        r.y2 = k[3] + dy;
-                    }
-                    if *end != 0 {
-                        let m = r.midi().round() as i64;
-                        if m != *note {
-                            *note = m;
-                            self.buzz(3);
                         }
                     }
                 }
@@ -1204,11 +1167,11 @@ impl Stage {
             Gesture::Lfo { id, rim, .. } => {
                 if *rim { self.changed(w, false) } else { self.end_scrap(w, PartRef::Lfo(*id)) }
             }
-            Gesture::Span { reader, id, end, .. } => {
+            Gesture::Span { id, end, .. } => {
                 if *end != 0 {
                     self.changed(w, false);
                 } else {
-                    self.end_scrap(w, if *reader { PartRef::Reader(*id) } else { PartRef::String(*id) });
+                    self.end_scrap(w, PartRef::Reader(*id));
                 }
             }
             Gesture::Belt(id) => self.end_scrap(w, PartRef::Belt(*id)),
@@ -1443,8 +1406,8 @@ impl Stage {
                 self.focus(w, Sel::Lfo(*id), s);
                 true
             }
-            Gesture::Span { reader, id, .. } => {
-                self.focus(w, if *reader { Sel::Reader(*id) } else { Sel::String(*id) }, s);
+            Gesture::Span { id, .. } => {
+                self.focus(w, Sel::Reader(*id), s);
                 true
             }
             Gesture::Cog { id, .. } | Gesture::Rim { id, .. } => {
@@ -1710,18 +1673,6 @@ impl Stage {
                 if let Some(o) = w.pits.iter_mut().find(|o| o.id == id) {
                     let (dx, dy) = (p.0 - o.x, p.1 - o.y);
                     o.shift(dx, dy);
-                }
-            }
-            ("string", None) => {
-                *made = Some(PartRef::String(w.add_string(p.0, p.1)));
-                self.buzz(6);
-            }
-            ("string", Some(PartRef::String(id))) => {
-                if let Some(o) = w.strings.iter_mut().find(|o| o.id == id) {
-                    o.x1 = p.0 - 60.0;
-                    o.y1 = p.1;
-                    o.x2 = p.0 + 60.0;
-                    o.y2 = p.1;
                 }
             }
             ("reader" | "comb", None) => {
@@ -1996,19 +1947,13 @@ impl Stage {
                 let a = w.arms.iter().find(|f| f.id == *id)?;
                 Some(Grip::Arm { id: *id, l: a.r0 + a.len })
             }
-            Gesture::Span { reader, id, .. } => {
-                if *reader {
-                    let r = w.readers.iter().find(|f| f.id == *id)?;
-                    if let (Some(_), Some(q)) = (r.on_ix, r.seat) {
-                        return Some(Grip::SpanSeated { id: *id, mid: (q.f0 + q.f1) / 2.0, half: (q.f1 - q.f0) / 2.0 });
-                    }
-                    let (hx, hy) = ((r.x2 - r.x1) / 2.0, (r.y2 - r.y1) / 2.0);
-                    Some(Grip::SpanFree { reader: true, id: *id, mx: (r.x1 + r.x2) / 2.0, my: (r.y1 + r.y2) / 2.0, hx, hy, l: hx.hypot(hy).max(1e-9), note: 0 })
-                } else {
-                    let r = w.strings.iter().find(|f| f.id == *id)?;
-                    let (hx, hy) = ((r.x2 - r.x1) / 2.0, (r.y2 - r.y1) / 2.0);
-                    Some(Grip::SpanFree { reader: false, id: *id, mx: (r.x1 + r.x2) / 2.0, my: (r.y1 + r.y2) / 2.0, hx, hy, l: hx.hypot(hy).max(1e-9), note: r.midi().round() as i64 })
+            Gesture::Span { id, .. } => {
+                let r = w.readers.iter().find(|f| f.id == *id)?;
+                if let (Some(_), Some(q)) = (r.on_ix, r.seat) {
+                    return Some(Grip::SpanSeated { id: *id, mid: (q.f0 + q.f1) / 2.0, half: (q.f1 - q.f0) / 2.0 });
                 }
+                let (hx, hy) = ((r.x2 - r.x1) / 2.0, (r.y2 - r.y1) / 2.0);
+                Some(Grip::SpanFree { id: *id, mx: (r.x1 + r.x2) / 2.0, my: (r.y1 + r.y2) / 2.0, hx, hy, l: hx.hypot(hy).max(1e-9) })
             }
             _ => None,
         }
@@ -2110,21 +2055,12 @@ impl Stage {
                 }
                 place_seated(r, &c);
             }
-            Grip::SpanFree { reader, id, mx, my, hx, hy, l, note } => {
+            Grip::SpanFree { id, mx, my, hx, hy, l } => {
                 let f = k.max(2.0 / *l);
                 let (ex, ey) = (*hx * f, *hy * f);
                 let seg = [*mx + m.0 - ex, *my + m.1 - ey, *mx + m.0 + ex, *my + m.1 + ey];
-                if *reader {
-                    if let Some(r) = w.readers.iter_mut().find(|r| r.id == *id) {
-                        (r.x1, r.y1, r.x2, r.y2) = (seg[0], seg[1], seg[2], seg[3]);
-                    }
-                } else if let Some(r) = w.strings.iter_mut().find(|r| r.id == *id) {
+                if let Some(r) = w.readers.iter_mut().find(|r| r.id == *id) {
                     (r.x1, r.y1, r.x2, r.y2) = (seg[0], seg[1], seg[2], seg[3]);
-                    let n = r.midi().round() as i64;
-                    if n != *note {
-                        *note = n;
-                        self.buzz(3);
-                    }
                 }
             }
         }
@@ -2148,17 +2084,13 @@ impl Stage {
             }
             Grip::Pit { id, .. } => Gesture::PitBox { id, at: p },
             Grip::Arm { id, .. } => Gesture::ArmBody(id),
-            Grip::SpanSeated { id, .. } | Grip::SpanFree { reader: true, id, .. } => {
+            Grip::SpanSeated { id, .. } | Grip::SpanFree { id, .. } => {
                 let r = w.readers.iter().find(|f| f.id == id).unwrap();
                 let turn = match (r.on_ix, r.seat) {
                     (Some(ci), Some(seat)) => seat.ang - (p.1 - w.cogs[ci].y).atan2(p.0 - w.cogs[ci].x),
                     _ => 0.0,
                 };
-                Gesture::Span { reader: true, id, p0: p, k: [r.x1, r.y1, r.x2, r.y2], end: 0, note: 0, turn }
-            }
-            Grip::SpanFree { id, .. } => {
-                let r = w.strings.iter().find(|f| f.id == id).unwrap();
-                Gesture::Span { reader: false, id, p0: p, k: [r.x1, r.y1, r.x2, r.y2], end: 0, note: r.midi().round() as i64, turn: 0.0 }
+                Gesture::Span { id, p0: p, k: [r.x1, r.y1, r.x2, r.y2], end: 0, turn }
             }
         }
     }
@@ -2269,7 +2201,6 @@ impl Stage {
             Key::A => Some("arm"),
             Key::B => Some("belt"),
             Key::P => Some("pad"),
-            Key::T => Some("string"),
             Key::R => Some("reader"),
             Key::K => Some("comb"),
             Key::E => Some("cam"),
@@ -2369,7 +2300,6 @@ pub(super) fn sel_of_part(p: Part) -> Sel {
         Part::Pad(i) => Sel::Pad(i),
         Part::Reader(i) => Sel::Reader(i),
         Part::Pit(i) => Sel::Pit(i),
-        Part::String(i) => Sel::String(i),
         Part::Deck(i) => Sel::Cog(i),
     }
 }
@@ -2381,7 +2311,6 @@ pub(super) fn sel_of(p: PartRef) -> Sel {
         PartRef::Pad(i) => Sel::Pad(i),
         PartRef::Reader(i) => Sel::Reader(i),
         PartRef::Belt(i) => Sel::Belt(i),
-        PartRef::String(i) => Sel::String(i),
         PartRef::Cam(i) => Sel::Cam(i),
         PartRef::Pit(i) => Sel::Pit(i),
         PartRef::Probe(i) => Sel::Probe(i),
@@ -2423,11 +2352,6 @@ pub(super) fn box_select(w: &World, a: (f64, f64), b: (f64, f64)) -> Vec<Sel> {
     for o in &w.readers {
         if inside(((o.x1 + o.x2) / 2.0, (o.y1 + o.y2) / 2.0)) {
             g.push(Sel::Reader(o.id));
-        }
-    }
-    for o in &w.strings {
-        if inside(((o.x1 + o.x2) / 2.0, (o.y1 + o.y2) / 2.0)) {
-            g.push(Sel::String(o.id));
         }
     }
     for (i, o) in w.arms.iter().enumerate() {

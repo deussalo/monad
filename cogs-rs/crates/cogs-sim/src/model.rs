@@ -368,41 +368,6 @@ pub struct Belt {
     pub b_ix: usize,
 }
 
-/// A string or bar, plucked by arms.
-#[derive(Clone, Debug)]
-pub struct Str {
-    pub id: u32,
-    pub x1: f64,
-    pub y1: f64,
-    pub x2: f64,
-    pub y2: f64,
-    /// `string` or `bar`.
-    pub kind: String,
-    pub f200: f64,
-    pub quant: bool,
-    pub decay: f64,
-    pub damp: f64,
-    pub hard: f64,
-    pub level: f64,
-    pub vel_sense: f64,
-    pub hits: u32,
-    pub last_v: f64,
-    pub last_u: f64,
-    pub flash: f64,
-}
-impl Str {
-    pub fn len(&self) -> f64 {
-        hypot(self.x2 - self.x1, self.y2 - self.y1)
-    }
-    /// Its pitch, from its length.
-    pub fn midi(&self) -> f64 {
-        let l = self.len().max(1.0);
-        let f0 = if self.kind == "bar" { self.f200 * (200.0 / l).powi(2) } else { self.f200 * 200.0 / l };
-        let m = 69.0 + 12.0 * (f0 / 440.0).log2();
-        if self.quant { js_round(m) } else { m }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Cam {
     pub id: u32,
@@ -505,14 +470,13 @@ pub enum Part {
     Pad(u32),
     Reader(u32),
     Pit(u32),
-    String(u32),
     /// A deck disc (its cog's id): its knobs, through its macros (deck_mod.rs). Never an event's part.
     Deck(u32),
 }
 impl Part {
     pub fn id(self) -> u32 {
         match self {
-            Part::Pad(i) | Part::Reader(i) | Part::Pit(i) | Part::String(i) | Part::Deck(i) => i,
+            Part::Pad(i) | Part::Reader(i) | Part::Pit(i) | Part::Deck(i) => i,
         }
     }
 }

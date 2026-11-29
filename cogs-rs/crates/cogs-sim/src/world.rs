@@ -21,7 +21,6 @@ pub struct World {
     pub pads: Vec<Pad>,
     pub readers: Vec<Reader>,
     pub belts: Vec<Belt>,
-    pub strings: Vec<Str>,
     pub cams: Vec<Cam>,
     pub pits: Vec<Pit>,
     pub probes: Vec<Probe>,
@@ -278,15 +277,6 @@ impl World {
                 cross: truthy(b.get("cross")), a_ix: 0, b_ix: 0,
             });
         }
-        let mut strings = Vec::new();
-        for sv in arr(j, "strings") {
-            let o = obj(sv, "string")?;
-            strings.push(Str {
-                id: id(o), x1: f(o, "x1", 0.0), y1: f(o, "y1", 0.0), x2: f(o, "x2", 0.0), y2: f(o, "y2", 0.0), kind: s(o, "kind", "string"),
-                f200: f(o, "f200", 220.0), quant: truthy(o.get("quant")), decay: f(o, "decay", 2.5), damp: f(o, "damp", 0.5), hard: f(o, "hard", 0.5),
-                level: f(o, "level", 0.7), vel_sense: f(o, "velSense", 0.7), hits: 0, last_v: 0.0, last_u: 0.0, flash: f64::NEG_INFINITY,
-            });
-        }
         let mut pads = Vec::new();
         for pv in arr(j, "pads") {
             let p = obj(pv, "pad")?;
@@ -377,7 +367,7 @@ impl World {
             pits.push(crate::pit::pit_in(p)?);
         }
         let mut next = World {
-            cogs, arms, belts, strings, pads, readers, cams, pits, ..World::new()
+            cogs, arms, belts, pads, readers, cams, pits, ..World::new()
         };
         next.probes = crate::probe::probes_in(j, &next);
         for p in &mut next.probes {
@@ -393,7 +383,6 @@ impl World {
         self.cogs = std::mem::take(&mut next.cogs);
         self.arms = std::mem::take(&mut next.arms);
         self.belts = std::mem::take(&mut next.belts);
-        self.strings = std::mem::take(&mut next.strings);
         self.pads = std::mem::take(&mut next.pads);
         self.readers = std::mem::take(&mut next.readers);
         self.cams = std::mem::take(&mut next.cams);
@@ -466,7 +455,6 @@ impl World {
         for i in self.cogs.iter().map(|o| o.id)
             .chain(self.arms.iter().map(|o| o.id))
             .chain(self.belts.iter().map(|o| o.id))
-            .chain(self.strings.iter().map(|o| o.id))
             .chain(self.pads.iter().map(|o| o.id))
             .chain(self.readers.iter().map(|o| o.id))
             .chain(self.cams.iter().map(|o| o.id))
@@ -528,15 +516,13 @@ impl World {
         let readers: Vec<Value> = self.readers.iter().map(|r| json!({"id":r.id,"on":r.on,"x1":num(r.x1),"y1":num(r.y1),"x2":num(r.x2),"y2":num(r.y2),
             "voice":r.voice.to_json(),"tines":num(r.tines),"combBase":num(r.comb_base),"combScale":r.comb_scale})).collect();
         let belts: Vec<Value> = self.belts.iter().map(|b| json!({"id":b.id,"a":b.a,"b":b.b,"cross":b.cross})).collect();
-        let strings: Vec<Value> = self.strings.iter().map(|s| json!({"id":s.id,"x1":num(s.x1),"y1":num(s.y1),"x2":num(s.x2),"y2":num(s.y2),"kind":s.kind,
-            "f200":num(s.f200),"quant":s.quant,"decay":num(s.decay),"damp":num(s.damp),"hard":num(s.hard),"level":num(s.level),"velSense":num(s.vel_sense)})).collect();
         let cams: Vec<Value> = self.cams.iter().map(|m| json!({"id":m.id,"cog":m.cog,"ang":num(m.ang),"phase":num(m.phase),"shape":m.shape,
             "prof":m.prof.iter().map(|x| num(*x)).collect::<Vec<_>>(),"to":m.to,"macro":m.macro_,"more":crate::probe::links_out(&m.more),"lo":num(m.lo),"hi":num(m.hi)})).collect();
         let pits: Vec<Value> = self.pits.iter().map(crate::pit::pit_out).collect();
         let probes: Vec<Value> = self.probes.iter().filter(|p| self.probe_alive(p)).map(|p| crate::probe::probe_out(p)).collect();
         let fields: Vec<Value> = self.fields.iter().map(crate::field::field_out).collect();
         let mut out = json!({"S":sj,"SPACE":self.space,"climax":self.climax,"view":view,"cogs":cogs,"arms":arms,"pads":pads,"readers":readers,
-            "belts":belts,"strings":strings,"cams":cams,"pits":pits,"probes":probes,"fields":fields});
+            "belts":belts,"cams":cams,"pits":pits,"probes":probes,"fields":fields});
         // only when there are any: a world without one saves as before
         if !self.lfos.is_empty() {
             out["lfos"] = Value::Array(self.lfos.iter().map(crate::lfo::lfo_out).collect());
@@ -563,7 +549,7 @@ impl World {
             Part::Pad(i) => self.pads.iter().find(|o| o.id == i).map(|o| &o.voice),
             Part::Reader(i) => self.readers.iter().find(|o| o.id == i).map(|o| &o.voice),
             Part::Pit(i) => self.pits.iter().find(|o| o.id == i).map(|o| &o.voice),
-            Part::String(_) | Part::Deck(_) => None,
+            Part::Deck(_) => None,
         }
     }
     pub fn voice_mut(&mut self, p: Part) -> Option<&mut Voice> {
@@ -571,7 +557,7 @@ impl World {
             Part::Pad(i) => self.pads.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
             Part::Reader(i) => self.readers.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
             Part::Pit(i) => self.pits.iter_mut().find(|o| o.id == i).map(|o| &mut o.voice),
-            Part::String(_) | Part::Deck(_) => None,
+            Part::Deck(_) => None,
         }
     }
     /// Whether a part takes macro links (a cam's, probe's or LFO's motion programs): a wave synth, or a deck.
@@ -583,7 +569,6 @@ impl World {
     }
     pub fn part_exists(&self, p: Part) -> bool {
         match p {
-            Part::String(i) => self.strings.iter().any(|o| o.id == i),
             Part::Deck(i) => self.cogs.iter().any(|c| c.id == i && c.is_deck()),
             _ => self.voice(p).is_some(),
         }
@@ -628,7 +613,7 @@ impl World {
         let mut probes = std::mem::take(&mut self.probes);
         for p in &mut probes {
             if let Some(t) = p.to {
-                if !matches!(t, Part::String(_)) && !self.part_exists(t) {
+                if !self.part_exists(t) {
                     p.to = None;
                 }
             }

@@ -39,7 +39,7 @@ fn steps(x: &[f32]) -> f64 {
 fn deck_world() -> (World, u32, Vec<f32>) {
     let mut j: Value = serde_json::from_str(include_str!("../../../../cogs/src/default-world.json")).unwrap();
     j["SPACE"]["wet"] = json!(0);
-    for k in ["pads", "strings", "pits"] { j[k] = json!([]); }
+    for k in ["pads", "pits"] { j[k] = json!([]); }
     for r in j["readers"].as_array_mut().unwrap() { r["voice"] = json!({"kind":"kick","level":0}) }
     let probe = World::from_str(&j.to_string()).unwrap();
     let on = probe.readers[0].on.unwrap();

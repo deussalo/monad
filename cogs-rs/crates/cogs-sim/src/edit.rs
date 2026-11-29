@@ -15,7 +15,6 @@ pub enum PartRef {
     Pad(u32),
     Reader(u32),
     Belt(u32),
-    String(u32),
     Cam(u32),
     Pit(u32),
     Probe(u32),
@@ -136,15 +135,6 @@ impl World {
         self.solve();
         id
     }
-    pub fn add_string(&mut self, x: f64, y: f64) -> u32 {
-        let id = self.take_id();
-        self.strings.push(Str {
-            id, x1: x - 60.0, y1: y, x2: x + 60.0, y2: y, kind: "string".into(), f200: 220.0, quant: true, decay: 2.5, damp: 0.5, hard: 0.5,
-            level: 0.7, vel_sense: 0.7, hits: 0, last_v: 0.0, last_u: 0.0, flash: f64::NEG_INFINITY,
-        });
-        self.solve();
-        id
-    }
     /// An arm dropped on a cog: it points at (x, y) as drawn and reaches there.
     pub fn add_arm(&mut self, x: f64, y: f64) -> Option<u32> {
         let c = self.pick_cog(x, y, false, 0.0)?;
@@ -223,7 +213,6 @@ impl World {
             PartRef::Arm(id) => self.arms.retain(|o| o.id != id),
             PartRef::Pad(id) => self.pads.retain(|o| o.id != id),
             PartRef::Belt(id) => self.belts.retain(|o| o.id != id),
-            PartRef::String(id) => self.strings.retain(|o| o.id != id),
             PartRef::Cam(id) => self.cams.retain(|o| o.id != id),
             PartRef::Pit(id) => self.pits.retain(|o| o.id != id),
             PartRef::Probe(id) => self.probes.retain(|o| o.id != id),

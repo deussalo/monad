@@ -122,8 +122,8 @@ impl Edits {
 
 /// The parts two steps differ in, in words: "reader 9's sound", "pad 12 and 2 more", "the room".
 fn what_changed(a: &Value, b: &Value) -> String {
-    const LISTS: [(&str, &str); 11] = [("cogs", "plate"), ("arms", "arm"), ("pads", "pad"), ("readers", "reader"), ("belts", "belt"),
-        ("strings", "string"), ("cams", "cam"), ("pits", "sphere"), ("probes", "probe"), ("fields", "fx"), ("lfos", "lfo")];
+    const LISTS: [(&str, &str); 10] = [("cogs", "plate"), ("arms", "arm"), ("pads", "pad"), ("readers", "reader"), ("belts", "belt"),
+        ("cams", "cam"), ("pits", "sphere"), ("probes", "probe"), ("fields", "fx"), ("lfos", "lfo")];
     let mut said: Vec<String> = Vec::new();
     let empty = Vec::new();
     for (k, name) in LISTS {

@@ -1217,19 +1217,6 @@ impl Stage {
                     ui.end_row();
                 }
             }
-            Sel::String(id) => {
-                let k = |key| Key::Str(id, key);
-                ch |= choice_row_s(ui, "kind", &k("kind"), w, &["string", "bar"]);
-                ch |= key_row(ui, "f @200px", &k("f200"), w, 20.0, 2000.0, 1.0);
-                ch |= toggle_row(ui, "quantize", &k("quant"), w);
-                for (key, hi) in [("decay", 8.0), ("damp", 2.0), ("hard", 1.0), ("level", 1.5), ("velSense", 1.0)] {
-                    ch |= key_row(ui, key, &k(key), w, 0.0, hi, 0.01);
-                }
-                if let Some(s) = w.strings.iter().find(|s| s.id == id) {
-                    ro_row(ui, "length", format!("{:.1}", s.len()));
-                    ro_row(ui, "note", format!("{} {:.2}", note_name(s.midi().round() as i64), s.midi()));
-                }
-            }
             Sel::Cam(id) => {
                 let k = |key| Key::Cam(id, key);
                 let mut shapes = cogs_sim::motion::CAM_SHAPE_NAMES.to_vec();
@@ -1253,7 +1240,6 @@ impl Stage {
                     Part::Reader(i) => format!("reader {i}"),
                     Part::Pad(i) => format!("pad {i}"),
                     Part::Pit(i) => format!("sphere {i}"),
-                    Part::String(i) => format!("string {i}"),
                     Part::Deck(i) => format!("deck {i}"),
                 };
                 ui.label("drives");
@@ -1425,7 +1411,7 @@ impl Stage {
                 self.loaded(w);
                 self.fly_fit(w);
                 self.out.push(StageOut::Changed);
-                let n = w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.belts.len() + w.strings.len() + w.cams.len() + w.probes.len();
+                let n = w.cogs.len() + w.arms.len() + w.pads.len() + w.readers.len() + w.belts.len() + w.cams.len() + w.probes.len();
                 format!("machine loaded: {n} part{}", if n == 1 { "" } else { "s" })
             }
             Err(e) => format!("not loaded: {e}"),
@@ -1517,7 +1503,6 @@ fn part_name(p: Part) -> String {
         Part::Reader(i) => format!("reader {i}"),
         Part::Pad(i) => format!("pad {i}"),
         Part::Pit(i) => format!("sphere {i}"),
-        Part::String(i) => format!("string {i}"),
         Part::Deck(i) => format!("deck {i}"),
     }
 }

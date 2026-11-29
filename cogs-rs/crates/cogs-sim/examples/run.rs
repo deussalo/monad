@@ -35,7 +35,6 @@ fn main() {
             *per.entry(match e.src {
                 Source::Arm { .. } => "arm>pad",
                 Source::Dot { .. } => "dot>reader",
-                Source::Pluck { .. } => "arm>string",
                 Source::Ball { .. } => "ball",
             }).or_default() += 1;
         }

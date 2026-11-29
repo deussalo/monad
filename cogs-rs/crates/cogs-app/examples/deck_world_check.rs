@@ -41,7 +41,7 @@ fn main() {
     j["SPACE"]["wet"] = json!(0);
     let rid = j["readers"][0]["id"].as_u64().unwrap() as u32;
     // everything else quiet: only the turntable sounds
-    for k in ["pads", "strings", "pits"] { j[k] = json!([]); }
+    for k in ["pads", "pits"] { j[k] = json!([]); }
     for (i, r) in j["readers"].as_array_mut().unwrap().iter_mut().enumerate() { if i > 0 { r["voice"] = json!({"kind":"kick","level":0}) } }
     let probe = World::from_str(&j.to_string()).unwrap();
     let on = probe.readers[0].on.unwrap();

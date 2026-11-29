@@ -52,7 +52,6 @@ pub enum Sel {
     Arm(u32),
     Pad(u32),
     Reader(u32),
-    String(u32),
     Belt(u32),
     Cam(u32),
     Pit(u32),
@@ -68,7 +67,6 @@ impl Sel {
             Sel::Arm(i) => PartRef::Arm(i),
             Sel::Pad(i) => PartRef::Pad(i),
             Sel::Reader(i) => PartRef::Reader(i),
-            Sel::String(i) => PartRef::String(i),
             Sel::Belt(i) => PartRef::Belt(i),
             Sel::Cam(i) => PartRef::Cam(i),
             Sel::Pit(i) => PartRef::Pit(i),
@@ -84,7 +82,6 @@ impl Sel {
             Sel::Arm(_) => "arm",
             Sel::Pad(_) => "pad",
             Sel::Reader(_) => "reader",
-            Sel::String(_) => "string",
             Sel::Belt(_) => "belt",
             Sel::Cam(_) => "cam",
             Sel::Pit(_) => "sphere",
@@ -843,12 +840,8 @@ impl Stage {
                 Some(p) => (30.0 / p.r, (p.x, p.y)),
                 None => return,
             },
-            Sel::Reader(i) | Sel::String(i) => {
-                let seg = if let Sel::Reader(_) = o {
-                    w.readers.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2))
-                } else {
-                    w.strings.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2))
-                };
+            Sel::Reader(i) => {
+                let seg = w.readers.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2));
                 let Some((x1, y1, x2, y2)) = seg else { return };
                 (170.0 / (x2 - x1).hypot(y2 - y1).max(20.0), ((x1 + x2) / 2.0, (y1 + y2) / 2.0))
             }
@@ -1192,12 +1185,6 @@ impl Stage {
                         halo(&pen, r.x2, r.y2, 3.8);
                     }
                 }
-                Sel::String(i) => {
-                    if let Some(r) = w.strings.iter().find(|p| p.id == i) {
-                        halo(&pen, r.x1, r.y1, 3.8);
-                        halo(&pen, r.x2, r.y2, 3.8);
-                    }
-                }
                 Sel::Pit(i) => {
                     if let Some(p) = w.pits.iter().find(|p| p.id == i) {
                         draw_pit_sel(&pen, p.x, p.y, p.w);
@@ -1226,9 +1213,6 @@ impl Stage {
             }
             for r in &w.readers {
                 t(r.x2 + 2.0 * px, r.y2, format!("r{}", r.id));
-            }
-            for r in &w.strings {
-                t(r.x2 + 2.0 * px, r.y2, format!("s{}", r.id));
             }
             for (i, a) in w.arms.iter().enumerate() {
                 let p = w.arm_tip(i);
@@ -1304,12 +1288,8 @@ impl Stage {
                         }
                     }
                 }
-                Sel::Reader(i) | Sel::String(i) => {
-                    let seg = if let Sel::Reader(_) = g {
-                        w.readers.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2))
-                    } else {
-                        w.strings.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2))
-                    };
+                Sel::Reader(i) => {
+                    let seg = w.readers.iter().find(|r| r.id == i).map(|r| (r.x1, r.y1, r.x2, r.y2));
                     if let Some((x1, y1, x2, y2)) = seg {
                         ring(x1, y1, 6.0);
                         ring(x2, y2, 6.0);
@@ -1376,7 +1356,6 @@ pub(crate) fn exists(w: &World, s: Sel) -> bool {
         Sel::Arm(i) => w.arms.iter().any(|o| o.id == i),
         Sel::Pad(i) => w.pads.iter().any(|o| o.id == i),
         Sel::Reader(i) => w.readers.iter().any(|o| o.id == i),
-        Sel::String(i) => w.strings.iter().any(|o| o.id == i),
         Sel::Belt(i) => w.belts.iter().any(|o| o.id == i),
         Sel::Cam(i) => w.cams.iter().any(|o| o.id == i),
         Sel::Pit(i) => w.pits.iter().any(|o| o.id == i),
@@ -1405,10 +1384,6 @@ pub(crate) fn bounds(w: &World) -> Option<(f64, f64, f64, f64)> {
         add(p.x, p.y, p.r + 3.0);
     }
     for r in &w.readers {
-        add(r.x1, r.y1, 4.0);
-        add(r.x2, r.y2, 4.0);
-    }
-    for r in &w.strings {
         add(r.x1, r.y1, 4.0);
         add(r.x2, r.y2, 4.0);
     }

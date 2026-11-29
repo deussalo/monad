@@ -49,7 +49,6 @@ pub fn target_key(p: Part) -> String {
         Part::Reader(i) => format!("reader:{i}"),
         Part::Pad(i) => format!("pad:{i}"),
         Part::Pit(i) => format!("pit:{i}"),
-        Part::String(i) => format!("string:{i}"),
         Part::Deck(i) => format!("deck:{i}"),
     }
 }

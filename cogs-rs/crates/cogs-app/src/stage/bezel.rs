@@ -24,7 +24,6 @@ pub enum Key {
     Voice(Part, &'static str),
     VoiceKind(Part),
     Reader(u32, &'static str),
-    Str(u32, &'static str),
     Track(u32, &'static str),
     /// A deck disc's record: level, hold, flip.
     Deck(u32, &'static str),
@@ -209,19 +208,6 @@ pub fn get(w: &World, k: &Key) -> Val {
             },
             None => num(0.0),
         },
-        Key::Str(id, key) => match w.strings.iter().find(|r| r.id == *id) {
-            Some(s) => match *key {
-                "kind" => Val::S(s.kind.clone()),
-                "f200" => num(s.f200),
-                "quant" => num(s.quant as i32 as f64),
-                "decay" => num(s.decay),
-                "damp" => num(s.damp),
-                "hard" => num(s.hard),
-                "level" => num(s.level),
-                _ => num(s.vel_sense),
-            },
-            None => num(0.0),
-        },
         Key::Deck(id, key) => match w.cog(*id).and_then(|c| c.deck()) {
             Some(d) => match *key {
                 "hold" => num(d.hold as u8 as f64),
@@ -367,21 +353,6 @@ pub fn set(w: &mut World, k: &Key, v: Val) -> bool {
                     ("tines", _) => r.tines = x,
                     ("combBase", _) => r.comb_base = x,
                     (_, Val::S(s)) => r.comb_scale = s,
-                    _ => {}
-                }
-            }
-        }
-        Key::Str(id, key) => {
-            if let Some(s) = w.strings.iter_mut().find(|r| r.id == *id) {
-                match (*key, v) {
-                    ("kind", Val::S(k)) => s.kind = k,
-                    ("f200", _) => s.f200 = x,
-                    ("quant", _) => s.quant = x != 0.0,
-                    ("decay", _) => s.decay = x,
-                    ("damp", _) => s.damp = x,
-                    ("hard", _) => s.hard = x,
-                    ("level", _) => s.level = x,
-                    ("velSense", _) => s.vel_sense = x,
                     _ => {}
                 }
             }
@@ -673,20 +644,6 @@ impl Stage {
                 let what = if r.tines != 0.0 { "comb" } else { "reader" };
                 self.beside(w, ((r.x1, r.y1), (r.x2, r.y2)), 0.0, None, sec, s, (format!("{what} {i}"), voice_name(&r.voice)))
             }),
-            Some(s @ Sel::String(i)) => w.strings.iter().find(|o| o.id == i).map(|o| {
-                let k = |key| Key::Str(i, key);
-                let sec = vec![
-                    Sector::choice("string", "instrument", k("kind"), strs(&["string", "bar"]), Fmt::Plain),
-                    Sector::num("fork", "tuning Hz", k("f200"), 20.0, 2000.0, 1.0),
-                    Sector::choice("quant", "quantize", k("quant"), nums(&[0.0, 1.0]), Fmt::OnOff),
-                    Sector::num("decay", "decay s", k("decay"), 0.0, 8.0, 0.01),
-                    Sector::num("damp", "damping", k("damp"), 0.0, 2.0, 0.01),
-                    Sector::num("hard", "hardness", k("hard"), 0.0, 1.0, 0.01),
-                    Sector::num("level", "level", k("level"), 0.0, 1.5, 0.01),
-                    Sector::num("vel", "vel sense", k("velSense"), 0.0, 1.0, 0.01),
-                ];
-                self.beside(w, ((o.x1, o.y1), (o.x2, o.y2)), 0.0, None, sec, s, (format!("{} {i}", o.kind), note_name(o.midi().round() as i64)))
-            }),
             Some(s @ Sel::Cam(i)) => w.cams.iter().find(|o| o.id == i).map(|m| {
                 let k = |key| Key::Cam(i, key);
                 let mut shapes = cogs_sim::motion::CAM_SHAPE_NAMES.to_vec();
@@ -729,7 +686,7 @@ impl Stage {
                     None => {}
                 }
                 let link = match pr.to {
-                    Some(t) => format!("drives {} {}: tap to relink", match t { Part::Reader(_) => "reader", Part::Pad(_) => "pad", Part::Pit(_) => "sphere", Part::String(_) => "string", Part::Deck(_) => "deck" }, t.id()),
+                    Some(t) => format!("drives {} {}: tap to relink", match t { Part::Reader(_) => "reader", Part::Pad(_) => "pad", Part::Pit(_) => "sphere", Part::Deck(_) => "deck" }, t.id()),
                     None => "link to a reader, pad, sphere or deck".into(),
                 };
                 sec.push(Sector::action("link", link, Act::Link(s)));
@@ -1266,7 +1223,6 @@ fn icon_path(k: &str) -> &'static str {
         "beats" => "M5 12h.01M10 12h.01M15 12h.01M20 12h.01",
         "comb" => "M3 5h18M5 5v14M9 5v12M13 5v10M17 5v8M21 5v6",
         "odds" => "M12 3a9 9 0 1 0 .01 0M12 3v9h9",
-        "string" => "M3 19L21 5M3 19h.01M21 5h.01",
         "quant" => "M4 20V14M9 20V9M14 20V12M19 20V4",
         "lock" => "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5z",
         "seal" => "M12 3a9 9 0 1 0 .01 0M12 7l1.5 3.2 3.5.4-2.6 2.4.7 3.5-3.1-1.8-3.1 1.8.7-3.5L7 10.6l3.5-.4z",

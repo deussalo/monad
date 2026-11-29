@@ -401,7 +401,6 @@ impl Fnv {
             cogs_sim::Part::Pad(i) => { self.byte(1); self.u32(i); }
             cogs_sim::Part::Reader(i) => { self.byte(2); self.u32(i); }
             cogs_sim::Part::Pit(i) => { self.byte(3); self.u32(i); }
-            cogs_sim::Part::String(i) => { self.byte(4); self.u32(i); }
             cogs_sim::Part::Deck(i) => { self.byte(5); self.u32(i); }
         }
     }
@@ -481,11 +480,6 @@ pub fn world_sig(w: &World) -> u64 {
     }
     h.usize(w.belts.len());
     for b in &w.belts { h.u32(b.id); h.u32(b.a); h.u32(b.b); h.bool(b.cross); }
-    h.usize(w.strings.len());
-    for s in &w.strings {
-        h.u32(s.id); h.f64(s.x1); h.f64(s.y1); h.f64(s.x2); h.f64(s.y2); h.str(&s.kind);
-        h.f64(s.f200); h.bool(s.quant); h.f64(s.decay); h.f64(s.damp); h.f64(s.hard); h.f64(s.level); h.f64(s.vel_sense);
-    }
     h.usize(w.cams.len());
     for m in &w.cams {
         h.u32(m.id); h.u32(m.cog); h.f64(m.ang); h.f64(m.phase); h.str(&m.shape);

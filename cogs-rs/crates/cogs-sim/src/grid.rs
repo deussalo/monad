@@ -372,8 +372,8 @@ impl World {
     }
     /// Scale the machine by f about the middle of its cogs: every cog's place and teeth (so every mesh and axle holds
     /// and nothing that was clear overlaps), the arms on them, and where everything else stands (pads, readers,
-    /// strings, spheres and their balls, fx areas with their reach) without changing their own sizes, so a string
-    /// keeps its pitch and a pad its sound. The teeth are interlocked again along every mesh from each train's root.
+    /// spheres and their balls, fx areas with their reach) without changing their own sizes, so a pad
+    /// keeps its sound. The teeth are interlocked again along every mesh from each train's root.
     /// Returns the middle it scaled about.
     pub fn grid_scale(&mut self, f: f64) -> (f64, f64) {
         if self.cogs.is_empty() {
@@ -412,9 +412,6 @@ impl World {
             if r.seat.is_none() {
                 mid(&mut r.x1, &mut r.y1, &mut r.x2, &mut r.y2);
             }
-        }
-        for s in &mut self.strings {
-            mid(&mut s.x1, &mut s.y1, &mut s.x2, &mut s.y2);
         }
         for p in &mut self.pits {
             let (nx, ny) = at(p.x, p.y);

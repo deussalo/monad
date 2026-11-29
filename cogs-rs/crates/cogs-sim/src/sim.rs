@@ -1,5 +1,5 @@
-//! Stepping the machine: sim.js advance(), the hits it finds (an arm striking a pad, a pin crossing a reader, an arm
-//! plucking a string, balls in a box), and fire() up to where it hands to audio, reported as `Event`s.
+//! Stepping the machine: sim.js advance(), the hits it finds (an arm striking a pad, a pin crossing a reader, balls in
+//! a box), and fire() up to where it hands to audio, reported as `Event`s.
 
 use crate::model::*;
 use crate::world::World;
@@ -11,8 +11,6 @@ pub enum Source {
     Arm { arm: u32, pad: u32 },
     /// `cog{cog}.ring{ring}>reader{reader}`
     Dot { cog: u32, ring: u32, reader: u32 },
-    /// `arm{arm}>string{string}`
-    Pluck { arm: u32, string: u32 },
     /// `ball{pit}.{ball}`
     Ball { pit: u32, ball: u32 },
 }
@@ -22,7 +20,6 @@ impl Source {
         match *self {
             Source::Arm { arm, pad } => format!("arm{arm}>pad{pad}"),
             Source::Dot { cog, ring, reader } => format!("cog{cog}.ring{ring}>reader{reader}"),
-            Source::Pluck { arm, string } => format!("arm{arm}>string{string}"),
             Source::Ball { pit, ball } => format!("ball{pit}.{ball}"),
         }
     }
@@ -43,12 +40,10 @@ pub struct Send {
 pub struct Event {
     pub t: f64,
     pub src: Source,
-    /// The part whose voice plays it. `Part::String` plays the string's own modal strike (stage pluckSound): its
-    /// partials from `World::strings`, struck at `u` along it.
+    /// The part whose voice plays it.
     pub part: Part,
     pub kind: Option<VoiceKind>,
     /// The note as handed to playVoice: before the voice's own octave and semitones (`Voice::midi` applies them).
-    /// Fractional for an unquantised string.
     pub midi: f64,
     /// The engine's key for this note: part id × 128 + note, as the JS keys strikes, dampers and note-offs.
     pub key: u32,
@@ -60,8 +55,6 @@ pub struct Event {
     pub vn: f64,
     /// Seconds to hold (a pin longer than one step), 0 for a strike.
     pub hold: f64,
-    /// Where along a string it was plucked, 0..1.
-    pub u: f64,
     /// World position of the sound.
     pub x: f64,
     pub y: f64,
@@ -76,7 +69,7 @@ pub struct Event {
 impl Event {
     pub(crate) fn new(t: f64, src: Source, part: Part, kind: Option<VoiceKind>, midi: f64, key: u32, vn: f64, x: f64, y: f64) -> Event {
         Event {
-            t, src, part, kind, midi, key, amp: 0.0, vel: 0.0, vn, hold: 0.0, u: 0.0, x, y,
+            t, src, part, kind, midi, key, amp: 0.0, vel: 0.0, vn, hold: 0.0, x, y,
             sends: [Send::default(); FIELD_SLOTS_N], n_sends: 0, dry: 1.0, over: [("", 0.0); 4], n_over: 0,
         }
     }
@@ -141,14 +134,6 @@ pub(crate) struct ReadEntry {
     always: bool,
 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PluckEntry {
-    a: usize,
-    s: usize,
-    t1: f64,
-    t2: f64,
-    always: bool,
-}
-#[derive(Clone, Copy, Debug)]
 pub(crate) struct Reach {
     pub p: usize,
     pub arms: (usize, usize),
@@ -161,7 +146,6 @@ pub(crate) struct Scratch {
     topo_sig: u64,
     max_w: f64,
     pairs: Vec<Pair>,
-    plucks: Vec<PluckEntry>,
     reads: Vec<ReadEntry>,
     pub reach: Vec<Reach>,
     pub reach_arms: Vec<usize>,
@@ -303,19 +287,6 @@ impl World {
                     }
                 }
             }
-            for i in 0..sc.plucks.len() {
-                let e = sc.plucks[i];
-                if e.always {
-                    self.pluck(e.a, e.s, dt, out);
-                } else {
-                    let arm = &self.arms[e.a];
-                    let c = &self.cogs[arm.cog_ix];
-                    let tol = (c.w.abs() * dt + 0.02) * INV_TAU;
-                    if near_turns((c.th + arm.a) * INV_TAU, e.t1, e.t2, tol) {
-                        self.pluck(e.a, e.s, dt, out);
-                    }
-                }
-            }
             for i in 0..sc.reach.len() {
                 let q = sc.reach[i];
                 let t = self.clock.sim_t;
@@ -372,13 +343,6 @@ impl World {
             mix(r.x2.to_bits());
             mix(r.y2.to_bits());
         }
-        mix(self.strings.len() as u64);
-        for s in &self.strings {
-            mix(s.x1.to_bits());
-            mix(s.y1.to_bits());
-            mix(s.x2.to_bits());
-            mix(s.y2.to_bits());
-        }
         mix(self.pits.len() as u64);
         for p in &self.pits {
             mix((!p.balls.is_empty()) as u64);
@@ -410,7 +374,6 @@ impl World {
     #[inline(never)]
     fn rebuild_topo(&mut self, sc: &mut Scratch, sig: u64) {
         sc.pairs.clear();
-        sc.plucks.clear();
         sc.reads.clear();
         for (ai, arm) in self.arms.iter().enumerate() {
             let c = &self.cogs[arm.cog_ix];
@@ -420,19 +383,6 @@ impl World {
             for (pi, pad) in self.pads.iter().enumerate() {
                 if let Some((beta, half, s)) = hit_window(c, arm, pad) {
                     sc.pairs.push(Pair { c: arm.cog_ix, arm: ai, pad: pi, s, edge: if c.w > 0.0 { beta - half } else { beta + half } });
-                }
-            }
-        }
-        for (ai, arm) in self.arms.iter().enumerate() {
-            let c = &self.cogs[arm.cog_ix];
-            if c.w == 0.0 {
-                continue;
-            }
-            let rr = arm.r0 + arm.len;
-            for (si, s) in self.strings.iter().enumerate() {
-                if within(c, rr, s.x1, s.y1, s.x2, s.y2) {
-                    let (t1, t2, always) = line_circle_turns(c.x, c.y, rr, s.x1, s.y1, s.x2, s.y2);
-                    sc.plucks.push(PluckEntry { a: ai, s: si, t1, t2, always });
                 }
             }
         }
@@ -533,40 +483,12 @@ impl World {
         self.fire(e, gain, out);
     }
 
-    fn pluck(&mut self, ai: usize, si: usize, dt: f64, out: &mut impl FnMut(Event)) {
-        let arm = &self.arms[ai];
-        let c = &self.cogs[arm.cog_ix];
-        let s = &self.strings[si];
-        let Some(hit) = circle_cross(c, arm.r0 + arm.len, c.th + arm.a, dt, s.x1, s.y1, s.x2, s.y2) else { return };
-        let t = self.clock.sim_t + dt * hit.f;
-        let midi = s.midi();
-        let (aid, sid) = (arm.id, s.id);
-        {
-            let s = &mut self.strings[si];
-            s.hits += 1;
-            s.last_v = hit.vn;
-            s.last_u = hit.u;
-            s.flash = t;
-        }
-        self.flex(ai, t, hit.vn * 0.5);
-        let mut e = Event::new(t, Source::Pluck { arm: aid, string: sid }, Part::String(sid), None, midi,
-            (sid as i64 * 128 + js_round(midi) as i64) as u32, hit.vn, hit.x, hit.y);
-        e.u = hit.u;
-        self.fire(e, 1.0, out);
-    }
-
     /// sim.js fire: the velocity response, the probes on the voice (sim.js probed), and the field sends at the sound.
     pub(crate) fn fire(&mut self, mut e: Event, gain: f64, out: &mut impl FnMut(Event)) {
         self.stats.events += 1;
-        let (mut level, mut vs) = match e.part {
-            Part::String(id) => match self.strings.iter().find(|s| s.id == id) {
-                Some(s) => (s.level, s.vel_sense),
-                None => return,
-            },
-            p => match self.voice(p) {
-                Some(v) => (v.level, v.vel_sense),
-                None => return,
-            },
+        let (mut level, mut vs) = match self.voice(e.part) {
+            Some(v) => (v.level, v.vel_sense),
+            None => return,
         };
         if let Some(kind) = e.kind {
             if kind != VoiceKind::Wave && !self.probes.is_empty() {

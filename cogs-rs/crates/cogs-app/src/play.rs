@@ -6,7 +6,7 @@
 //! machine catches up the next block. Everything slow (compiling a patch, parsing JSON) happens on the sync thread,
 //! which watches the world and hands the audio thread ready-made values through a ring.
 use crate::midi::Midi;
-use cogs_dsp::{fields::FieldParams, ClimaxParams, CompiledPatch, Cmd, DeckProg, DeckSet, DrumVoice, Engine, ModalVoice, MotionProg, Sample, Sends, Strike, WavePatch};
+use cogs_dsp::{fields::FieldParams, ClimaxParams, CompiledPatch, Cmd, DeckProg, DeckSet, DrumVoice, Engine, ModalVoice, MotionProg, Sample, Sends, WavePatch};
 use cogs_sim::{Deck, Event, VoiceKind, World};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::Value;
@@ -149,8 +149,6 @@ pub enum Prep {
     Wave { level: f32, vel_sense: f32 },
     Modal { voice: ModalVoice, level: f32, vel_sense: f32 },
     Drum { voice: DrumVoice, level: f32, vel_sense: f32 },
-    /// A string: its own modal strike (pluckSound).
-    Str { bar: bool, decay: f64, damp: f64, hard: f64, level: f32, vel_sense: f32 },
 }
 
 enum Ctl {
@@ -424,12 +422,6 @@ impl Sync {
             for p in &w.pads { look(p.id, &p.voice, None) }
             for r in &w.readers { look(r.id, &r.voice, None) }
             for p in &w.pits { look(p.id, &p.voice, None) }
-            for s in &w.strings {
-                present.push(s.id);
-                let ver = (s.decay.to_bits() ^ s.damp.to_bits().rotate_left(7) ^ s.hard.to_bits().rotate_left(13) ^ s.level.to_bits().rotate_left(29) ^ (s.kind == "bar") as u64) as u32;
-                if vers.get(&s.id).map(|x| x.0) != Some(ver) { vers.insert(s.id, (ver, VoiceKind::Synth));
-                    cmds.push(Ctl::Prep(s.id, Prep::Str { bar: s.kind == "bar", decay: s.decay, damp: s.damp, hard: s.hard, level: s.level as f32, vel_sense: s.vel_sense as f32 })) }
-            }
             if space.as_ref() != Some(&w.space) {
                 let sp_map = w.space.clone();
                 cmds.push(Ctl::Cmd(Cmd::Space(cogs_dsp::SpaceParams::from_json(&Value::Object(sp_map.clone())))));
@@ -583,7 +575,6 @@ impl Render {
             Prep::Wave { .. } => self.engine.command(Cmd::Note { at, part: e.part.id(), key: e.key, midi: e.midi as f32, amp, vel: e.vel as f32, pan, hold: e.hold as f32, dark, sends }),
             Prep::Modal { voice, .. } => self.engine.command(Cmd::Modal { at, key: e.key, voice, midi: e.midi as f32, amp, pan, x: e.vel as f32, hold: e.hold as f32, dark, sends }),
             Prep::Drum { voice, .. } => self.engine.command(Cmd::Drum { at, voice, amp, pan, dark, sends }),
-            Prep::Str { bar, decay, damp, hard, .. } => self.engine.command(Cmd::Strike(pluck(at, e.key, e.midi, e.u, amp as f64, pan as f64, e.vel, dark as f64, bar, decay, damp, hard, sends))),
         }
     }
 
@@ -606,7 +597,6 @@ impl Render {
             Prep::Wave { level, vel_sense } => self.engine.command(Cmd::Note { at, part: id, key, midi: note as f32, amp: g(level, vel_sense) as f32, vel: vx as f32, pan: 0., hold: 0., dark: 0., sends: s }),
             Prep::Modal { voice, level, vel_sense } => self.engine.command(Cmd::Modal { at, key, voice, midi: note as f32, amp: g(level, vel_sense) as f32, pan: 0., x: vx as f32, hold: 30., dark: 0., sends: s }),
             Prep::Drum { voice, level, vel_sense } => self.engine.command(Cmd::Drum { at, voice, amp: g(level, vel_sense) as f32, pan: 0., dark: 0., sends: s }),
-            Prep::Str { bar, decay, damp, hard, level, vel_sense } => self.engine.command(Cmd::Strike(pluck(at, key, note as f64, 0.3, g(level, vel_sense), 0., vx, 0., bar, decay, damp, hard, s))),
         }
         self.held[note as usize] = key;
         if self.sh.recording.load(Relaxed) { let _ = self.rec.push(RecEv { on: true, note, vel, at: self.t_now }); }
@@ -621,7 +611,6 @@ impl Render {
             Prep::Wave { level, .. } => { self.engine.command(Cmd::Note { at, part: id, key, midi, amp: 0.85 * level, vel: 0.7, pan: 0., hold: 0.3, dark: 0., sends: s }) }
             Prep::Modal { voice, level, .. } => self.engine.command(Cmd::Modal { at, key, voice, midi, amp: 0.85 * level, pan: 0., x: 0.7, hold: 0., dark: 0., sends: s }),
             Prep::Drum { voice, level, .. } => self.engine.command(Cmd::Drum { at, voice, amp: 0.85 * level, pan: 0., dark: 0., sends: s }),
-            Prep::Str { bar, decay, damp, hard, level, .. } => self.engine.command(Cmd::Strike(pluck(at, key, midi as f64, 0.3, 0.85 * level as f64, 0., 0.7, 0., bar, decay, damp, hard, s))),
         }
     }
     fn key_off(&mut self, note: u8, at: u64, now: bool) {
@@ -773,17 +762,3 @@ impl Render {
 
 thread_local! { static SCRATCH: std::cell::Cell<Vec<Event>> = std::cell::Cell::new(Vec::with_capacity(4096)); }
 
-/// pluckSound: a string's modal strike, its partials weighted by where along it the arm caught it.
-#[allow(clippy::too_many_arguments)]
-fn pluck(at: u64, key: u32, midi: f64, u: f64, amp: f64, pan: f64, vx: f64, dark: f64, bar: bool, decay: f64, damp: f64, hard: f64, sends: Sends) -> Strike {
-    const BAR: [f64; 5] = [1., 2.756, 5.404, 8.933, 13.34];
-    let tune = |r: f64| if (r - r.round()).abs() < 0.02 { (r + 0.5).floor() } else { 2f64.powf(((12. * r.log2()) + 0.5).floor() / 12.) };
-    let f0 = 440. * 2f64.powf((midi - 69.) / 12.);
-    let mut s = Strike { at, key, amp: amp * 0.3, contact: ((0.0016 - 0.0014 * hard) * vx.max(0.02).powf(-0.35)).clamp(0.00012, 0.004), attack: 0., pan, n: 5,
-        f: [0.; cogs_dsp::modal::MAXM], g: [0.; cogs_dsp::modal::MAXM], t: [0.; cogs_dsp::modal::MAXM], sends };
-    for k in 0..5 {
-        let r = if bar { tune(BAR[k]) } else { (k + 1) as f64 };
-        s.f[k] = f0 * r; s.g[k] = ((k + 1) as f64 * std::f64::consts::PI * u).sin().abs() / (k + 1) as f64 * (-dark * k as f64).exp(); s.t[k] = decay * r.powf(-damp);
-    }
-    s
-}
