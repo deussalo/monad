@@ -42,6 +42,11 @@
     : fetch(asset('worklet.js')).then(r => r.ok ? r.text() : null)
         .then(t => t ? URL.createObjectURL(new Blob([t], { type: 'text/javascript' })) : asset('worklet.js'))
         .catch(() => asset('worklet.js'));
+  // The vsync time of the frame being drawn: the picture's clock steps by it, so it advances evenly frame to frame
+  // however long the frame's own work takes before it asks for the heard time.
+  let frameT = null;
+  { const raf0 = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = cb => raf0(t => { frameT = t; cb(t); }); }
   const cogs = window.cogs = {
     ctx: null, node: null, st: null, inbox: [], _taps: null, _balls: null, _state: null, live: false, starting: null, err: '', midiMsg: '', devices: new Map(), keys: 0,
     send(s) { if (this.live) this.node.port.postMessage(enc.encode(s)); },
@@ -55,15 +60,15 @@
     ready() { return this.live && !!this.st; },
     heard() {
       const c = this.ctx, s = this.st; if (!c || !s || !this.live) { this._h = null; this._hp = 0; return -1; }
-      const now = performance.now();
+      const wall = performance.now(), now = frameT !== null && wall - frameT < 50 ? frameT : wall;
       let a;
       const ts = c.getOutputTimestamp && c.getOutputTimestamp();
       if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
-        a = ts.contextTime + Math.max(0, now - ts.performanceTime) / 1000;
+        a = ts.contextTime + Math.max(0, wall - ts.performanceTime) / 1000;
       } else {
         // Fallback when getOutputTimestamp is unavailable: interpolate smoothly between coarse currentTime steps.
-        if (this._ct !== c.currentTime) { this._ct = c.currentTime; this._ctp = now; }
-        a = c.currentTime + Math.min(0.05, Math.max(0, now - this._ctp) / 1000) - (c.outputLatency || 0) - (c.baseLatency || 0);
+        if (this._ct !== c.currentTime) { this._ct = c.currentTime; this._ctp = wall; }
+        a = c.currentTime + Math.min(0.05, Math.max(0, wall - this._ctp) / 1000) - (c.outputLatency || 0) - (c.baseLatency || 0);
       }
       // Allow smooth extrapolation across the worklet snapshot interval (~23ms) instead of clamping to s.t,
       // which froze animation between packets whenever outputLatency < 23ms (macOS/iOS/PipeWire).
@@ -71,17 +76,16 @@
       if (this._h === null || !Number.isFinite(this._h)) {
         this._h = raw; this._hp = now; return raw;
       }
+      // One clock for the picture: it runs on the frame clock (performance.now), never on the audio
+      // timestamps directly. getOutputTimestamp/currentTime arrive in buffer-sized steps and jitter by
+      // several ms on the web, so following them made every turning part judder. The audio clock only
+      // steers this one by its rate (at most ±1.5%, invisible) and resets it after a seek or stall.
       const dt = Math.min(0.1, Math.max(0, (now - this._hp) / 1000));
       this._hp = now;
       const pred = this._h + dt;
       const err = raw - pred;
-      if (Math.abs(err) > 0.08) {
-        this._h = raw;
-      } else {
-        // Gentle PLL removes getOutputTimestamp micro-jitter at 120Hz while staying phase-locked to the speaker.
-        const next = pred + err * Math.min(1, dt * 8);
-        this._h = Math.max(this._h, next);
-      }
+      if (Math.abs(err) > 0.1) this._h = raw;
+      else this._h = this._h + dt * (1 + Math.max(-0.015, Math.min(0.015, err * 0.6)));
       return this._h;
     },
     status() {
