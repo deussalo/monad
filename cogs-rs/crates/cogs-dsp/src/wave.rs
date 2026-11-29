@@ -1072,7 +1072,43 @@ fn wt_read4_dual_acc<const FIRST: bool, const MONO: bool>(
         }
         return;
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let pv = u32x4(p0, p1, p2, p3);
+        let frac_u = v128_and(pv, u32x4_splat(0x1F_FFFF));
+        let xf = f32x4_mul(f32x4_convert_u32x4(frac_u), f32x4_splat(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let bp = tb.as_ptr();
+        let ap01 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i0) as *const u64), ap.add(i1) as *const u64);
+        let ap23 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i2) as *const u64), ap.add(i3) as *const u64);
+        let a0 = i32x4_shuffle::<0, 2, 4, 6>(ap01, ap23);
+        let a1 = i32x4_shuffle::<1, 3, 5, 7>(ap01, ap23);
+        let a = f32x4_add(a0, f32x4_mul(f32x4_sub(a1, a0), xf));
+        let bp01 = v128_load64_lane::<1>(v128_load64_zero(bp.add(i0) as *const u64), bp.add(i1) as *const u64);
+        let bp23 = v128_load64_lane::<1>(v128_load64_zero(bp.add(i2) as *const u64), bp.add(i3) as *const u64);
+        let b0 = i32x4_shuffle::<0, 2, 4, 6>(bp01, bp23);
+        let b1 = i32x4_shuffle::<1, 3, 5, 7>(bp01, bp23);
+        let b = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), xf));
+        let y = f32x4_add(a, f32x4_mul(f32x4_sub(b, a), f32x4_splat(ff)));
+        let olp = ol.as_mut_ptr().add(s) as *mut v128;
+        if MONO {
+            v128_store(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s) as *mut v128;
+            let wlv = f32x4_splat(wl);
+            let wrv = f32x4_splat(wr);
+            if FIRST {
+                v128_store(olp, f32x4_mul(y, wlv));
+                v128_store(orp, f32x4_mul(y, wrv));
+            } else {
+                v128_store(olp, f32x4_add(v128_load(olp), f32x4_mul(y, wlv)));
+                v128_store(orp, f32x4_add(v128_load(orp), f32x4_mul(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
         let xf = [
             ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,
@@ -1165,7 +1201,36 @@ fn wt_read4_single_acc<const FIRST: bool, const MONO: bool>(
         }
         return;
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let pv = u32x4(p0, p1, p2, p3);
+        let frac_u = v128_and(pv, u32x4_splat(0x1F_FFFF));
+        let xf = f32x4_mul(f32x4_convert_u32x4(frac_u), f32x4_splat(INV_FRAC21));
+        let ap = ta.as_ptr();
+        let ap01 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i0) as *const u64), ap.add(i1) as *const u64);
+        let ap23 = v128_load64_lane::<1>(v128_load64_zero(ap.add(i2) as *const u64), ap.add(i3) as *const u64);
+        let a0 = i32x4_shuffle::<0, 2, 4, 6>(ap01, ap23);
+        let a1 = i32x4_shuffle::<1, 3, 5, 7>(ap01, ap23);
+        let y = f32x4_add(a0, f32x4_mul(f32x4_sub(a1, a0), xf));
+        let olp = ol.as_mut_ptr().add(s) as *mut v128;
+        if MONO {
+            v128_store(olp, y);
+        } else {
+            let orp = or.as_mut_ptr().add(s) as *mut v128;
+            let wlv = f32x4_splat(wl);
+            let wrv = f32x4_splat(wr);
+            if FIRST {
+                v128_store(olp, f32x4_mul(y, wlv));
+                v128_store(orp, f32x4_mul(y, wrv));
+            } else {
+                v128_store(olp, f32x4_add(v128_load(olp), f32x4_mul(y, wlv)));
+                v128_store(orp, f32x4_add(v128_load(orp), f32x4_mul(y, wrv)));
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
         let xf = [
             ((p0 & 0x1F_FFFF) as f32) * INV_FRAC21,

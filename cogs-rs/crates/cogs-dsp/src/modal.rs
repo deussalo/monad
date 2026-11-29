@@ -294,7 +294,94 @@ fn step_modes_steady(
         if m2 { _mm_storeu_ps(groups[2].zr.as_mut_ptr(), r2); _mm_storeu_ps(groups[2].zi.as_mut_ptr(), i2); e += hsum4(_mm_add_ps(_mm_mul_ps(r2, r2), _mm_mul_ps(i2, i2))); }
         return e;
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        #[inline(always)]
+        fn hsum4(v: v128) -> f32 {
+            let hi = i32x4_shuffle::<2, 3, 0, 1>(v, v);
+            let s1 = f32x4_add(v, hi);
+            let s2 = i32x4_shuffle::<1, 0, 3, 2>(s1, s1);
+            f32x4_extract_lane::<0>(f32x4_add(s1, s2))
+        }
+        let mut r0 = v128_load(groups[0].zr.as_ptr() as *const v128);
+        let mut i0 = v128_load(groups[0].zi.as_ptr() as *const v128);
+        let kr0 = v128_load(groups[0].kr.as_ptr() as *const v128);
+        let ki0 = v128_load(groups[0].ki.as_ptr() as *const v128);
+        let mut r1 = v128_load(groups[1].zr.as_ptr() as *const v128);
+        let mut i1 = v128_load(groups[1].zi.as_ptr() as *const v128);
+        let kr1 = v128_load(groups[1].kr.as_ptr() as *const v128);
+        let ki1 = v128_load(groups[1].ki.as_ptr() as *const v128);
+        let mut r2 = v128_load(groups[2].zr.as_ptr() as *const v128);
+        let mut i2 = v128_load(groups[2].zi.as_ptr() as *const v128);
+        let kr2 = v128_load(groups[2].kr.as_ptr() as *const v128);
+        let ki2 = v128_load(groups[2].ki.as_ptr() as *const v128);
+        let m0 = (mask & 1) != 0;
+        let m1 = (mask & 2) != 0;
+        let m2 = (mask & 4) != 0;
+        match mask {
+            7 => {
+                for out in vb.iter_mut() {
+                    let nr0 = f32x4_sub(f32x4_mul(kr0, r0), f32x4_mul(ki0, i0));
+                    i0 = f32x4_add(f32x4_mul(kr0, i0), f32x4_mul(ki0, r0));
+                    r0 = nr0;
+                    let nr1 = f32x4_sub(f32x4_mul(kr1, r1), f32x4_mul(ki1, i1));
+                    i1 = f32x4_add(f32x4_mul(kr1, i1), f32x4_mul(ki1, r1));
+                    r1 = nr1;
+                    let nr2 = f32x4_sub(f32x4_mul(kr2, r2), f32x4_mul(ki2, i2));
+                    i2 = f32x4_add(f32x4_mul(kr2, i2), f32x4_mul(ki2, r2));
+                    r2 = nr2;
+                    *out = hsum4(f32x4_add(f32x4_add(nr0, nr1), nr2));
+                }
+            }
+            3 => {
+                for out in vb.iter_mut() {
+                    let nr0 = f32x4_sub(f32x4_mul(kr0, r0), f32x4_mul(ki0, i0));
+                    i0 = f32x4_add(f32x4_mul(kr0, i0), f32x4_mul(ki0, r0));
+                    r0 = nr0;
+                    let nr1 = f32x4_sub(f32x4_mul(kr1, r1), f32x4_mul(ki1, i1));
+                    i1 = f32x4_add(f32x4_mul(kr1, i1), f32x4_mul(ki1, r1));
+                    r1 = nr1;
+                    *out = hsum4(f32x4_add(nr0, nr1));
+                }
+            }
+            1 => {
+                for out in vb.iter_mut() {
+                    let nr0 = f32x4_sub(f32x4_mul(kr0, r0), f32x4_mul(ki0, i0));
+                    i0 = f32x4_add(f32x4_mul(kr0, i0), f32x4_mul(ki0, r0));
+                    r0 = nr0;
+                    *out = hsum4(nr0);
+                }
+            }
+            _ => {
+                for out in vb.iter_mut() {
+                    let mut acc = f32x4_splat(0.0);
+                    if m0 {
+                        let nr = f32x4_sub(f32x4_mul(kr0, r0), f32x4_mul(ki0, i0));
+                        i0 = f32x4_add(f32x4_mul(kr0, i0), f32x4_mul(ki0, r0));
+                        r0 = nr; acc = f32x4_add(acc, nr);
+                    }
+                    if m1 {
+                        let nr = f32x4_sub(f32x4_mul(kr1, r1), f32x4_mul(ki1, i1));
+                        i1 = f32x4_add(f32x4_mul(kr1, i1), f32x4_mul(ki1, r1));
+                        r1 = nr; acc = f32x4_add(acc, nr);
+                    }
+                    if m2 {
+                        let nr = f32x4_sub(f32x4_mul(kr2, r2), f32x4_mul(ki2, i2));
+                        i2 = f32x4_add(f32x4_mul(kr2, i2), f32x4_mul(ki2, r2));
+                        r2 = nr; acc = f32x4_add(acc, nr);
+                    }
+                    *out = hsum4(acc);
+                }
+            }
+        }
+        let mut e = 0f32;
+        if m0 { v128_store(groups[0].zr.as_mut_ptr() as *mut v128, r0); v128_store(groups[0].zi.as_mut_ptr() as *mut v128, i0); e += hsum4(f32x4_add(f32x4_mul(r0, r0), f32x4_mul(i0, i0))); }
+        if m1 { v128_store(groups[1].zr.as_mut_ptr() as *mut v128, r1); v128_store(groups[1].zi.as_mut_ptr() as *mut v128, i1); e += hsum4(f32x4_add(f32x4_mul(r1, r1), f32x4_mul(i1, i1))); }
+        if m2 { v128_store(groups[2].zr.as_mut_ptr() as *mut v128, r2); v128_store(groups[2].zi.as_mut_ptr() as *mut v128, i2); e += hsum4(f32x4_add(f32x4_mul(r2, r2), f32x4_mul(i2, i2))); }
+        return e;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
         vb.fill(0.);
         let mut e = 0f32;
@@ -326,6 +413,40 @@ fn step_modes_exciting(
     exc: &[f32],
     vb: &mut [f32],
 ) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        #[inline(always)]
+        fn hsum4(v: v128) -> f32 {
+            let hi = i32x4_shuffle::<2, 3, 0, 1>(v, v);
+            let s1 = f32x4_add(v, hi);
+            let s2 = i32x4_shuffle::<1, 0, 3, 2>(s1, s1);
+            f32x4_extract_lane::<0>(f32x4_add(s1, s2))
+        }
+        vb.fill(0.);
+        let mut e = 0f32;
+        for mg in &mut groups[..ng.min(GROUPS)] {
+            let mut r = v128_load(mg.zr.as_ptr() as *const v128);
+            let mut i = v128_load(mg.zi.as_ptr() as *const v128);
+            let kr = v128_load(mg.kr.as_ptr() as *const v128);
+            let ki = v128_load(mg.ki.as_ptr() as *const v128);
+            let xg = v128_load(mg.xg.as_ptr() as *const v128);
+            for (&ex, out) in exc.iter().zip(vb.iter_mut()) {
+                let exv = f32x4_splat(ex);
+                let nr = f32x4_add(f32x4_sub(f32x4_mul(kr, r), f32x4_mul(ki, i)), f32x4_mul(exv, xg));
+                let ni = f32x4_add(f32x4_mul(kr, i), f32x4_mul(ki, r));
+                r = nr;
+                i = ni;
+                *out += hsum4(nr);
+            }
+            v128_store(mg.zr.as_mut_ptr() as *mut v128, r);
+            v128_store(mg.zi.as_mut_ptr() as *mut v128, i);
+            e += hsum4(f32x4_add(f32x4_mul(r, r), f32x4_mul(i, i)));
+        }
+        return e;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
     vb.fill(0.);
     let mut e = 0f32;
     for mg in &mut groups[..ng.min(GROUPS)] {
@@ -344,6 +465,7 @@ fn step_modes_exciting(
         for l in 0..4 { e = crate::fmadd32(r[l], r[l], crate::fmadd32(i[l], i[l], e)); }
     }
     e
+    }
 }
 
 pub struct Modal {
