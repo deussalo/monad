@@ -340,27 +340,60 @@ impl Slot {
         let (mut z20, mut z21) = (self.lp[2][0], self.lp[2][1]);
         let mut w_lo = self.w_lo;
         let mut dec = self.dec;
+        // Separate vectorizable sum-of-squares pass (LLVM auto-vectorizes with f32x4 on wasm32/aarch64/x86_64).
         let mut e = 0f32;
-
         for &x in samples {
             e = fma(x, x, e);
-            let y0 = fma(b00, x, z00);
-            z00 = fma(b01, x, fma(na01, y0, z01));
-            z01 = fma(b02, x, na02 * y0);
+        }
 
-            let y1 = fma(b10, y0, z10);
-            z10 = fma(b11, y0, fma(na11, y1, z11));
-            z11 = fma(b12, y0, na12 * y1);
-
-            let y2 = fma(b20, y1, z20);
-            z20 = fma(b21, y1, fma(na21, y2, z21));
-            z21 = fma(b22, y1, na22 * y2);
-
-            if dec == 0 {
+        if dec == 0 && (len & (DECIM - 1)) == 0 {
+            // Fast branchless DECIM=8 chunk path (99.9% case for BLOCK=128): emits ring_lo at chunk[0], skips branch for 1..7.
+            for ch in samples.chunks_exact(DECIM) {
+                let x = ch[0];
+                let y0 = fma(b00, x, z00);
+                z00 = fma(b01, x, fma(na01, y0, z01));
+                z01 = fma(b02, x, na02 * y0);
+                let y1 = fma(b10, y0, z10);
+                z10 = fma(b11, y0, fma(na11, y1, z11));
+                z11 = fma(b12, y0, na12 * y1);
+                let y2 = fma(b20, y1, z20);
+                z20 = fma(b21, y1, fma(na21, y2, z21));
+                z21 = fma(b22, y1, na22 * y2);
                 self.ring_lo[w_lo] = y2;
                 w_lo = (w_lo + 1) & (N - 1);
+
+                for &x in &ch[1..] {
+                    let y0 = fma(b00, x, z00);
+                    z00 = fma(b01, x, fma(na01, y0, z01));
+                    z01 = fma(b02, x, na02 * y0);
+                    let y1 = fma(b10, y0, z10);
+                    z10 = fma(b11, y0, fma(na11, y1, z11));
+                    z11 = fma(b12, y0, na12 * y1);
+                    let y2 = fma(b20, y1, z20);
+                    z20 = fma(b21, y1, fma(na21, y2, z21));
+                    z21 = fma(b22, y1, na22 * y2);
+                }
             }
-            dec = (dec + 1) & (DECIM - 1);
+        } else {
+            for &x in samples {
+                let y0 = fma(b00, x, z00);
+                z00 = fma(b01, x, fma(na01, y0, z01));
+                z01 = fma(b02, x, na02 * y0);
+
+                let y1 = fma(b10, y0, z10);
+                z10 = fma(b11, y0, fma(na11, y1, z11));
+                z11 = fma(b12, y0, na12 * y1);
+
+                let y2 = fma(b20, y1, z20);
+                z20 = fma(b21, y1, fma(na21, y2, z21));
+                z21 = fma(b22, y1, na22 * y2);
+
+                if dec == 0 {
+                    self.ring_lo[w_lo] = y2;
+                    w_lo = (w_lo + 1) & (N - 1);
+                }
+                dec = (dec + 1) & (DECIM - 1);
+            }
         }
 
         // Flush tiny tails so silence never hits denormals.
@@ -489,6 +522,12 @@ impl Slot {
 pub struct TapAnalyser {
     rx: TapConsumer,
     now_frame: u64,
+    ingest_frame: u64,
+    ingest_had_chunks: bool,
+    pending: [usize; TAPS],
+    pending_len: usize,
+    pending_pos: usize,
+    pending_changed: bool,
     slots: Vec<Slot>,
     win: [f32; N],
     /// 6th-order Butterworth low-pass anti-aliasing filter (3 biquads: [b0, b1, b2, a1, a2]) ahead of DECIM.
@@ -562,6 +601,12 @@ impl TapAnalyser {
         TapAnalyser {
             rx,
             now_frame: 0,
+            ingest_frame: 0,
+            ingest_had_chunks: false,
+            pending: [0; TAPS],
+            pending_len: 0,
+            pending_pos: 0,
+            pending_changed: false,
             slots,
             win,
             lp,
@@ -596,13 +641,14 @@ impl TapAnalyser {
         Some(i)
     }
 
-    /// Drain all pending audio chunks from the SPSC ring and update spectra.
-    /// Returns `true` if new audio frames arrived since the previous call.
-    pub fn drain(&mut self) -> bool {
+    /// Drain pending audio chunks from the SPSC ring into slot sample rings without running FFTs yet.
+    /// Can be called incrementally across quanta on single-threaded Web AudioWorklet to avoid biquad spikes.
+    pub fn ingest(&mut self) {
         let mut target_frame = self.rx.audio_frame.load(Ordering::Acquire);
         let avail = self.rx.rx.slots();
         let lp = self.lp;
         if avail > 0 {
+            self.ingest_had_chunks = true;
             if let Ok(chunk) = self.rx.rx.read_chunk(avail) {
                 let (s0, s1) = chunk.as_slices();
                 for c in s0.iter().chain(s1.iter()) {
@@ -624,14 +670,28 @@ impl TapAnalyser {
                 chunk.commit_all();
             }
         }
+        if target_frame > self.ingest_frame {
+            self.ingest_frame = target_frame;
+        }
+    }
+
+    /// Snap the current frame's active taps and RMS levels, queueing their FFTs for `step_fft`.
+    pub fn begin_frame(&mut self) -> bool {
+        self.ingest();
+        let target_frame = self.ingest_frame;
+        let had_chunks = std::mem::take(&mut self.ingest_had_chunks);
         if target_frame <= self.now_frame {
+            self.pending_len = 0;
+            self.pending_pos = 0;
+            self.pending_changed = false;
             return false;
         }
         let delta = (target_frame - self.now_frame) as usize;
         self.now_frame = target_frame;
+        let lp = self.lp;
 
         // Advance any active slot whose last_frame trails target_frame by silent frames.
-        let mut changed = avail > 0;
+        let mut changed = had_chunks;
         let mut active = [0usize; TAPS];
         let mut active_n = 0usize;
         for i in 0..TAPS {
@@ -683,7 +743,21 @@ impl TapAnalyser {
                 }
             }
         }
-        for &i in &active[..active_n.min(cap)] {
+        let n = active_n.min(cap);
+        self.pending[..n].copy_from_slice(&active[..n]);
+        self.pending_len = n;
+        self.pending_pos = 0;
+        self.pending_changed = changed;
+        changed
+    }
+
+    /// Run up to `max_slots` pending tap FFTs queued by `begin_frame()`.
+    pub fn step_fft(&mut self, max_slots: usize) -> usize {
+        let end = (self.pending_pos + max_slots).min(self.pending_len);
+        let ran = end - self.pending_pos;
+        while self.pending_pos < end {
+            let i = self.pending[self.pending_pos];
+            self.pending_pos += 1;
             self.slots[i].hi_stale = 0;
             let do_lo = !self.slots[i].has_lo || self.slots[i].lo_since >= HOP_LO;
             if do_lo {
@@ -699,7 +773,27 @@ impl TapAnalyser {
                 self.analyse_hi_only(i);
             }
         }
-        changed
+        ran
+    }
+
+    /// Finish any remaining FFTs from `begin_frame()` and return whether spectra changed.
+    pub fn finish_frame(&mut self) -> bool {
+        if self.pending_pos < self.pending_len {
+            let rem = self.pending_len - self.pending_pos;
+            self.step_fft(rem);
+        }
+        self.pending_len = 0;
+        self.pending_pos = 0;
+        std::mem::take(&mut self.pending_changed)
+    }
+
+    /// Drain all pending audio chunks from the SPSC ring and update spectra.
+    /// Returns `true` if new audio frames arrived since the previous call.
+    pub fn drain(&mut self) -> bool {
+        if !self.begin_frame() {
+            return false;
+        }
+        self.finish_frame()
     }
 
     /// Pack `ring_hi` (real) and `ring_lo` (imag) into ONE 512-pt complex FFT and unpack both via conjugate symmetry:
@@ -735,8 +829,12 @@ impl TapAnalyser {
     fn analyse_hi_only(&mut self, i: usize) {
         let w_hi = self.slots[i].w_hi;
         let r_hi = &self.slots[i].ring_hi;
-        for k in 0..N {
-            self.rbuf[k] = r_hi[(w_hi + k) & (N - 1)] * self.win[k];
+        let first = N - w_hi;
+        for (dst, (&src, &w)) in self.rbuf[..first].iter_mut().zip(r_hi[w_hi..].iter().zip(&self.win[..first])) {
+            *dst = src * w;
+        }
+        for (dst, (&src, &w)) in self.rbuf[first..].iter_mut().zip(r_hi[..w_hi].iter().zip(&self.win[first..])) {
+            *dst = src * w;
         }
         let _ = self.fft_r512.process_with_scratch(&mut self.rbuf, &mut self.rout, &mut self.rscratch);
         for k in 0..N / 2 {
@@ -1032,5 +1130,46 @@ mod tests {
             hi_kill.bands[b_hi],
             open.bands[b_hi]
         );
+    }
+
+    #[test]
+    fn paced_ingest_and_step_fft_matches_drain_exact() {
+        let fs = 48000.0;
+        let mut t1 = Taps::new(fs);
+        let mut an1 = TapAnalyser::new(fs, t1.take_consumer().unwrap());
+        let mut t2 = Taps::new(fs);
+        let mut an2 = TapAnalyser::new(fs, t2.take_consumer().unwrap());
+        let mut ph = [0.0f64; 6];
+        let freqs = [65.0, 140.0, 440.0, 1800.0, 4200.0, 9500.0];
+        let mut buf = [0.0f32; BLOCK];
+        for blk in 0..48usize {
+            for (ti, &f) in freqs.iter().enumerate() {
+                for s in &mut buf {
+                    *s = (std::f64::consts::TAU * ph[ti]).sin() as f32 * 0.5;
+                    ph[ti] += f / fs;
+                }
+                t1.add(ti as u32 + 1, 0, &buf, &buf);
+                t2.add(ti as u32 + 1, 0, &buf, &buf);
+            }
+            t1.end_block(BLOCK);
+            t2.end_block(BLOCK);
+            if blk % 4 == 1 { an2.ingest(); }
+            if blk % 16 == 15 {
+                let c1 = an1.drain();
+                let c2a = an2.begin_frame();
+                assert_eq!(c1, c2a);
+                while an2.step_fft(2) > 0 {}
+                let c2b = an2.finish_frame();
+                assert_eq!(c1, c2b);
+                for i in 0..TAPS {
+                    assert_eq!(an1.out()[i].id, an2.out()[i].id);
+                    assert_eq!(an1.out()[i].level.to_bits(), an2.out()[i].level.to_bits());
+                    for b in 0..BANDS {
+                        assert_eq!(an1.out()[i].bands[b].to_bits(), an2.out()[i].bands[b].to_bits(),
+                            "mismatch at slot {i} band {b}");
+                    }
+                }
+            }
+        }
     }
 }

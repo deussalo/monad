@@ -151,14 +151,20 @@ impl AudioSide {
         self.quanta += 1;
         if let Ok(mut c) = self.sh.rec.try_lock() { while let Ok(e) = c.pop() { if self.rec.len() < self.rec.capacity() { self.rec.push(e) } } }
         for i in 0..QUANTUM { self.peak = self.peak.max(self.l[i].abs()).max(self.r[i].abs()); }
-        // Stagger RT-thread periodic work across separate quanta so sync, FFT taps, and balls never pile into one quantum:
-        //   q % 8 == 4  -> sync.step (control/patch/motion updates)
-        //   q % 16 == 0 -> post state + FFT glow taps (~23.4 Hz at 48 kHz)
-        //   q % 16 == 8 -> post state + ball positions/trails (~23.4 Hz at 48 kHz)
+        // Stagger ALL RT-thread periodic work across the 16-quantum cycle so no single quantum spikes:
+        //   q & 15 == 1, 5, 9, 13        -> incremental tap chunk ingest (4 blocks at a time)
+        //   q & 15 == 2                  -> begin tap frame (RMS levels + queue active slots)
+        //   q & 15 == 3, 6, 7, 10, 11, 14, 15 -> run up to 2 tap FFTs per quantum (covers 14 taps cleanly)
+        //   q & 15 == 4, 12              -> sync.step (control/patch/motion updates)
+        //   q & 15 == 8                  -> post state + ball positions/trails (~23.4 Hz)
+        //   q & 15 == 0                  -> post state + already-finished FFT glow taps (~23.4 Hz)
         match self.quanta & 15 {
+            1 | 5 | 9 | 13 => self.sh.meters.glow_ingest(),
+            2 => self.sh.meters.glow_begin(),
+            3 | 6 | 7 | 10 | 11 | 14 | 15 => self.sh.meters.glow_step(2),
             4 | 12 => self.sync.step(&self.sh),
-            0 => self.post(ct + QUANTUM as f64 / self.sr, true, false),
             8 => self.post(ct + QUANTUM as f64 / self.sr, false, true),
+            0 => self.post(ct + QUANTUM as f64 / self.sr, true, false),
             _ => {}
         }
     }
@@ -195,10 +201,10 @@ impl AudioSide {
             self.out.push(']');
             self.rec.clear();
         }
-        // each sounding part's spectrum, drained & analysed every 16 quanta (~23.4 Hz; glow.rs smooths every frame)
+        // each sounding part's spectrum, paced incrementally over the 16-quantum cycle (~23.4 Hz; glow.rs smooths every frame)
         if with_taps {
             let mut g = crate::glow::Spectra::default();
-            m.glow_into(&mut g);
+            m.glow_take(&mut g);
             if g.seq != self.glow_seq {
                 self.glow_seq = g.seq;
                 let _ = write!(self.out, r#","gseq":{},"taps":["#, g.seq);

@@ -67,12 +67,46 @@ impl Meters {
             *g = rx.map(|c| cogs_dsp::tap::TapAnalyser::new(fs, c));
         }
     }
-    /// Drain any pending audio tap chunks and run spectrum analysis into a glow frame (UI thread / Web post only).
+    /// Drain any pending audio tap chunks and run spectrum analysis into a glow frame (UI thread / native).
     pub fn glow_into(&self, g: &mut crate::glow::Spectra) {
         g.taps.clear();
         if let Ok(mut guard) = self.glow.lock() {
             if let Some(an) = guard.as_mut() {
                 if an.drain() {
+                    self.glow_seq.fetch_add(1, Relaxed);
+                }
+                for o in an.out() {
+                    if o.id == cogs_dsp::tap::NO_TAP { continue }
+                    g.taps.push(crate::glow::Tap { id: o.id, level: o.level, bands: o.bands });
+                }
+            }
+        }
+        g.seq = self.glow_seq.load(Relaxed);
+    }
+    /// Incremental tap ingest (Web AudioWorklet): drain pending chunks into slot biquads without running FFTs yet.
+    pub fn glow_ingest(&self) {
+        if let Ok(mut guard) = self.glow.try_lock() {
+            if let Some(an) = guard.as_mut() { an.ingest(); }
+        }
+    }
+    /// Incremental tap frame start (Web AudioWorklet): compute levels and queue active slots for paced FFTs.
+    pub fn glow_begin(&self) {
+        if let Ok(mut guard) = self.glow.try_lock() {
+            if let Some(an) = guard.as_mut() { let _ = an.begin_frame(); }
+        }
+    }
+    /// Incremental tap FFT step (Web AudioWorklet): run up to `max_slots` queued FFTs on this quantum.
+    pub fn glow_step(&self, max_slots: usize) {
+        if let Ok(mut guard) = self.glow.try_lock() {
+            if let Some(an) = guard.as_mut() { let _ = an.step_fft(max_slots); }
+        }
+    }
+    /// Finish any remaining queued tap FFTs and read out the completed glow frame (Web AudioWorklet post).
+    pub fn glow_take(&self, g: &mut crate::glow::Spectra) {
+        g.taps.clear();
+        if let Ok(mut guard) = self.glow.try_lock() {
+            if let Some(an) = guard.as_mut() {
+                if an.finish_frame() {
                     self.glow_seq.fetch_add(1, Relaxed);
                 }
                 for o in an.out() {
