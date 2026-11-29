@@ -25,7 +25,8 @@ mod android;
 #[cfg(all(feature = "gui", target_os = "android"))]
 mod aaudio;
 
-/// The worlds that ship with the app.
-pub const WORLDS: [(&str, &str); 1] = [
+/// The worlds that ship with the app; the first is the one it starts with.
+pub const WORLDS: [(&str, &str); 2] = [
+    ("Minimal Dub House", include_str!("../worlds/minimal-dub-house.json")),
     ("Deep Dub House", include_str!("../../../../cogs/src/default-world.json")),
 ];
