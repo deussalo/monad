@@ -88,7 +88,7 @@ pub struct WebApp {
     ready: bool,
     wall: Option<f64>,
     stats: (u64, u64, u64, f64),
-    balls: Option<Value>,
+    balls: Option<link::BallsSnap>,
     part: u32,
     listen: String,
     listen_at: f64,
@@ -153,7 +153,7 @@ impl WebApp {
                         self.stage.glow.feed(&sp, now)
                     }
                 }
-                if v.get("balls").is_some() { self.balls = Some(v); }
+                if v.get("balls").is_some() { self.balls = Some(link::BallsSnap::parse(&v)); }
             }
         }
         let ready = js_ready();
@@ -168,7 +168,7 @@ impl WebApp {
             if r.sweep(&mut self.world, heard) { self.checked = f64::NEG_INFINITY; }
             if std::mem::take(&mut r.reshaped) { self.stage.notes_changed(); }
         }
-        if let Some(b) = &self.balls { link::apply_balls(&mut self.world, b) }
+        if let Some(b) = &self.balls { b.apply(&mut self.world); }
     }
     /// Keep the worklet's machine in step with this one, and tell it the camera and what the keyboard plays.
     fn sync(&mut self, now: f64, force: bool, size: egui::Vec2) {

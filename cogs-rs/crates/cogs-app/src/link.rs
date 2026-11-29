@@ -264,6 +264,63 @@ impl AudioSide {
     }
 }
 
+/// Pre-parsed ball & pit snapshot from a worklet state message (avoids JSON traversal every frame).
+#[derive(Default)]
+pub struct BallsSnap {
+    balls: Vec<(u32, u32, f64, f64, f64, f64, f64, Vec<[f64; 3]>)>,
+    pits: Vec<(u32, f64, u32)>,
+}
+
+impl BallsSnap {
+    pub fn parse(state: &Value) -> Self {
+        let mut snap = BallsSnap::default();
+        if let Some(bs) = state.get("balls").and_then(|v| v.as_array()) {
+            snap.balls.reserve(bs.len());
+            for b in bs {
+                let Some(a) = b.as_array() else { continue };
+                let n = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.);
+                let fl = n(6);
+                let flash = if fl <= -1e8 { f64::NEG_INFINITY } else { fl };
+                let mut trail = Vec::new();
+                if let Some(tr) = a.get(7).and_then(|v| v.as_array()) {
+                    trail.reserve(tr.len() / 3);
+                    for c in tr.chunks_exact(3) {
+                        trail.push([c[0].as_f64().unwrap_or(0.), c[1].as_f64().unwrap_or(0.), c[2].as_f64().unwrap_or(0.)]);
+                    }
+                }
+                snap.balls.push((n(0) as u32, n(1) as u32, n(2), n(3), n(4), n(5), flash, trail));
+            }
+        }
+        if let Some(ps) = state.get("pits").and_then(|v| v.as_array()) {
+            snap.pits.reserve(ps.len());
+            for q in ps {
+                let Some(a) = q.as_array() else { continue };
+                let n = |i: usize| a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.);
+                let fl = n(1);
+                let flash = if fl <= -1e8 { f64::NEG_INFINITY } else { fl };
+                snap.pits.push((n(0) as u32, flash, n(2) as u32));
+            }
+        }
+        snap
+    }
+
+    pub fn apply(&self, w: &mut World) {
+        for &(pid, bid, x, y, vx, vy, flash, ref trail) in &self.balls {
+            let Some(p) = w.pits.iter_mut().find(|p| p.id == pid) else { continue };
+            let Some(ball) = p.balls.iter_mut().find(|x| x.id == bid) else { continue };
+            ball.x = x; ball.y = y; ball.vx = vx; ball.vy = vy; ball.flash = flash;
+            ball.trail.clear();
+            ball.trail.extend(trail.iter().copied());
+        }
+        for &(pid, flash, hits) in &self.pits {
+            if let Some(p) = w.pits.iter_mut().find(|p| p.id == pid) {
+                p.flash = flash;
+                p.hits = hits;
+            }
+        }
+    }
+}
+
 /// The UI's side of a state message: lay the worklet's balls over the UI's own world.
 pub fn apply_balls(w: &mut World, state: &Value) {
     if let Some(bs) = state.get("balls").and_then(|v| v.as_array()) {

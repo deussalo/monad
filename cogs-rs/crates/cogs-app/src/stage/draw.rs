@@ -209,25 +209,44 @@ impl WorldMeshCache {
 }
 
 #[inline]
-fn push_translated_mesh(p: &egui::Painter, src: &Mesh, cx: f32, cy: f32) {
+fn append_translated(dst: &mut Mesh, src: &Mesh, cx: f32, cy: f32) {
     if src.indices.is_empty() { return; }
-    let mut m = src.clone();
-    for v in &mut m.vertices {
-        v.pos.x += cx;
-        v.pos.y += cy;
-    }
-    p.add(Shape::mesh(m));
+    let base = dst.vertices.len() as u32;
+    dst.vertices.extend(src.vertices.iter().map(|v| {
+        let mut out = *v;
+        out.pos.x += cx;
+        out.pos.y += cy;
+        out
+    }));
+    dst.indices.extend(src.indices.iter().map(|&idx| base + idx));
 }
 
 #[inline]
-fn push_rotated_mesh(p: &egui::Painter, src: &Mesh, cx: f32, cy: f32, th: f64) {
-    if src.indices.is_empty() { return; }
-    let (ct, st) = (th.cos() as f32, th.sin() as f32);
-    let mut m = src.clone();
-    for v in &mut m.vertices {
-        let (x, y) = (v.pos.x, v.pos.y);
-        v.pos.x = x * ct - y * st + cx;
-        v.pos.y = x * st + y * ct + cy;
+fn push_cog_meshes(p: &egui::Painter, st_mesh: &Mesh, rot_mesh: &Mesh, cx: f32, cy: f32, th: f64) {
+    let nv = st_mesh.vertices.len() + rot_mesh.vertices.len();
+    let ni = st_mesh.indices.len() + rot_mesh.indices.len();
+    if ni == 0 { return; }
+    let mut m = Mesh::default();
+    m.vertices.reserve(nv);
+    m.indices.reserve(ni);
+    m.vertices.extend(st_mesh.vertices.iter().map(|v| {
+        let mut out = *v;
+        out.pos.x += cx;
+        out.pos.y += cy;
+        out
+    }));
+    m.indices.extend_from_slice(&st_mesh.indices);
+    if !rot_mesh.indices.is_empty() {
+        let base = m.vertices.len() as u32;
+        let (ct, st) = (th.cos() as f32, th.sin() as f32);
+        m.vertices.extend(rot_mesh.vertices.iter().map(|v| {
+            let mut out = *v;
+            let (x, y) = (v.pos.x, v.pos.y);
+            out.pos.x = x * ct - y * st + cx;
+            out.pos.y = x * st + y * ct + cy;
+            out
+        }));
+        m.indices.extend(rot_mesh.indices.iter().map(|&idx| base + idx));
     }
     p.add(Shape::mesh(m));
 }
@@ -281,8 +300,7 @@ fn draw_cog_cached(pen: &Pen, c: &Cog, th: f64, marks: &Marks, cache: &mut World
     let center = pen.at(x, y);
     {
         let entry = cache.cog_entry(pen.p.ctx(), c, pen.s, ppp, note);
-        push_translated_mesh(pen.p, &entry.static_mesh, center.x, center.y);
-        push_rotated_mesh(pen.p, &entry.rot_mesh, center.x, center.y, th);
+        push_cog_meshes(pen.p, &entry.static_mesh, &entry.rot_mesh, center.x, center.y, th);
     }
     if c.is_deck() {
         super::deck::draw_deck_face(pen, c, th, x, y, marks.lib.as_deref());
@@ -519,12 +537,18 @@ pub fn draw_cam(pen: &Pen, m: &cogs_sim::Cam, c: &Cog, th: f64) {
     let rb = cam_rb(c);
     let roll = |y: f64| rb * (0.45 + 0.55 * y);
     let n = cogs_sim::CAM_N;
-    let pts: Vec<_> = (0..n).map(|i| {
-        let u = i as f64 / n as f64;
-        let w = th + TAU * (u + m.phase);
-        let r = roll(m.at(u % 1.0));
-        pen.at(c.x + w.cos() * r, c.y + w.sin() * r)
-    }).collect();
+    let mut pts = Vec::with_capacity(n);
+    let w0 = th + TAU * m.phase;
+    let dw = TAU / n as f64;
+    let (dc, ds) = (dw.cos(), dw.sin());
+    let (mut ca, mut sa) = (w0.cos(), w0.sin());
+    for i in 0..n {
+        let r = roll(m.prof[i]);
+        pts.push(pen.at(c.x + ca * r, c.y + sa * r));
+        let nca = ca * dc - sa * ds;
+        sa = sa * dc + ca * ds;
+        ca = nca;
+    }
     pen.closed(pts, 1.5, alpha(pal().hot, 0.85));
     let mut lo = 0;
     for i in 1..n {
@@ -615,15 +639,10 @@ pub fn field_glyph(pen: &Pen, mode: &str, x: f64, y: f64, s: f64, w: f32, col: C
 fn smooth(u: f64) -> f64 {
     u * u * (3.0 - 2.0 * u)
 }
-fn draw_field_cached(pen: &Pen, f: &Field, cache: &mut WorldMeshCache) {
+fn draw_field_overlay(pen: &Pen, f: &Field) {
     let px = pen.px();
     let col = field_color(&f.mode);
     let silent = f.slot < 0;
-    let center = pen.at(f.x, f.y);
-    {
-        let entry = cache.field_entry(f, pen.s);
-        push_translated_mesh(pen.p, &entry.mesh, center.x, center.y);
-    }
     for h in &f.flashes {
         if pen.now < h.t {
             continue;
@@ -764,14 +783,22 @@ pub fn lfo_face(pen: &Pen, l: &cogs_sim::lfo::Lfo, u_now: f64, live: bool) {
     let cyc = l.cycles();
     let rad = |v: f64| r * (0.3 + 0.55 * v);
     let n = 120;
-    let pts: Vec<_> = (0..=n).map(|i| {
-        let f = i as f64 / n as f64;
-        // clockwise from 12 o'clock, ahead of now
-        let a = -PI / 2.0 + f * TAU;
-        let v = l.at(u_now + f / cyc);
-        let rr = rad(v);
-        pen.at(x + a.cos() * rr, y + a.sin() * rr)
-    }).collect();
+    let mut pts = Vec::with_capacity(n + 1);
+    let da = TAU / n as f64;
+    let (dc, ds) = (da.cos(), da.sin());
+    // clockwise from 12 o'clock (-PI/2 => cos=0, sin=-1)
+    let (mut ca, mut sa) = (0.0f64, -1.0f64);
+    let inv_n = 1.0 / n as f64;
+    let inv_cyc = 1.0 / cyc;
+    for i in 0..=n {
+        let f = i as f64 * inv_n;
+        let rr = rad(l.at(u_now + f * inv_cyc));
+        let (cv, sv) = if i == n { (0.0, -1.0) } else { (ca, sa) };
+        pts.push(pen.at(x + cv * rr, y + sv * rr));
+        let nca = ca * dc - sa * ds;
+        sa = sa * dc + ca * ds;
+        ca = nca;
+    }
     pen.poly(pts, 1.6, if live { col } else { alpha(col, 0.55) });
     pen.circle(x, y, rad(0.0), 1.0, alpha(col, 0.18));
     // the reader: a tick over the rim, and the value it reads
@@ -837,11 +864,26 @@ pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u
         if c.fields.len() > w.fields.len() + 16 { c.fields.clear(); }
         if c.cogs.len() > w.cogs.len() + 32 { c.cogs.clear(); }
     }
-    for f in &w.fields {
-        if pen.visible_circle(f.x, f.y, f.r, 32.0) {
-            if let Some(c) = cache.as_deref_mut() {
-                draw_field_cached(pen, f, c);
-            } else {
+    if let Some(c) = cache.as_deref_mut() {
+        let mut fields_mesh = Mesh::default();
+        let mut vis_fields = Vec::with_capacity(w.fields.len());
+        for f in &w.fields {
+            if pen.visible_circle(f.x, f.y, f.r, 32.0) {
+                let center = pen.at(f.x, f.y);
+                let entry = c.field_entry(f, pen.s);
+                append_translated(&mut fields_mesh, &entry.mesh, center.x, center.y);
+                vis_fields.push(f);
+            }
+        }
+        if !fields_mesh.indices.is_empty() {
+            pen.p.add(Shape::mesh(fields_mesh));
+        }
+        for f in vis_fields {
+            draw_field_overlay(pen, f);
+        }
+    } else {
+        for f in &w.fields {
+            if pen.visible_circle(f.x, f.y, f.r, 32.0) {
                 draw_field(pen, f);
             }
         }

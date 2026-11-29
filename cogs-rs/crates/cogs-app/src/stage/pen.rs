@@ -127,8 +127,83 @@ impl<'a> Pen<'a> {
     pub fn line(&self, x1: f64, y1: f64, x2: f64, y2: f64, w: f32, c: Color32) {
         self.p.line_segment([self.at(x1, y1), self.at(x2, y2)], Stroke::new(w, c));
     }
+    /// Direct anti-aliased feathered mesh for a straight dashed segment (1 Mesh instead of N separate LineSegment shapes).
     pub fn dashed(&self, x1: f64, y1: f64, x2: f64, y2: f64, w: f32, c: Color32, dash: f32, gap: f32, offset: f32) {
-        self.p.extend(Shape::dashed_line_with_offset(&[self.at(x1, y1), self.at(x2, y2)], Stroke::new(w, c), &[dash], &[gap], offset));
+        let a = self.at(x1, y1);
+        let b = self.at(x2, y2);
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        let period = dash + gap;
+        if len <= 1e-4 || w <= 0.0 || c.a() == 0 || dash <= 0.0 || period <= 1e-4 {
+            return;
+        }
+        let inv = 1.0 / len;
+        let (ux, uy) = (dx * inv, dy * inv);
+        let (nx, ny) = (-uy, ux);
+        let ppp = self.p.ctx().pixels_per_point().max(0.5);
+        let f = 1.0 / ppp;
+        let est = ((len / period) as usize) + 2;
+        let mut m = Mesh::default();
+        let mut pos = -offset.rem_euclid(period);
+        if w > f {
+            let hi = 0.5 * (w - f);
+            let ho = 0.5 * (w + f);
+            m.vertices.reserve(est * 8);
+            m.indices.reserve(est * 18);
+            let (inx, iny) = (nx * hi, ny * hi);
+            let (onx, ony) = (nx * ho, ny * ho);
+            while pos < len {
+                let d0 = pos.max(0.0);
+                let d1 = (pos + dash).min(len);
+                if d1 > d0 + 1e-4 {
+                    let base = m.vertices.len() as u32;
+                    let (p0x, p0y) = (a.x + ux * d0, a.y + uy * d0);
+                    let (p1x, p1y) = (a.x + ux * d1, a.y + uy * d1);
+                    m.colored_vertex(pos2(p0x - onx, p0y - ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p0x - inx, p0y - iny), c);
+                    m.colored_vertex(pos2(p0x + inx, p0y + iny), c);
+                    m.colored_vertex(pos2(p0x + onx, p0y + ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p1x - onx, p1y - ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p1x - inx, p1y - iny), c);
+                    m.colored_vertex(pos2(p1x + inx, p1y + iny), c);
+                    m.colored_vertex(pos2(p1x + onx, p1y + ony), Color32::TRANSPARENT);
+                    for k in 0..3u32 {
+                        m.add_triangle(base + k, base + k + 1, base + k + 4);
+                        m.add_triangle(base + k + 1, base + k + 5, base + k + 4);
+                    }
+                }
+                pos += period;
+            }
+        } else {
+            let cc = c.gamma_multiply((w / f).clamp(0.0, 1.0));
+            let (onx, ony) = (nx * f, ny * f);
+            m.vertices.reserve(est * 6);
+            m.indices.reserve(est * 12);
+            while pos < len {
+                let d0 = pos.max(0.0);
+                let d1 = (pos + dash).min(len);
+                if d1 > d0 + 1e-4 {
+                    let base = m.vertices.len() as u32;
+                    let (p0x, p0y) = (a.x + ux * d0, a.y + uy * d0);
+                    let (p1x, p1y) = (a.x + ux * d1, a.y + uy * d1);
+                    m.colored_vertex(pos2(p0x - onx, p0y - ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p0x, p0y), cc);
+                    m.colored_vertex(pos2(p0x + onx, p0y + ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p1x - onx, p1y - ony), Color32::TRANSPARENT);
+                    m.colored_vertex(pos2(p1x, p1y), cc);
+                    m.colored_vertex(pos2(p1x + onx, p1y + ony), Color32::TRANSPARENT);
+                    m.add_triangle(base, base + 1, base + 3);
+                    m.add_triangle(base + 1, base + 4, base + 3);
+                    m.add_triangle(base + 1, base + 2, base + 4);
+                    m.add_triangle(base + 2, base + 5, base + 4);
+                }
+                pos += period;
+            }
+        }
+        if !m.indices.is_empty() {
+            self.p.add(Shape::mesh(m));
+        }
     }
     pub fn circle(&self, x: f64, y: f64, r: f64, w: f32, c: Color32) {
         self.p.circle_stroke(self.at(x, y), self.len(r.max(0.0)), Stroke::new(w, c));
@@ -140,14 +215,28 @@ impl<'a> Pen<'a> {
         let pts = self.arc_pts(x, y, r, 0.0, TAU);
         self.p.extend(Shape::dashed_line(&pts, Stroke::new(w, c), dash, gap));
     }
-    /// Points along an arc, fine enough on screen.
+    /// Points along an arc, fine enough on screen (uses rotation recurrence: 2 trig calls total).
     pub fn arc_pts(&self, x: f64, y: f64, r: f64, a0: f64, a1: f64) -> Vec<Pos2> {
         let rs = (r * self.s).abs();
         let n = (((a1 - a0).abs() * rs / 3.0).ceil() as usize).clamp(4, 720);
-        (0..=n).map(|i| {
-            let a = a0 + (a1 - a0) * i as f64 / n as f64;
-            self.at(x + a.cos() * r, y + a.sin() * r)
-        }).collect()
+        let mut pts = Vec::with_capacity(n + 1);
+        let da = (a1 - a0) / n as f64;
+        let (dc, ds) = (da.cos(), da.sin());
+        let (mut ca, mut sa) = (a0.cos(), a0.sin());
+        let cx = x * self.s + self.ox;
+        let cy = y * self.s + self.oy;
+        let r_s = r * self.s;
+        for i in 0..=n {
+            if i == n {
+                pts.push(pos2((cx + a1.cos() * r_s) as f32, (cy + a1.sin() * r_s) as f32));
+            } else {
+                pts.push(pos2((cx + ca * r_s) as f32, (cy + sa * r_s) as f32));
+                let nca = ca * dc - sa * ds;
+                sa = sa * dc + ca * ds;
+                ca = nca;
+            }
+        }
+        pts
     }
     pub fn arc(&self, x: f64, y: f64, r: f64, a0: f64, a1: f64, w: f32, c: Color32) {
         self.p.add(Shape::line(self.arc_pts(x, y, r, a0, a1), Stroke::new(w, c)));
