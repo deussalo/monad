@@ -161,10 +161,55 @@ impl Fields {
         }
     }
 }
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn pade76_tanh_x2(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let x2 = f64x2_mul(x, x);
+    let num = f64x2_mul(
+        x,
+        f64x2_add(
+            f64x2_mul(
+                f64x2_add(f64x2_mul(f64x2_add(x2, f64x2_splat(378.0)), x2), f64x2_splat(17_325.0)),
+                x2,
+            ),
+            f64x2_splat(135_135.0),
+        ),
+    );
+    let den = f64x2_add(
+        f64x2_mul(
+            f64x2_add(
+                f64x2_mul(f64x2_add(f64x2_mul(f64x2_splat(28.0), x2), f64x2_splat(3_150.0)), x2),
+                f64x2_splat(62_370.0),
+            ),
+            x2,
+        ),
+        f64x2_splat(135_135.0),
+    );
+    f64x2_div(num, den)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn fast_tanh_x2(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let ax = f64x2_abs(x);
+    if u64x2_all_true(f64x2_le(ax, f64x2_splat(2.5))) {
+        return pade76_tanh_x2(x);
+    }
+    let xc = f64x2_min(f64x2_max(x, f64x2_splat(-10.0)), f64x2_splat(10.0));
+    let t = pade76_tanh_x2(f64x2_mul(f64x2_splat(0.25), xc));
+    let one = f64x2_splat(1.0);
+    let two = f64x2_splat(2.0);
+    let t = f64x2_div(f64x2_mul(two, t), f64x2_add(f64x2_mul(t, t), one));
+    f64x2_div(f64x2_mul(two, t), f64x2_add(f64x2_mul(t, t), one))
+}
+
 /// A tape-ish delay: its length glides, so where the strikes fall bends the echoes' pitch as they move.
 #[allow(clippy::too_many_arguments)]
 fn delay(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, bpm: f64, lv: f64, fs: f64, hc: f64, g_t: f64) {
     let nn = s.dl.len();
+    assert!(nn >= 4 && s.dr.len() == nn && n <= inl.len() && n <= inr.len() && n <= l.len() && n <= r.len());
     let nnf = nn as f64;
     s.d_dirty = true;
     let t0 = match p.sync { Some(b) if b > 0. => 60. / bpm * b, _ => (if p.time != 0. { p.time } else { 0.375 }).max(0.02) };
@@ -172,33 +217,174 @@ fn delay(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mu
     if s.d_t < 0. { s.d_t = t; }
     let fb = (p.fb + 0.25 * k).clamp(0., 0.95); let tone = (p.tone - 0.25 * k).clamp(0., 1.);
     let lc = 1. - crate::fast_exp(-TAU * (0.45 * fs).min(500. * crate::fast_exp2(tone * 5.)) / fs);
-    let (mut w, mut d_t) = (s.dw, s.d_t); let [mut l1, mut l2] = s.dlp; let [mut h1, mut h2] = s.dhp;
+    let (mut w, mut d_t) = (s.dw, s.d_t);
+    let [mut l1, mut l2] = s.dlp;
+    let [mut h1, mut h2] = s.dhp;
     let ping = p.ping;
-    let dl = &mut s.dl; let dr = &mut s.dr;
-    for j in 0..n {
-        d_t = crate::fmadd(t - d_t, g_t, d_t);
-        let mut pos = w as f64 - d_t;
-        if pos < 0. { pos += nnf; }
-        let mut a = pos as usize;
-        let f = pos - a as f64;
-        if a >= nn { a = 0; }
-        let b = if a + 1 == nn { 0 } else { a + 1 };
-        let d0 = dl[a] as f64; let r0 = dr[a] as f64;
-        let yl = crate::fmadd((dl[b] as f64) - d0, f, d0);
-        let yr = crate::fmadd((dr[b] as f64) - r0, f, r0);
-        l1 = crate::fmadd(yl - l1, lc, l1); l2 = crate::fmadd(yr - l2, lc, l2);
-        h1 = crate::fmadd(l1 - h1, hc, h1); h2 = crate::fmadd(l2 - h2, hc, h2);
-        let el = crate::fast_tanh((l1 - h1) * fb); let er = crate::fast_tanh((l2 - h2) * fb);
-        if ping { let m = (inl[j] + inr[j]) as f64 * 0.5; dl[w] = (m + er) as f32; dr[w] = el as f32; }
-        else { dl[w] = (inl[j] as f64 + el) as f32; dr[w] = (inr[j] as f64 + er) as f32; }
-        l[j] += (yl * lv) as f32; r[j] += (yr * lv) as f32;
-        w = if w + 1 == nn { 0 } else { w + 1 };
+    let steady = (t - d_t).abs() < 1e-9;
+    let dl = &mut s.dl;
+    let dr = &mut s.dr;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let v_lc = f64x2_splat(lc);
+        let v_hc = f64x2_splat(hc);
+        let v_fb = f64x2_splat(fb);
+        let v_lv = f64x2_splat(lv);
+        let mut v_lp = f64x2(l1, l2);
+        let mut v_hp = f64x2(h1, h2);
+        if steady {
+            d_t = t;
+            let mut pos = w as f64 - d_t;
+            if pos < 0. { pos += nnf; }
+            let mut a = pos as usize;
+            let f = pos - a as f64;
+            if a >= nn { a = 0; }
+            let mut b = if a + 1 == nn { 0 } else { a + 1 };
+            let v_f = f64x2_splat(f);
+            if ping {
+                for j in 0..n {
+                    let v0 = f64x2(*dl.get_unchecked(a) as f64, *dr.get_unchecked(a) as f64);
+                    let v1 = f64x2(*dl.get_unchecked(b) as f64, *dr.get_unchecked(b) as f64);
+                    let y = f64x2_add(v0, f64x2_mul(f64x2_sub(v1, v0), v_f));
+                    v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                    v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                    let e = fast_tanh_x2(f64x2_mul(f64x2_sub(v_lp, v_hp), v_fb));
+                    let m = (*inl.get_unchecked(j) + *inr.get_unchecked(j)) as f64 * 0.5;
+                    *dl.get_unchecked_mut(w) = (m + f64x2_extract_lane::<1>(e)) as f32;
+                    *dr.get_unchecked_mut(w) = f64x2_extract_lane::<0>(e) as f32;
+                    let yo = f64x2_mul(y, v_lv);
+                    *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(yo) as f32;
+                    *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(yo) as f32;
+                    w = if w + 1 == nn { 0 } else { w + 1 };
+                    a = b;
+                    b = if b + 1 == nn { 0 } else { b + 1 };
+                }
+            } else {
+                for j in 0..n {
+                    let v0 = f64x2(*dl.get_unchecked(a) as f64, *dr.get_unchecked(a) as f64);
+                    let v1 = f64x2(*dl.get_unchecked(b) as f64, *dr.get_unchecked(b) as f64);
+                    let y = f64x2_add(v0, f64x2_mul(f64x2_sub(v1, v0), v_f));
+                    v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                    v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                    let e = fast_tanh_x2(f64x2_mul(f64x2_sub(v_lp, v_hp), v_fb));
+                    *dl.get_unchecked_mut(w) = (*inl.get_unchecked(j) as f64 + f64x2_extract_lane::<0>(e)) as f32;
+                    *dr.get_unchecked_mut(w) = (*inr.get_unchecked(j) as f64 + f64x2_extract_lane::<1>(e)) as f32;
+                    let yo = f64x2_mul(y, v_lv);
+                    *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(yo) as f32;
+                    *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(yo) as f32;
+                    w = if w + 1 == nn { 0 } else { w + 1 };
+                    a = b;
+                    b = if b + 1 == nn { 0 } else { b + 1 };
+                }
+            }
+        } else if ping {
+            for j in 0..n {
+                d_t = crate::fmadd(t - d_t, g_t, d_t);
+                let mut pos = w as f64 - d_t;
+                if pos < 0. { pos += nnf; }
+                let mut a = pos as usize;
+                let f = pos - a as f64;
+                if a >= nn { a = 0; }
+                let b = if a + 1 == nn { 0 } else { a + 1 };
+                let v0 = f64x2(*dl.get_unchecked(a) as f64, *dr.get_unchecked(a) as f64);
+                let v1 = f64x2(*dl.get_unchecked(b) as f64, *dr.get_unchecked(b) as f64);
+                let y = f64x2_add(v0, f64x2_mul(f64x2_sub(v1, v0), f64x2_splat(f)));
+                v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                let e = fast_tanh_x2(f64x2_mul(f64x2_sub(v_lp, v_hp), v_fb));
+                let m = (*inl.get_unchecked(j) + *inr.get_unchecked(j)) as f64 * 0.5;
+                *dl.get_unchecked_mut(w) = (m + f64x2_extract_lane::<1>(e)) as f32;
+                *dr.get_unchecked_mut(w) = f64x2_extract_lane::<0>(e) as f32;
+                let yo = f64x2_mul(y, v_lv);
+                *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(yo) as f32;
+                *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(yo) as f32;
+                w = if w + 1 == nn { 0 } else { w + 1 };
+            }
+        } else {
+            for j in 0..n {
+                d_t = crate::fmadd(t - d_t, g_t, d_t);
+                let mut pos = w as f64 - d_t;
+                if pos < 0. { pos += nnf; }
+                let mut a = pos as usize;
+                let f = pos - a as f64;
+                if a >= nn { a = 0; }
+                let b = if a + 1 == nn { 0 } else { a + 1 };
+                let v0 = f64x2(*dl.get_unchecked(a) as f64, *dr.get_unchecked(a) as f64);
+                let v1 = f64x2(*dl.get_unchecked(b) as f64, *dr.get_unchecked(b) as f64);
+                let y = f64x2_add(v0, f64x2_mul(f64x2_sub(v1, v0), f64x2_splat(f)));
+                v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                let e = fast_tanh_x2(f64x2_mul(f64x2_sub(v_lp, v_hp), v_fb));
+                *dl.get_unchecked_mut(w) = (*inl.get_unchecked(j) as f64 + f64x2_extract_lane::<0>(e)) as f32;
+                *dr.get_unchecked_mut(w) = (*inr.get_unchecked(j) as f64 + f64x2_extract_lane::<1>(e)) as f32;
+                let yo = f64x2_mul(y, v_lv);
+                *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(yo) as f32;
+                *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(yo) as f32;
+                w = if w + 1 == nn { 0 } else { w + 1 };
+            }
+        }
+        l1 = f64x2_extract_lane::<0>(v_lp);
+        l2 = f64x2_extract_lane::<1>(v_lp);
+        h1 = f64x2_extract_lane::<0>(v_hp);
+        h2 = f64x2_extract_lane::<1>(v_hp);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    unsafe {
+        if steady {
+            d_t = t;
+            let mut pos = w as f64 - d_t;
+            if pos < 0. { pos += nnf; }
+            let mut a = pos as usize;
+            let f = pos - a as f64;
+            if a >= nn { a = 0; }
+            let mut b = if a + 1 == nn { 0 } else { a + 1 };
+            for j in 0..n {
+                let d0 = *dl.get_unchecked(a) as f64;
+                let r0 = *dr.get_unchecked(a) as f64;
+                let yl = crate::fmadd((*dl.get_unchecked(b) as f64) - d0, f, d0);
+                let yr = crate::fmadd((*dr.get_unchecked(b) as f64) - r0, f, r0);
+                l1 = crate::fmadd(yl - l1, lc, l1); l2 = crate::fmadd(yr - l2, lc, l2);
+                h1 = crate::fmadd(l1 - h1, hc, h1); h2 = crate::fmadd(l2 - h2, hc, h2);
+                let el = crate::fast_tanh((l1 - h1) * fb); let er = crate::fast_tanh((l2 - h2) * fb);
+                if ping { let m = (*inl.get_unchecked(j) + *inr.get_unchecked(j)) as f64 * 0.5; *dl.get_unchecked_mut(w) = (m + er) as f32; *dr.get_unchecked_mut(w) = el as f32; }
+                else { *dl.get_unchecked_mut(w) = (*inl.get_unchecked(j) as f64 + el) as f32; *dr.get_unchecked_mut(w) = (*inr.get_unchecked(j) as f64 + er) as f32; }
+                *l.get_unchecked_mut(j) += (yl * lv) as f32; *r.get_unchecked_mut(j) += (yr * lv) as f32;
+                w = if w + 1 == nn { 0 } else { w + 1 };
+                a = b;
+                b = if b + 1 == nn { 0 } else { b + 1 };
+            }
+        } else {
+            for j in 0..n {
+                d_t = crate::fmadd(t - d_t, g_t, d_t);
+                let mut pos = w as f64 - d_t;
+                if pos < 0. { pos += nnf; }
+                let mut a = pos as usize;
+                let f = pos - a as f64;
+                if a >= nn { a = 0; }
+                let b = if a + 1 == nn { 0 } else { a + 1 };
+                let d0 = *dl.get_unchecked(a) as f64;
+                let r0 = *dr.get_unchecked(a) as f64;
+                let yl = crate::fmadd((*dl.get_unchecked(b) as f64) - d0, f, d0);
+                let yr = crate::fmadd((*dr.get_unchecked(b) as f64) - r0, f, r0);
+                l1 = crate::fmadd(yl - l1, lc, l1); l2 = crate::fmadd(yr - l2, lc, l2);
+                h1 = crate::fmadd(l1 - h1, hc, h1); h2 = crate::fmadd(l2 - h2, hc, h2);
+                let el = crate::fast_tanh((l1 - h1) * fb); let er = crate::fast_tanh((l2 - h2) * fb);
+                if ping { let m = (*inl.get_unchecked(j) + *inr.get_unchecked(j)) as f64 * 0.5; *dl.get_unchecked_mut(w) = (m + er) as f32; *dr.get_unchecked_mut(w) = el as f32; }
+                else { *dl.get_unchecked_mut(w) = (*inl.get_unchecked(j) as f64 + el) as f32; *dr.get_unchecked_mut(w) = (*inr.get_unchecked(j) as f64 + er) as f32; }
+                *l.get_unchecked_mut(j) += (yl * lv) as f32; *r.get_unchecked_mut(j) += (yr * lv) as f32;
+                w = if w + 1 == nn { 0 } else { w + 1 };
+            }
+        }
     }
     s.dw = w; s.d_t = d_t; s.dlp = [l1, l2]; s.dhp = [h1, h2];
 }
 /// Drive, shaped by its kind, then a tone low-pass and a DC block; nearer the centre drives harder and darker.
 #[allow(clippy::too_many_arguments)]
 fn dist(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut [f32], r: &mut [f32], n: usize, lv: f64, fs: f64, hc: f64) {
+    assert!(n <= inl.len() && n <= inr.len() && n <= l.len() && n <= r.len());
     let kind = p.kind; let dr = (p.drive + 0.35 * k).clamp(0., 1.); let g = 1. + dr * dr * 40.;
     let inv = if kind == 2 { 1. / (g.sqrt() * g).sqrt() } else { 1. / g.sqrt() };
     let tone = (p.tone - 0.2 * k).clamp(0., 1.);
@@ -206,12 +392,39 @@ fn dist(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut
     let [mut z0, mut z1, mut z2, mut z3] = s.dz;
     match kind {
         0 => {
-            for j in 0..n {
-                let yl = (crate::fast_tanh(inl[j] as f64 * g + 0.18) - 0.178) * inv;
-                let yr = (crate::fast_tanh(inr[j] as f64 * g + 0.18) - 0.178) * inv;
-                z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
-                z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
-                l[j] += ((z0 - z2) * lv) as f32; r[j] += ((z1 - z3) * lv) as f32;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::*;
+                let v_g = f64x2_splat(g);
+                let v_bias = f64x2_splat(0.18);
+                let v_dc = f64x2_splat(0.178);
+                let v_inv = f64x2_splat(inv);
+                let v_lc = f64x2_splat(lc);
+                let v_hc = f64x2_splat(hc);
+                let v_lv = f64x2_splat(lv);
+                let mut v_lp = f64x2(z0, z1);
+                let mut v_hp = f64x2(z2, z3);
+                for j in 0..n {
+                    let x = f64x2(*inl.get_unchecked(j) as f64, *inr.get_unchecked(j) as f64);
+                    let y = f64x2_mul(f64x2_sub(fast_tanh_x2(f64x2_add(f64x2_mul(x, v_g), v_bias)), v_dc), v_inv);
+                    v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                    v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                    let o = f64x2_mul(f64x2_sub(v_lp, v_hp), v_lv);
+                    *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(o) as f32;
+                    *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(o) as f32;
+                }
+                z0 = f64x2_extract_lane::<0>(v_lp); z1 = f64x2_extract_lane::<1>(v_lp);
+                z2 = f64x2_extract_lane::<0>(v_hp); z3 = f64x2_extract_lane::<1>(v_hp);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            unsafe {
+                for j in 0..n {
+                    let yl = (crate::fast_tanh(*inl.get_unchecked(j) as f64 * g + 0.18) - 0.178) * inv;
+                    let yr = (crate::fast_tanh(*inr.get_unchecked(j) as f64 * g + 0.18) - 0.178) * inv;
+                    z0 = crate::fmadd(yl - z0, lc, z0); z2 = crate::fmadd(z0 - z2, hc, z2);
+                    z1 = crate::fmadd(yr - z1, lc, z1); z3 = crate::fmadd(z1 - z3, hc, z3);
+                    *l.get_unchecked_mut(j) += ((z0 - z2) * lv) as f32; *r.get_unchecked_mut(j) += ((z1 - z3) * lv) as f32;
+                }
             }
             s.crush_n += n as u64;
         }
@@ -228,6 +441,31 @@ fn dist(s: &mut Slot, p: &FieldParams, k: f64, inl: &[f32], inr: &[f32], l: &mut
         }
         2 => {
             let g15 = g * 1.5;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::*;
+                let v_g = f64x2_splat(g15);
+                let v_lo = f64x2_splat(-1.0);
+                let v_hi = f64x2_splat(1.0);
+                let v_inv = f64x2_splat(inv);
+                let v_lc = f64x2_splat(lc);
+                let v_hc = f64x2_splat(hc);
+                let v_lv = f64x2_splat(lv);
+                let mut v_lp = f64x2(z0, z1);
+                let mut v_hp = f64x2(z2, z3);
+                for j in 0..n {
+                    let x = f64x2(*inl.get_unchecked(j) as f64, *inr.get_unchecked(j) as f64);
+                    let y = f64x2_mul(f64x2_min(f64x2_max(f64x2_mul(x, v_g), v_lo), v_hi), v_inv);
+                    v_lp = f64x2_add(v_lp, f64x2_mul(f64x2_sub(y, v_lp), v_lc));
+                    v_hp = f64x2_add(v_hp, f64x2_mul(f64x2_sub(v_lp, v_hp), v_hc));
+                    let o = f64x2_mul(f64x2_sub(v_lp, v_hp), v_lv);
+                    *l.get_unchecked_mut(j) += f64x2_extract_lane::<0>(o) as f32;
+                    *r.get_unchecked_mut(j) += f64x2_extract_lane::<1>(o) as f32;
+                }
+                z0 = f64x2_extract_lane::<0>(v_lp); z1 = f64x2_extract_lane::<1>(v_lp);
+                z2 = f64x2_extract_lane::<0>(v_hp); z3 = f64x2_extract_lane::<1>(v_hp);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             for j in 0..n {
                 let yl = (inl[j] as f64 * g15).clamp(-1., 1.) * inv;
                 let yr = (inr[j] as f64 * g15).clamp(-1., 1.) * inv;
