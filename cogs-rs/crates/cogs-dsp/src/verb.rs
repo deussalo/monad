@@ -37,6 +37,13 @@ unsafe fn mem_lerp(mem: &[f32], oo: usize, kk: usize, pos: f64) -> f64 {
     let b = *mem.get_unchecked(oo + ((i + 1) & kk)) as f64;
     fmadd(b - a, fr, a)
 }
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), allow(dead_code))]
+#[inline(always)]
+unsafe fn mem_lerp_const(mem: &[f32], oo: usize, kk: usize, idx: usize, fr: f64) -> f64 {
+    let a = *mem.get_unchecked(oo + (idx & kk)) as f64;
+    let b = *mem.get_unchecked(oo + ((idx + 1) & kk)) as f64;
+    fmadd(b - a, fr, a)
+}
 use std::f64::consts::{PI, SQRT_2};
 
 pub const VERB_MODES: [&str; 20] = ["concert hall", "bright hall", "plate", "room", "chamber", "random space", "chorus space", "ambience", "sanctuary",
@@ -393,6 +400,46 @@ impl Verb {
         assert!(p_l + p_m < self.mem.len() && p_r + p_m < self.mem.len());
         let mem = &mut self.mem;
         if decim == 1 {
+            let pre_i = if pre < 1. { 0 } else { pre.ceil() as usize };
+            let pre_fr = if pre < 1. { 0. } else { pre_i as f64 - pre };
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            unsafe {
+                use core::arch::wasm32::*;
+                let a_lc_v = f64x2_splat(a_lc);
+                let a_hc_v = f64x2_splat(a_hc);
+                let fr_v = f64x2_splat(pre_fr);
+                let mut lc_v = f64x2(lc_l, lc_r);
+                let mut h1_v = f64x2(h1_l, h1_r);
+                let mut h2_v = f64x2(h2_l, h2_r);
+                let has_pre = pre >= 1.;
+                for s in 0..n {
+                    let wi = (pw as usize) & p_m;
+                    let (il, ir) = (*in_l.get_unchecked(s), *in_r.get_unchecked(s));
+                    *mem.get_unchecked_mut(p_l + wi) = il;
+                    *mem.get_unchecked_mut(p_r + wi) = ir;
+                    let x_v = if !has_pre {
+                        f64x2(il as f64, ir as f64)
+                    } else {
+                        let base = (pw as usize).wrapping_sub(pre_i);
+                        let i0 = base & p_m;
+                        let i1 = base.wrapping_add(1) & p_m;
+                        let v0 = f64x2(*mem.get_unchecked(p_l + i0) as f64, *mem.get_unchecked(p_r + i0) as f64);
+                        let v1 = f64x2(*mem.get_unchecked(p_l + i1) as f64, *mem.get_unchecked(p_r + i1) as f64);
+                        f64x2_add(v0, f64x2_mul(f64x2_sub(v1, v0), fr_v))
+                    };
+                    pw = (pw + 1) & 0x3fffffff; g += ig_s;
+                    lc_v = f64x2_add(lc_v, f64x2_mul(a_lc_v, f64x2_sub(x_v, lc_v)));
+                    let x_v = f64x2_mul(f64x2_sub(x_v, lc_v), f64x2_splat(g));
+                    h1_v = f64x2_add(h1_v, f64x2_mul(a_hc_v, f64x2_sub(x_v, h1_v)));
+                    h2_v = f64x2_add(h2_v, f64x2_mul(a_hc_v, f64x2_sub(h1_v, h2_v)));
+                    *self.tin_l.get_unchecked_mut(s) = f64x2_extract_lane::<0>(h2_v);
+                    *self.tin_r.get_unchecked_mut(s) = f64x2_extract_lane::<1>(h2_v);
+                }
+                lc_l = f64x2_extract_lane::<0>(lc_v); lc_r = f64x2_extract_lane::<1>(lc_v);
+                h1_l = f64x2_extract_lane::<0>(h1_v); h1_r = f64x2_extract_lane::<1>(h1_v);
+                h2_l = f64x2_extract_lane::<0>(h2_v); h2_r = f64x2_extract_lane::<1>(h2_v);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             if pre < 1. {
                 for s in 0..n {
                     let wi = (pw as usize) & p_m;
@@ -411,13 +458,13 @@ impl Verb {
                     let wi = (pw as usize) & p_m;
                     let (il, ir) = (in_l[s], in_r[s]);
                     unsafe { *mem.get_unchecked_mut(p_l + wi) = il; *mem.get_unchecked_mut(p_r + wi) = ir; }
-                    let pos = pw as f64 - pre; let i = pos.floor() as i64; let fr = pos - i as f64;
-                    let (i0, i1) = ((i as usize) & p_m, ((i + 1) as usize) & p_m);
+                    let base = (pw as usize).wrapping_sub(pre_i);
+                    let (i0, i1) = (base & p_m, base.wrapping_add(1) & p_m);
                     let (l0, l1, r0, r1) = unsafe { (
                         *mem.get_unchecked(p_l + i0) as f64, *mem.get_unchecked(p_l + i1) as f64,
                         *mem.get_unchecked(p_r + i0) as f64, *mem.get_unchecked(p_r + i1) as f64,
                     ) };
-                    let (mut xl, mut xr) = (fmadd(l1 - l0, fr, l0), fmadd(r1 - r0, fr, r0));
+                    let (mut xl, mut xr) = (fmadd(l1 - l0, pre_fr, l0), fmadd(r1 - r0, pre_fr, r0));
                     pw = (pw + 1) & 0x3fffffff; g += ig_s;
                     lc_l = fmadd(a_lc, xl - lc_l, lc_l); lc_r = fmadd(a_lc, xr - lc_r, lc_r);
                     xl = (xl - lc_l) * g; xr = (xr - lc_r) * g;
@@ -568,12 +615,234 @@ impl Verb {
         let period = self.fs_t / (self.rate * if chaotic { 3. } else { 2. });
         let (g1, g2, a_lo, a_hi, sat, shim) = (-self.g_l1, self.g_l2, self.a_lo, self.a_hi, self.sat, self.shim);
         let (blend, att, g_sw) = (self.blend, self.att, self.g_sw);
+        // Precompute integer+fractional parts for all block-constant fractional delays (zero per-sample floor/cast).
+        let sw_i: [usize; 4] = std::array::from_fn(|j| sw_d[j].ceil() as usize);
+        let sw_f: [f64; 4] = std::array::from_fn(|j| sw_i[j] as f64 - sw_d[j]);
+        let a2_i: [usize; 6] = std::array::from_fn(|i| a2_len[i].ceil() as usize);
+        let a2_f: [f64; 6] = std::array::from_fn(|i| a2_i[i] as f64 - a2_len[i]);
+        let d_i: [usize; 6] = std::array::from_fn(|i| d_len[i].ceil() as usize);
+        let d_f: [f64; 6] = std::array::from_fn(|i| d_i[i] as f64 - d_len[i]);
+        let const_d = dd_kd == 0.;
         let mut w = self.w as usize; let mut dn = self.dn;
         let mut rng = self.rng.clone();
         let mut mc = self.mc; let mut ms = self.ms;
         let mut cnt = self.cnt; let mut chaos = self.chaos; let mut tg = self.tg;
         let mut r1 = self.r1; let mut r2 = self.r2; let mut m_a = self.m_a;
         let mut lo = self.lo; let mut hp = self.hp; let mut o = self.o;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            let blend_v = f64x2_splat(blend);
+            let att_v = f64x2_splat(att);
+            let g_sw_v = f64x2_splat(g_sw);
+            let neg_g_sw_v = f64x2_splat(-g_sw);
+            let e_g_v = f64x2_splat(e_g);
+            let l_g_v = f64x2_splat(l_g);
+            let ra_v = f64x2_splat(ra);
+            let a_lo_v = f64x2_splat(a_lo);
+            let a_hi_v = f64x2_splat(a_hi);
+            let d_a_v = f64x2_splat(d_a);
+            let k_s_v = f64x2_splat(k_s);
+            let k_r_v = f64x2_splat(k_r);
+            let one_v = f64x2_splat(1.0);
+            let sat_v = f64x2_splat(sat);
+            let g1_v = f64x2_splat(g1);
+            let neg_g1_v = f64x2_splat(-g1);
+            let g2_v = f64x2_splat(g2);
+            let neg_g2_v = f64x2_splat(-g2);
+            let pairs = k >> 1;
+            let sw_f_v = [f64x2(sw_f[0], sw_f[2]), f64x2(sw_f[1], sw_f[3])];
+            for t in 0..m {
+                unsafe {
+                    let x_raw = f64x2(*self.tin_l.get_unchecked(t), *self.tin_r.get_unchecked(t));
+                    let mem = &mut self.mem;
+                    // early diffusion: 6 stereo allpasses in f64x2
+                    let mut y_v = x_raw;
+                    for j in 0..6 {
+                        let g_v = f64x2_splat(*g_in.get_unchecked(j));
+                        let (kl, ol) = (*i_m.get_unchecked(j), *i_o.get_unchecked(j));
+                        let (kr, or) = (*i_m.get_unchecked(j + 6), *i_o.get_unchecked(j + 6));
+                        let d_v = f64x2(
+                            mem_rd(mem, ol, kl, w.wrapping_sub(*ind_d.get_unchecked(j))),
+                            mem_rd(mem, or, kr, w.wrapping_sub(*ind_d.get_unchecked(j + 6))),
+                        );
+                        let v_v = f64x2_sub(y_v, f64x2_mul(g_v, d_v));
+                        mem_wr(mem, ol, kl, w, f64x2_extract_lane::<0>(v_v));
+                        mem_wr(mem, or, kr, w, f64x2_extract_lane::<1>(v_v));
+                        y_v = f64x2_add(d_v, f64x2_mul(g_v, v_v));
+                    }
+                    let x_v = f64x2_add(x_raw, f64x2_mul(f64x2_sub(y_v, x_raw), blend_v));
+                    let xl = f64x2_extract_lane::<0>(x_v);
+                    let xr = f64x2_extract_lane::<1>(x_v);
+                    mem_wr(mem, e_ol, e_mk, w, xl);
+                    mem_wr(mem, e_or, e_mk, w, xr);
+                    // early reflections: paired L/R in f64x2
+                    let mut er_v = f64x2_splat(0.0);
+                    let e_ga = &self.e_ga;
+                    for j in 0..n_e2 {
+                        let j2 = j + n_e2;
+                        let s_v = f64x2(
+                            mem_rd(mem, *e_o_u.get_unchecked(j), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j))),
+                            mem_rd(mem, *e_o_u.get_unchecked(j2), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j2))),
+                        );
+                        let g_v = f64x2(*e_ga.get_unchecked(j), *e_ga.get_unchecked(j2));
+                        er_v = f64x2_add(er_v, f64x2_mul(s_v, g_v));
+                    }
+                    if k == 0 {
+                        let out_v = f64x2_mul(er_v, e_g_v);
+                        *self.tout_l.get_unchecked_mut(t) = f64x2_extract_lane::<0>(out_v);
+                        *self.tout_r.get_unchecked_mut(t) = f64x2_extract_lane::<1>(out_v);
+                        w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
+                        continue;
+                    }
+                    let wf = w as f64;
+                    // swell: 2 stereo allpasses in f64x2 with precomputed constant delays
+                    let mut sw_v = x_v;
+                    for j in 0..2 {
+                        let (ol, ml, dl) = (*s_o.get_unchecked(j), *s_m.get_unchecked(j), w.wrapping_sub(*sw_i.get_unchecked(j)));
+                        let (or, mr, dr) = (*s_o.get_unchecked(j + 2), *s_m.get_unchecked(j + 2), w.wrapping_sub(*sw_i.get_unchecked(j + 2)));
+                        let a_v = f64x2(*mem.get_unchecked(ol + (dl & ml)) as f64, *mem.get_unchecked(or + (dr & mr)) as f64);
+                        let b_v = f64x2(*mem.get_unchecked(ol + (dl.wrapping_add(1) & ml)) as f64, *mem.get_unchecked(or + (dr.wrapping_add(1) & mr)) as f64);
+                        let d_v = f64x2_add(a_v, f64x2_mul(f64x2_sub(b_v, a_v), *sw_f_v.get_unchecked(j)));
+                        let v_v = f64x2_add(sw_v, f64x2_mul(neg_g_sw_v, d_v));
+                        mem_wr(mem, ol, ml, w, f64x2_extract_lane::<0>(v_v));
+                        mem_wr(mem, or, mr, w, f64x2_extract_lane::<1>(v_v));
+                        sw_v = f64x2_add(d_v, f64x2_mul(g_sw_v, v_v));
+                    }
+                    sw_v = f64x2_add(x_v, f64x2_mul(f64x2_sub(sw_v, x_v), att_v));
+                    if shim > 0. { sw_v = f64x2_add(sw_v, f64x2_splat(self.sh_out * shim)); }
+                    let sl = f64x2_extract_lane::<0>(sw_v);
+                    let sr = f64x2_extract_lane::<1>(sw_v);
+                    // ring pass 1: 2 stages at a time in f64x2 (k is always 4 or 6)
+                    for p in 0..pairs {
+                        let i0 = p * 2;
+                        let i1 = i0 + 1;
+                        // exact RNG update order (i0 then i1)
+                        for ii in [i0, i1] {
+                            let c = *cnt.get_unchecked(ii) - 1.;
+                            if c <= 0. {
+                                *cnt.get_unchecked_mut(ii) = period * fmadd(0.5, rng.next(), 0.75);
+                                if chaotic {
+                                    let mut x = *chaos.get_unchecked(ii); x = 3.97 * x * (1. - x); if x <= 0. || x >= 1. { x = 0.37; }
+                                    *chaos.get_unchecked_mut(ii) = x; *tg.get_unchecked_mut(ii) = fmadd(2., x, -1.);
+                                } else { *tg.get_unchecked_mut(ii) = fmadd(2., rng.next(), -1.); }
+                            } else {
+                                *cnt.get_unchecked_mut(ii) = c;
+                            }
+                        }
+                        let mc_v = v128_load(mc.as_ptr().add(i0) as *const v128);
+                        let ms_v = v128_load(ms.as_ptr().add(i0) as *const v128);
+                        let rc_v = v128_load(rc.as_ptr().add(i0) as *const v128);
+                        let rs_v = v128_load(rs.as_ptr().add(i0) as *const v128);
+                        let nmc = f64x2_sub(f64x2_mul(mc_v, rc_v), f64x2_mul(ms_v, rs_v));
+                        let nms = f64x2_add(f64x2_mul(ms_v, rc_v), f64x2_mul(mc_v, rs_v));
+                        v128_store(mc.as_mut_ptr().add(i0) as *mut v128, nmc);
+                        v128_store(ms.as_mut_ptr().add(i0) as *mut v128, nms);
+                        let tg_v = v128_load(tg.as_ptr().add(i0) as *const v128);
+                        let r1_old = v128_load(r1.as_ptr().add(i0) as *const v128);
+                        let r2_old = v128_load(r2.as_ptr().add(i0) as *const v128);
+                        let q1 = f64x2_add(r1_old, f64x2_mul(ra_v, f64x2_sub(tg_v, r1_old)));
+                        let q2 = f64x2_add(r2_old, f64x2_mul(ra_v, f64x2_sub(q1, r2_old)));
+                        v128_store(r1.as_mut_ptr().add(i0) as *mut v128, q1);
+                        v128_store(r2.as_mut_ptr().add(i0) as *mut v128, q2);
+                        let ma_v = f64x2_mul(d_a_v, f64x2_add(f64x2_mul(k_s_v, nms), f64x2_add(f64x2_mul(k_r_v, q2), one_v)));
+                        v128_store(m_a.as_mut_ptr().add(i0) as *mut v128, ma_v);
+                        let r_v = if const_d {
+                            let (o0, m0, k0) = (*d_o.get_unchecked(i0), *d_m.get_unchecked(i0), w.wrapping_sub(*d_i.get_unchecked(i0)));
+                            let (o1, m1, k1) = (*d_o.get_unchecked(i1), *d_m.get_unchecked(i1), w.wrapping_sub(*d_i.get_unchecked(i1)));
+                            let a_v = f64x2(*mem.get_unchecked(o0 + (k0 & m0)) as f64, *mem.get_unchecked(o1 + (k1 & m1)) as f64);
+                            let b_v = f64x2(*mem.get_unchecked(o0 + (k0.wrapping_add(1) & m0)) as f64, *mem.get_unchecked(o1 + (k1.wrapping_add(1) & m1)) as f64);
+                            let df_v = v128_load(d_f.as_ptr().add(i0) as *const v128);
+                            f64x2_add(a_v, f64x2_mul(f64x2_sub(b_v, a_v), df_v))
+                        } else {
+                            let p0 = wf - *d_len.get_unchecked(i0) - dd_kd * (1. + f64x2_extract_lane::<0>(q2));
+                            let p1 = wf - *d_len.get_unchecked(i1) - dd_kd * (1. + f64x2_extract_lane::<1>(q2));
+                            f64x2(
+                                mem_lerp(mem, *d_o.get_unchecked(i0), *d_m.get_unchecked(i0), p0),
+                                mem_lerp(mem, *d_o.get_unchecked(i1), *d_m.get_unchecked(i1), p1),
+                            )
+                        };
+                        let lo_old = v128_load(lo.as_ptr().add(i0) as *const v128);
+                        let hp_old = v128_load(hp.as_ptr().add(i0) as *const v128);
+                        let l_v = f64x2_add(lo_old, f64x2_mul(a_lo_v, f64x2_sub(r_v, lo_old)));
+                        let h_v = f64x2_add(hp_old, f64x2_mul(a_hi_v, f64x2_sub(r_v, hp_old)));
+                        v128_store(lo.as_mut_ptr().add(i0) as *mut v128, l_v);
+                        v128_store(hp.as_mut_ptr().add(i0) as *mut v128, h_v);
+                        let gl_v = v128_load(gl.as_ptr().add(i0) as *const v128);
+                        let gm_v = v128_load(gm.as_ptr().add(i0) as *const v128);
+                        let gh_v = v128_load(gh.as_ptr().add(i0) as *const v128);
+                        let mut y_v = f64x2_add(
+                            f64x2_mul(gl_v, l_v),
+                            f64x2_add(f64x2_mul(gm_v, f64x2_sub(h_v, l_v)), f64x2_mul(gh_v, f64x2_sub(r_v, h_v))),
+                        );
+                        if sat > 0. {
+                            y_v = f64x2_div(y_v, f64x2_add(one_v, f64x2_mul(sat_v, f64x2_abs(y_v))));
+                        }
+                        v128_store(o.as_mut_ptr().add(i0) as *mut v128, y_v);
+                    }
+                    // ring pass 2: 2 stages at a time in f64x2
+                    let dn_v = f64x2_splat(dn);
+                    for p in 0..pairs {
+                        let i0 = p * 2;
+                        let i1 = i0 + 1;
+                        let in0 = *o.get_unchecked(if i0 == 0 { k - 1 } else { i0 - 1 }) + if i0 == 0 { sl } else if i0 == hk { sr } else { 0. };
+                        let in1 = *o.get_unchecked(i0) + if i1 == hk { sr } else { 0. };
+                        let mut x_v = f64x2(in0, in1);
+                        let (m0, o0) = (*a1_m.get_unchecked(i0), *a1_o.get_unchecked(i0));
+                        let (m1, o1) = (*a1_m.get_unchecked(i1), *a1_o.get_unchecked(i1));
+                        let d_v = f64x2(
+                            mem_lerp(mem, o0, m0, wf - *a1_len.get_unchecked(i0) - *m_a.get_unchecked(i0)),
+                            mem_lerp(mem, o1, m1, wf - *a1_len.get_unchecked(i1) - *m_a.get_unchecked(i1)),
+                        );
+                        let v_v = f64x2_add(x_v, f64x2_mul(neg_g1_v, d_v));
+                        mem_wr(mem, o0, m0, w, f64x2_extract_lane::<0>(v_v));
+                        mem_wr(mem, o1, m1, w, f64x2_extract_lane::<1>(v_v));
+                        x_v = f64x2_add(d_v, f64x2_mul(g1_v, v_v));
+
+                        let (m0, o0, k0) = (*a2_m.get_unchecked(i0), *a2_o.get_unchecked(i0), w.wrapping_sub(*a2_i.get_unchecked(i0)));
+                        let (m1, o1, k1) = (*a2_m.get_unchecked(i1), *a2_o.get_unchecked(i1), w.wrapping_sub(*a2_i.get_unchecked(i1)));
+                        let a_v = f64x2(*mem.get_unchecked(o0 + (k0 & m0)) as f64, *mem.get_unchecked(o1 + (k1 & m1)) as f64);
+                        let b_v = f64x2(*mem.get_unchecked(o0 + (k0.wrapping_add(1) & m0)) as f64, *mem.get_unchecked(o1 + (k1.wrapping_add(1) & m1)) as f64);
+                        let a2f_v = v128_load(a2_f.as_ptr().add(i0) as *const v128);
+                        let d_v = f64x2_add(a_v, f64x2_mul(f64x2_sub(b_v, a_v), a2f_v));
+                        let v_v = f64x2_add(x_v, f64x2_mul(neg_g2_v, d_v));
+                        mem_wr(mem, o0, m0, w, f64x2_extract_lane::<0>(v_v));
+                        mem_wr(mem, o1, m1, w, f64x2_extract_lane::<1>(v_v));
+                        x_v = f64x2_add(f64x2_add(d_v, f64x2_mul(g2_v, v_v)), dn_v);
+                        mem_wr(mem, *d_o.get_unchecked(i0), *d_m.get_unchecked(i0), w, f64x2_extract_lane::<0>(x_v));
+                        mem_wr(mem, *d_o.get_unchecked(i1), *d_m.get_unchecked(i1), w, f64x2_extract_lane::<1>(x_v));
+                    }
+                    for i in 1..k {
+                        if i != hk {
+                            let idx = *d_o.get_unchecked(i) + (w.wrapping_add(*inj_k.get_unchecked(i)) & *d_m.get_unchecked(i));
+                            *mem.get_unchecked_mut(idx) += fmadd(sl, *inj_l.get_unchecked(i), sr * *inj_r.get_unchecked(i)) as f32;
+                        }
+                    }
+                    dn = -dn;
+                    // late taps: paired L/R in f64x2
+                    let mut lr_v = f64x2_splat(0.0);
+                    let t_ga = &self.t_ga;
+                    for j in 0..n_t2 {
+                        let j2 = j + n_t2;
+                        let s_v = f64x2(
+                            mem_rd(mem, *t_o_u.get_unchecked(j), *t_m_u.get_unchecked(j), w.wrapping_sub(*t_d_u.get_unchecked(j))),
+                            mem_rd(mem, *t_o_u.get_unchecked(j2), *t_m_u.get_unchecked(j2), w.wrapping_sub(*t_d_u.get_unchecked(j2))),
+                        );
+                        let g_v = f64x2(*t_ga.get_unchecked(j), *t_ga.get_unchecked(j2));
+                        lr_v = f64x2_add(lr_v, f64x2_mul(s_v, g_v));
+                    }
+                    lr_v = f64x2_mul(lr_v, l_g_v);
+                    if shim > 0. {
+                        self.shift((f64x2_extract_lane::<0>(lr_v) + f64x2_extract_lane::<1>(lr_v)) * 0.5);
+                    }
+                    let out_v = f64x2_add(f64x2_mul(er_v, e_g_v), lr_v);
+                    *self.tout_l.get_unchecked_mut(t) = f64x2_extract_lane::<0>(out_v);
+                    *self.tout_r.get_unchecked_mut(t) = f64x2_extract_lane::<1>(out_v);
+                }
+                w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for t in 0..m {
             let (mut xl, mut xr) = (self.tin_l[t], self.tin_r[t]);
             let mem = &mut self.mem;
@@ -596,8 +865,9 @@ impl Verb {
                 xl = fmadd(yl - xl, blend, xl); xr = fmadd(yr - xr, blend, xr);
                 mem_wr(mem, e_ol, e_mk, w, xl); mem_wr(mem, e_or, e_mk, w, xr);
                 let (mut el, mut er) = (0., 0.);
-                for j in 0..n_e2 { el = fmadd(mem_rd(mem, e_o_u[j], e_mk, w.wrapping_sub(e_d_u[j])), self.e_ga[j], el); }
-                for j in n_e2..n_e { er = fmadd(mem_rd(mem, e_o_u[j], e_mk, w.wrapping_sub(e_d_u[j])), self.e_ga[j], er); }
+                let e_ga = &self.e_ga;
+                for j in 0..n_e2 { el = fmadd(mem_rd(mem, *e_o_u.get_unchecked(j), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j))), *e_ga.get_unchecked(j), el); }
+                for j in n_e2..n_e { er = fmadd(mem_rd(mem, *e_o_u.get_unchecked(j), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j))), *e_ga.get_unchecked(j), er); }
                 if k == 0 {
                     self.tout_l[t] = el * e_g; self.tout_r[t] = er * e_g;
                     w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
@@ -607,9 +877,9 @@ impl Verb {
                 // the swell: two long allpasses a side, blended in by the attack
                 let (mut sl, mut sr) = (xl, xr);
                 for j in 0..2 {
-                    let d = mem_lerp(mem, s_o[j], s_m[j], wf - sw_d[j]);
+                    let d = mem_lerp_const(mem, s_o[j], s_m[j], w.wrapping_sub(sw_i[j]), sw_f[j]);
                     let v = fmadd(-g_sw, d, sl); mem_wr(mem, s_o[j], s_m[j], w, v); sl = fmadd(g_sw, v, d);
-                    let d = mem_lerp(mem, s_o[j + 2], s_m[j + 2], wf - sw_d[j + 2]);
+                    let d = mem_lerp_const(mem, s_o[j + 2], s_m[j + 2], w.wrapping_sub(sw_i[j + 2]), sw_f[j + 2]);
                     let v = fmadd(-g_sw, d, sr); mem_wr(mem, s_o[j + 2], s_m[j + 2], w, v); sr = fmadd(g_sw, v, d);
                 }
                 sl = fmadd(sl - xl, att, xl); sr = fmadd(sr - xr, att, xr);
@@ -631,8 +901,12 @@ impl Verb {
                     let q2 = fmadd(ra, q1 - r2[i], r2[i]);
                     r1[i] = q1; r2[i] = q2;
                     m_a[i] = d_a * fmadd(k_s, ms[i], fmadd(k_r, q2, 1.));
-                    let pos = wf - d_len[i] - dd_kd * (1. + q2);
-                    let r = mem_lerp(mem, d_o[i], d_m[i], pos);
+                    let r = if const_d {
+                        mem_lerp_const(mem, d_o[i], d_m[i], w.wrapping_sub(d_i[i]), d_f[i])
+                    } else {
+                        let pos = wf - d_len[i] - dd_kd * (1. + q2);
+                        mem_lerp(mem, d_o[i], d_m[i], pos)
+                    };
                     let l = fmadd(a_lo, r - lo[i], lo[i]);
                     let h = fmadd(a_hi, r - hp[i], hp[i]);
                     lo[i] = l; hp[i] = h;
@@ -647,7 +921,7 @@ impl Verb {
                     let d = mem_lerp(mem, oo, kk, wf - a1_len[i] - m_a[i]);
                     let v = fmadd(-g1, d, x); mem_wr(mem, oo, kk, w, v); x = fmadd(g1, v, d);
                     let (kk, oo) = (a2_m[i], a2_o[i]);
-                    let d = mem_lerp(mem, oo, kk, wf - a2_len[i]);
+                    let d = mem_lerp_const(mem, oo, kk, w.wrapping_sub(a2_i[i]), a2_f[i]);
                     let v = fmadd(-g2, d, x); mem_wr(mem, oo, kk, w, v); x = fmadd(g2, v, d);
                     mem_wr(mem, d_o[i], d_m[i], w, x + dn);
                 }
@@ -659,8 +933,9 @@ impl Verb {
                 }
                 dn = -dn;
                 let (mut ll, mut lr) = (0., 0.);
-                for j in 0..n_t2 { ll = fmadd(mem_rd(mem, t_o_u[j], t_m_u[j], w.wrapping_sub(t_d_u[j])), self.t_ga[j], ll); }
-                for j in n_t2..n_t { lr = fmadd(mem_rd(mem, t_o_u[j], t_m_u[j], w.wrapping_sub(t_d_u[j])), self.t_ga[j], lr); }
+                let t_ga = &self.t_ga;
+                for j in 0..n_t2 { ll = fmadd(mem_rd(mem, *t_o_u.get_unchecked(j), *t_m_u.get_unchecked(j), w.wrapping_sub(*t_d_u.get_unchecked(j))), *t_ga.get_unchecked(j), ll); }
+                for j in n_t2..n_t { lr = fmadd(mem_rd(mem, *t_o_u.get_unchecked(j), *t_m_u.get_unchecked(j), w.wrapping_sub(*t_d_u.get_unchecked(j))), *t_ga.get_unchecked(j), lr); }
                 ll *= l_g; lr *= l_g;
                 if shim > 0. { self.shift((ll + lr) * 0.5); }
                 self.tout_l[t] = fmadd(el, e_g, ll); self.tout_r[t] = fmadd(er, e_g, lr);
