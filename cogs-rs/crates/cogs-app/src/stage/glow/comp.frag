@@ -12,45 +12,24 @@ in vec2 v_uv;
 out vec4 o;
 // the blurred light: named apart from the sources' u_src[] (an unset sampler reads texture unit 0, which is it)
 uniform sampler2D u_light;
-uniform sampler2D u_bands;
+// per-source 1D angular EQ trace precomputed on CPU (512 x 32 RGBA16F): (rNorm, drNorm_dth, energy, absDet)
+uniform sampler2D u_trace;
 uniform vec2 u_size;
 uniform int u_n;
 uniform vec4 u_src[32];
-// per-source constants precomputed on CPU: (loPow, hiRms, hiPeak, spT)
+// per-source constants precomputed on CPU: (rMin2, rMax2, spT, 0.0)
 uniform vec4 u_cinfo[32];
 uniform vec3 u_low, u_mid, u_high;
-uniform float u_t, u_exposure, u_gamma, u_spread, u_core;
+uniform float u_exposure, u_spread, u_core;
 uniform float u_x[8];
 
 const float TAU = 6.2831853;
-// ln(1000 / 20) / ln(20000 / 20): where 1 kHz sits along the 20 Hz..20 kHz log-spaced bands texture
-const float SPLIT = 0.5663233;
-// 12 non-commensurate integer ripple counts per turn spanning 1..20 kHz (higher frequency -> finer ripples)
-const float HI_K[12] = float[12](5.0, 7.0, 9.0, 12.0, 15.0, 19.0, 23.0, 27.0, 32.0, 37.0, 42.0, 48.0);
 
 // the palette, snapped: blends between stops are kept short so places read as one of the 2-3 colours
 vec3 pal(float t) {
     t = clamp(t, 0.0, 1.0);
     return t < 0.5 ? mix(u_low, u_mid, smoothstep(0.25, 0.75, t * 2.0))
                    : mix(u_mid, u_high, smoothstep(0.25, 0.75, t * 2.0 - 1.0));
-}
-
-// one band from u_bands: instant raw attack (.g) with a short tail from smoothed (.r) so fast hats read cleanly
-float band(float x, float row, float tail) {
-    vec2 v = texture(u_bands, vec2(clamp(x, 0.0, 1.0), row)).rg;
-    return max(v.g, v.r * tail);
-}
-
-// 20 Hz..1 kHz mapped once round 0..1 with a smooth overlap at the wrap so 1 kHz meets 20 Hz without a seam
-float lowRaw(float u, float row) {
-    u = fract(u);
-    const float W = 0.14;
-    float a = band(u * (1.0 - W) * SPLIT, row, 0.85);
-    if (u < W) {
-        float b = band((1.0 - W + u) * SPLIT, row, 0.85);
-        return mix(b, a, smoothstep(0.0, W, u));
-    }
-    return a;
 }
 
 void main() {
@@ -76,9 +55,8 @@ void main() {
     float wave = max(B.r, 0.0) * 5.0 + max(-lap, 0.0) * 25.0 + relief;
     c += col * wave * u_x[5];
 
-    // --- trace: per part, a closed continuous EQ waveform round the full 360 deg (not mirrored).
-    // base(theta) is the smooth periodic 20 Hz..1 kHz contour; detail(theta) folds 1..20 kHz onto it as finer
-    // ripples whose angular frequency rises with band frequency, so low-only sound stays smooth and highs add detail.
+    // --- trace: per part, a closed continuous EQ waveform round the full 360 deg (not mirrored),
+    // evaluated from the CPU-precomputed 1D angular lookup texture u_trace.
     if (u_x[6] > 1e-3) {
         for (int i = 0; i < 32; i++) {
             if (i >= u_n) break;
@@ -87,10 +65,7 @@ void main() {
             vec2 d = px - s.xy;
             float d2 = dot(d, d);
             vec4 ci = u_cinfo[i];
-            float loPow = ci.x, hiRms = ci.y, hiPeak = ci.z, spT = ci.w;
-            float rMin = s.z * 0.85;
-            float rMax = s.z * (1.20 + u_spread * (hiPeak > 1e-4 ? 1.95 : 1.25)) + 4.0;
-            if (d2 < rMin * rMin || d2 > rMax * rMax) continue;
+            if (d2 < ci.x || d2 > ci.y) continue;
             float dist = sqrt(d2);
 
             float row = (float(i) + 0.5) / 32.0;
@@ -99,54 +74,9 @@ void main() {
             if (theta < 0.0) theta += TAU;
             float u = theta / TAU;
 
-            // smooth 5-tap periodic Gaussian on the 20 Hz..1 kHz base, plus its angular slope from the same taps
-            float l0  = lowRaw(u, row);
-            float lm1 = lowRaw(u - 0.032, row);
-            float lp1 = lowRaw(u + 0.032, row);
-            float lm2 = lowRaw(u - 0.068, row);
-            float lp2 = lowRaw(u + 0.068, row);
-            float baseB = 0.30 * l0 + 0.22 * (lm1 + lp1) + 0.13 * (lm2 + lp2);
-            float dBaseB_du = 4.3 * (lp1 - lm1) + 5.4 * (lp2 - lm2);
-            float baseM = pow(max(baseB, 0.0), u_gamma);
-            float dBaseM_dth = (u_gamma * pow(max(baseB, 1e-4), u_gamma - 1.0) * dBaseB_du) / TAU;
-            float baseShape = 0.80 * baseM + 0.20 * loPow;
-            float dBase_dth = 0.80 * dBaseM_dth;
-
-            // 1..20 kHz folded onto the base as periodic integer-cycle ripples; skip loop when highs are silent
-            float detC = 0.0;
-            float dDetC_dth = 0.0;
-            if (hiPeak > 1e-4) {
-                float rtScr = (s.z * (1.03 + u_spread * baseShape)) / scr;
-                float det = 0.0;
-                float dDet_dth = 0.0;
-                for (int j = 0; j < 12; j++) {
-                    float bx = mix(SPLIT + 0.015, 0.99, (float(j) + 0.5) / 12.0);
-                    float h = band(bx, row, 0.80);
-                    if (h <= 0.16) continue;
-                    float fj = float(j) / 11.0;
-                    // gate out noise-floor leakage below ~-54 dB so filtered/bass-only parts stay completely smooth
-                    float hg = smoothstep(0.16, 0.30, h) * h;
-                    float a = pow(hg, u_gamma * 0.78);
-                    float k = HI_K[j];
-                    float nyq = smoothstep(2.5, 6.0, TAU * rtScr / k);
-                    float ampJ = a * 0.20 * mix(1.0, 0.48, fj) * nyq;
-                    float dir = (j - (j / 2) * 2) == 0 ? 1.0 : -1.0;
-                    float ph = float(j) * 2.39996 + float(i) * 1.73 + dir * u_t * (0.45 + 0.08 * float(j));
-                    float ang = k * theta + ph;
-                    det += ampJ * cos(ang);
-                    dDet_dth -= ampJ * k * sin(ang);
-                }
-                // soft-bound detail excursion so loud noise stays clean and cohesive, preserving its derivative
-                const float DET_LIM = 0.52;
-                float thDet = tanh(det / DET_LIM);
-                detC = DET_LIM * thDet;
-                dDetC_dth = dDet_dth * (1.0 - thDet * thDet);
-            }
-
-            // lift pure high-frequency sounds slightly off the rim so downward ripples stay outside the disc
-            float rNorm = baseShape + 0.46 * hiRms + detC;
-            float rt = s.z * (1.03 + u_spread * max(rNorm, -0.02));
-            float dr_dth = s.z * u_spread * (dBase_dth + dDetC_dth);
+            vec4 tr = texture(u_trace, vec2(u, row));
+            float rt = s.z * (1.03 + u_spread * tr.x);
+            float dr_dth = s.z * u_spread * tr.y;
 
             // perpendicular distance keeps the core line uniform on steep ripples; cap the slope factor on the outer
             // halo so steep flanks do not throw radial streaks away from the curve
@@ -157,7 +87,7 @@ void main() {
             float xh = (dist - rt) / (min(hyp, 1.45) * lw);
             float line = exp(-xc * xc) + 0.24 * exp(-xh * xh * 0.11);
 
-            float energy = max(baseShape, hiPeak * 0.95);
+            float energy = tr.z;
             float vis = smoothstep(0.015, 0.12, max(s.w, energy));
             float amp = vis * (0.36 + 0.96 * energy) * u_x[6];
             // faint skirt between the rim and the curve so the silhouette reads cleanly
@@ -165,8 +95,8 @@ void main() {
                         * (0.04 + 0.09 * energy) * vis * u_x[6];
             // colour each part by its own low / mid / high balance (matching emit's palette weighting), so a loud
             // neighbour never washes its trace out; peaks and fine detail heat subtly toward white
-            vec3 tcol = pal(spT);
-            tcol = mix(tcol, vec3(1.0), clamp(energy * energy * 0.28 + abs(detC) * 0.48, 0.0, 0.50));
+            vec3 tcol = pal(ci.z);
+            tcol = mix(tcol, vec3(1.0), clamp(energy * energy * 0.28 + tr.w * 0.48, 0.0, 0.50));
             c += tcol * (line * amp + skirt);
         }
     }

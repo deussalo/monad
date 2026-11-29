@@ -530,12 +530,46 @@ impl BlurLocs {
     }
 }
 
+/// Width of the 1D angular lookup texture for comp.frag's EQ trace (covers up to k=48 harmonic at >10.6 samples/cycle).
+const TRACE_N: usize = 512;
+
+/// IEEE 754 binary16 conversion (always finite, clamping overflow to +/-65504 and NaN to 0).
+#[inline]
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if mant != 0 { 0 } else { sign | 0x7bff };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -10 { return sign; }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | m as u16;
+    }
+    let h = sign | ((e as u16) << 10) | ((mant >> 13) as u16);
+    let round = (mant & 0x1fff) > 0x1000 || ((mant & 0x1fff) == 0x1000 && (h & 1) != 0);
+    if round && (h & 0x7fff) < 0x7bff { h + 1 } else { h }
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[derive(Default)]
 struct CompLocs {
     common: CommonLocs,
     u_light: Option<glow::UniformLocation>,
     u_trail: Option<glow::UniformLocation>,
     u_bands: Option<glow::UniformLocation>,
+    u_trace: Option<glow::UniformLocation>,
     u_n: Option<glow::UniformLocation>,
     u_src: Option<glow::UniformLocation>,
     u_cinfo: Option<glow::UniformLocation>,
@@ -554,7 +588,7 @@ impl CompLocs {
         let u = |n: &str| gl.get_uniform_location(p, n);
         CompLocs {
             common: CommonLocs::load(gl, p),
-            u_light: u("u_light"), u_trail: u("u_trail"), u_bands: u("u_bands"),
+            u_light: u("u_light"), u_trail: u("u_trail"), u_bands: u("u_bands"), u_trace: u("u_trace"),
             u_n: u("u_n"), u_src: u("u_src"), u_cinfo: u("u_cinfo"),
             u_exposure: u("u_exposure"), u_x: u("u_x"),
             u_low: u("u_low"), u_mid: u("u_mid"), u_high: u("u_high"),
@@ -604,6 +638,9 @@ struct GlowGl {
     /// the plain look stands in (no half floats)
     plain: bool,
     bands: Option<glow::Texture>,
+    /// 512 x MAX_SRC RGBA16F 1D angular EQ trace LUT uploaded each frame when comp reads u_trace
+    trace: Option<glow::Texture>,
+    trace_buf: Vec<u16>,
     /// over the field: trail ping-pong, then two blur targets
     tg: Vec<Target>,
     cur: usize,
@@ -643,6 +680,7 @@ impl GlowGl {
         for p in [self.emit, self.blur, self.comp, self.map].into_iter().flatten() { gl.delete_program(p) }
         if let Some(v) = self.vao { gl.delete_vertex_array(v) }
         if let Some(t) = self.bands { gl.delete_texture(t) }
+        if let Some(t) = self.trace { gl.delete_texture(t) }
         for t in self.tg.into_iter().chain(self.sc) { gl.delete_texture(t.tex); gl.delete_framebuffer(t.fbo); }
     }
     unsafe fn new(gl: &glow::Context, shaders: Arc<Shaders>) -> Self {
@@ -650,7 +688,7 @@ impl GlowGl {
             ok: false, shaders: shaders.clone(), error: None, vao: None, map: None, plain: false,
             emit: None, blur: None, comp: None,
             emit_l: EmitLocs::default(), blur_l: BlurLocs::default(), comp_l: CompLocs::default(), map_l: MapLocs::default(),
-            bands: None, tg: Vec::new(), cur: 0, geo: None, sc: Vec::new(), size: (0, 0),
+            bands: None, trace: None, trace_buf: vec![0u16; 4 * TRACE_N * MAX_SRC], tg: Vec::new(), cur: 0, geo: None, sc: Vec::new(), size: (0, 0),
             half: std::env::var_os("COGS_GLOW_BYTES").is_none(), last_t: None, dt_smooth: None,
         };
         let r = (|| -> Result<(), String> {
@@ -675,6 +713,15 @@ impl GlowGl {
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RG8 as i32, BANDS as i32, MAX_SRC as i32, 0, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&zero)));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             g.bands = Some(t);
+            // 1D angular trace LUT (512 x MAX_SRC RGBA16F, REPEAT along angle S, CLAMP along source row T).
+            let tr = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tr));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::REPEAT), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            let zbytes = std::slice::from_raw_parts(g.trace_buf.as_ptr() as *const u8, g.trace_buf.len() * 2);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, TRACE_N as i32, MAX_SRC as i32, 0, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(zbytes)));
+            g.trace = Some(tr);
             Ok(())
         })();
         match r { Ok(()) => g.ok = true, Err(e) => { log::warn!("glow off: {e}"); g.error = Some(e) } }
@@ -757,7 +804,8 @@ impl GlowGl {
         // fills it), stepped by quarter octaves so a part moved a little changes nothing, and never finer than the
         // screen's at twice the zoom
         let fd = f.field;
-        let budget = (2. * (w as f64) * (h as f64)).clamp(60_000., 500_000.);
+        // Capped at 180k RGBA16F px (blurred + cubic B-spline upsampled onto screen): ~3x less GPU fill on Retina/HiDPI.
+        let budget = (2. * (w as f64) * (h as f64)).clamp(40_000., 180_000.);
         let dens = (budget / ((fd[2] - fd[0]) * (fd[3] - fd[1])).max(1.)).sqrt().min(2. * k as f64);
         let dens = 2f64.powf((dens.log2() * 4.).floor() / 4.);
         let (fw, fh) = ((((fd[2] - fd[0]) * dens).ceil() as i32).clamp(1, 4096), (((fd[3] - fd[1]) * dens).ceil() as i32).clamp(1, 4096));
@@ -809,18 +857,32 @@ impl GlowGl {
         let mut cinfo = [0f32; 4 * MAX_SRC];
         let mut tex = [0u8; 2 * BANDS * MAX_SRC];
         const SPLIT: f32 = 0.5663233;
+        const TAU: f32 = std::f32::consts::TAU;
+        const HI_K: [f32; 12] = [5.0, 7.0, 9.0, 12.0, 15.0, 19.0, 23.0, 27.0, 32.0, 37.0, 42.0, 48.0];
+        let use_trace = self.comp_l.u_trace.is_some() && self.trace.is_some();
+        let need_bands_tex = self.emit_l.u_bands.is_some() || self.comp_l.u_bands.is_some();
+        let scr_px = ((w as f32 / vp.width_px.max(1) as f32).max(h as f32 / vp.height_px.max(1) as f32)).max(0.125);
+        // Reusable stack scratch for 1D angular trace precomputation (zero heap allocs per frame)
+        let mut low_raw_lut = [0f32; TRACE_N];
+        let mut base_shape_lut = [0f32; TRACE_N];
+        let mut d_base_lut = [0f32; TRACE_N];
+        let mut det_lut = [0f32; TRACE_N];
+        let mut d_det_lut = [0f32; TRACE_N];
         for (i, s) in f.srcs.iter().take(n).enumerate() {
+            let sz = s.r * k;
             su[4 * i] = (s.x - f.origin.x) * k;
             su[4 * i + 1] = h as f32 - (s.y - f.origin.y) * k;
-            su[4 * i + 2] = s.r * k;
+            su[4 * i + 2] = sz;
             su[4 * i + 3] = s.level;
             let (wx, wy) = (((s.x - ox) / sc) as f64, ((s.y - oy) / sc) as f64);
             fu[4 * i] = ((wx - fd[0]) * dens) as f32;
             fu[4 * i + 1] = ((fd[3] - wy) * dens) as f32;
             fu[4 * i + 2] = (s.r as f64 / sc as f64 * dens) as f32;
             fu[4 * i + 3] = s.level;
-            for (b, v) in s.bands.iter().enumerate() { tex[2 * (i * BANDS + b)] = (v.clamp(0., 1.) * 255.) as u8 }
-            for (b, v) in s.raw.iter().enumerate() { tex[2 * (i * BANDS + b) + 1] = (v.clamp(0., 1.) * 255.) as u8 }
+            if need_bands_tex {
+                for (b, v) in s.bands.iter().enumerate() { tex[2 * (i * BANDS + b)] = (v.clamp(0., 1.) * 255.) as u8 }
+                for (b, v) in s.raw.iter().enumerate() { tex[2 * (i * BANDS + b) + 1] = (v.clamp(0., 1.) * 255.) as u8 }
+            }
 
             // Precompute emit.frag per-source spectral constants: (ts, ol, om, oh)
             let bl_r = sample_band(&s.bands, 0.233); let bl_g = sample_band(&s.raw, 0.233);
@@ -836,22 +898,24 @@ impl GlowGl {
             spec[4 * i + 2] = (bm_g - bm_r - 0.06).max(0.);
             spec[4 * i + 3] = (bh_g - bh_r - 0.06).max(0.);
 
-            // Precompute comp.frag per-source constants: (loPow, hiRms, hiPeak, spT)
+            // Precompute comp.frag per-source constants & 12 high-band amplitudes
             let band_at = |x: f32, tail: f32| sample_band(&s.raw, x).max(sample_band(&s.bands, x) * tail);
             let low_q = |u: f32| band_at(u * (1.0 - 0.14) * SPLIT, 0.85);
             let (q0, q1, q2, q3) = (low_q(0.15), low_q(0.40), low_q(0.65), low_q(0.88));
             let lo_pow = (0.25 * (q0 + q1 + q2 + q3)).max(0.).powf(p.gamma);
             let mut hi_sq = 0f32;
             let mut hi_peak = 0f32;
+            let mut hi_amps = [0f32; 12];
             for j in 0..12 {
                 let bx = (SPLIT + 0.015) + (0.99 - (SPLIT + 0.015)) * (j as f32 + 0.5) / 12.0;
                 let hv = band_at(bx, 0.80);
                 if hv <= 0.16 { continue }
-                let st = ((hv - 0.16) / (0.30 - 0.16)).clamp(0., 1.);
-                let hg = st * st * (3. - 2. * st) * hv;
+                let hg = smoothstep(0.16, 0.30, hv) * hv;
                 let a = hg.max(0.).powf(p.gamma * 0.78);
                 hi_sq += a * a;
                 hi_peak = hi_peak.max(a);
+                let fj = j as f32 / 11.0;
+                hi_amps[j] = a * 0.20 * (1.0 - 0.52 * fj);
             }
             let hi_rms = (hi_sq / 12.0).sqrt();
             let mut cwl = (0.5 * (q0 + q1)).max(0.).powf(p.gamma);
@@ -859,17 +923,159 @@ impl GlowGl {
             let mut cwh = (hi_rms * 1.3 + hi_peak * 0.45) * 2.2;
             cwl *= cwl; cwm *= cwm; cwh *= cwh;
             let sp_t = (0.5 * cwm + cwh) / (cwl + cwm + cwh + 1e-4);
-            cinfo[4 * i] = lo_pow;
-            cinfo[4 * i + 1] = hi_rms;
-            cinfo[4 * i + 2] = hi_peak;
-            cinfo[4 * i + 3] = sp_t;
+
+            if use_trace {
+                if s.level < 0.01 || p.x[6] <= 1e-3 {
+                    // Tight empty interval skips this source in comp.frag immediately
+                    cinfo[4 * i] = 1.0;
+                    cinfo[4 * i + 1] = 0.0;
+                    cinfo[4 * i + 2] = sp_t;
+                    cinfo[4 * i + 3] = 0.0;
+                    continue;
+                }
+                // 1) lowRaw(u) for 512 cyclic texel centres u = (t + 0.5) / TRACE_N
+                const W: f32 = 0.14;
+                let inv_n = 1.0 / TRACE_N as f32;
+                for t in 0..TRACE_N {
+                    let u = (t as f32 + 0.5) * inv_n;
+                    let a = band_at(u * (1.0 - W) * SPLIT, 0.85);
+                    low_raw_lut[t] = if u < W {
+                        let b = band_at((1.0 - W + u) * SPLIT, 0.85);
+                        let m = smoothstep(0.0, W, u);
+                        b + (a - b) * m
+                    } else {
+                        a
+                    };
+                }
+                // 2) 5-tap periodic Gaussian baseShape + angular derivative dBase_dth
+                let sample_cyc = |arr: &[f32; TRACE_N], pos: f32| -> f32 {
+                    let p0 = pos.rem_euclid(TRACE_N as f32);
+                    let i0 = p0 as usize & (TRACE_N - 1);
+                    let i1 = (i0 + 1) & (TRACE_N - 1);
+                    let fr = p0 - (p0 as usize) as f32;
+                    arr[i0] + (arr[i1] - arr[i0]) * fr
+                };
+                const OFF1: f32 = 0.032 * TRACE_N as f32;
+                const OFF2: f32 = 0.068 * TRACE_N as f32;
+                let gamma_m1 = p.gamma - 1.0;
+                let inv_tau = 1.0 / TAU;
+                let mut min_base = f32::INFINITY;
+                for t in 0..TRACE_N {
+                    let tf = t as f32;
+                    let l0 = low_raw_lut[t];
+                    let lm1 = sample_cyc(&low_raw_lut, tf - OFF1);
+                    let lp1 = sample_cyc(&low_raw_lut, tf + OFF1);
+                    let lm2 = sample_cyc(&low_raw_lut, tf - OFF2);
+                    let lp2 = sample_cyc(&low_raw_lut, tf + OFF2);
+                    let base_b = 0.30 * l0 + 0.22 * (lm1 + lp1) + 0.13 * (lm2 + lp2);
+                    let d_base_b_du = 4.3 * (lp1 - lm1) + 5.4 * (lp2 - lm2);
+                    let base_m = base_b.max(0.0).powf(p.gamma);
+                    let d_base_m_dth = (p.gamma * base_b.max(1e-4).powf(gamma_m1) * d_base_b_du) * inv_tau;
+                    let bs = 0.80 * base_m + 0.20 * lo_pow;
+                    base_shape_lut[t] = bs;
+                    d_base_lut[t] = 0.80 * d_base_m_dth;
+                    if bs < min_base { min_base = bs; }
+                }
+                // 3) 12-harmonic high-frequency detail via drift-free f64 rotation recurrence
+                if hi_peak > 1e-4 {
+                    det_lut.fill(0.0);
+                    d_det_lut.fill(0.0);
+                    let min_rt_scr = (sz * (1.03 + p.spread * min_base)) / scr_px;
+                    let d_theta = std::f64::consts::TAU / TRACE_N as f64;
+                    let theta0 = 0.5 * d_theta;
+                    for j in 0..12 {
+                        let amp_base = hi_amps[j];
+                        if amp_base <= 0.0 { continue }
+                        let kj = HI_K[j];
+                        let dir = if (j & 1) == 0 { 1.0f64 } else { -1.0f64 };
+                        let ph = (j as f64) * 2.39996 + (i as f64) * 1.73 + dir * (f.t as f64) * (0.45 + 0.08 * j as f64);
+                        let ang0 = (kj as f64) * theta0 + ph;
+                        let dang = (kj as f64) * d_theta;
+                        let (dc, ds) = (dang.cos(), dang.sin());
+                        let (mut ca, mut sa) = (ang0.cos(), ang0.sin());
+                        if TAU * min_rt_scr / kj >= 6.0 {
+                            let ak = amp_base * kj;
+                            for t in 0..TRACE_N {
+                                det_lut[t] += amp_base * ca as f32;
+                                d_det_lut[t] -= ak * sa as f32;
+                                let nca = ca * dc - sa * ds;
+                                sa = sa * dc + ca * ds;
+                                ca = nca;
+                            }
+                        } else {
+                            let inv_k_scr = TAU / (kj * scr_px);
+                            for t in 0..TRACE_N {
+                                let nyq = smoothstep(2.5, 6.0, sz * (1.03 + p.spread * base_shape_lut[t]) * inv_k_scr);
+                                let amp_j = amp_base * nyq;
+                                det_lut[t] += amp_j * ca as f32;
+                                d_det_lut[t] -= amp_j * kj * sa as f32;
+                                let nca = ca * dc - sa * ds;
+                                sa = sa * dc + ca * ds;
+                                ca = nca;
+                            }
+                        }
+                    }
+                }
+                // 4) Pack 512 RGBA16F texels for row i & compute exact tight radial bounds (rMin2, rMax2)
+                let row_off = i * TRACE_N * 4;
+                let mut min_rn = f32::INFINITY;
+                let mut max_rn = f32::NEG_INFINITY;
+                let mut max_e = 0f32;
+                let hi_e = hi_peak * 0.95;
+                let hi_lift = 0.46 * hi_rms;
+                for t in 0..TRACE_N {
+                    let (det_c, d_det_c) = if hi_peak > 1e-4 {
+                        let th_det = (det_lut[t] * (1.0 / 0.52)).tanh();
+                        (0.52 * th_det, d_det_lut[t] * (1.0 - th_det * th_det))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let bs = base_shape_lut[t];
+                    let rn = (bs + hi_lift + det_c).max(-0.02);
+                    let dr = d_base_lut[t] + d_det_c;
+                    let energy = bs.max(hi_e);
+                    if rn < min_rn { min_rn = rn; }
+                    if rn > max_rn { max_rn = rn; }
+                    if energy > max_e { max_e = energy; }
+                    let dst = row_off + t * 4;
+                    self.trace_buf[dst] = f32_to_f16(rn);
+                    self.trace_buf[dst + 1] = f32_to_f16(dr);
+                    self.trace_buf[dst + 2] = f32_to_f16(energy);
+                    self.trace_buf[dst + 3] = f32_to_f16(det_c.abs());
+                }
+                if s.level.max(max_e) <= 0.015 {
+                    cinfo[4 * i] = 1.0;
+                    cinfo[4 * i + 1] = 0.0;
+                } else {
+                    let lw = (1.4 * scr_px).max(sz * 0.0085);
+                    let rt_min = sz * (1.03 + p.spread * min_rn);
+                    let rt_max = sz * (1.03 + p.spread * max_rn);
+                    let r_min = (rt_min - 12.0 * lw).min(sz * 0.97).max(0.0);
+                    let r_max = rt_max + 12.0 * lw + 1.0;
+                    cinfo[4 * i] = r_min * r_min;
+                    cinfo[4 * i + 1] = r_max * r_max;
+                }
+                cinfo[4 * i + 2] = sp_t;
+                cinfo[4 * i + 3] = 0.0;
+            } else {
+                cinfo[4 * i] = lo_pow;
+                cinfo[4 * i + 1] = hi_rms;
+                cinfo[4 * i + 2] = hi_peak;
+                cinfo[4 * i + 3] = sp_t;
+            }
         }
-        if n > 0 {
+        if n > 0 && need_bands_tex {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, self.bands);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, BANDS as i32, n as i32, glow::RG, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&tex[..2 * BANDS * n])));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        }
+        if n > 0 && use_trace && p.x[6] > 1e-3 {
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, self.trace);
+            let bytes = std::slice::from_raw_parts(self.trace_buf.as_ptr() as *const u8, n * TRACE_N * 4 * 2);
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, TRACE_N as i32, n as i32, glow::RGBA, glow::HALF_FLOAT, glow::PixelUnpackData::Slice(Some(bytes)));
         }
         gl.active_texture(glow::TEXTURE0);
         gl.viewport(0, 0, fw, fh);
@@ -958,8 +1164,9 @@ impl GlowGl {
         if cl.u_exposure.is_some() { gl.uniform_1_f32(cl.u_exposure.as_ref(), p.exposure); }
         if cl.u_x.is_some() { gl.uniform_1_f32_slice(cl.u_x.as_ref(), &p.x); }
         cl.common.set(gl, w, h, f.t, dt, f.view.0 * k);
-        // the sources, their bands and the palette too, so comp can draw sharp things fresh at full resolution
+        // the sources, their bands/trace LUT and the palette too, so comp can draw sharp things fresh at full resolution
         if cl.u_bands.is_some() { gl.uniform_1_i32(cl.u_bands.as_ref(), 2); }
+        if cl.u_trace.is_some() { gl.uniform_1_i32(cl.u_trace.as_ref(), 3); }
         if cl.u_n.is_some() { gl.uniform_1_i32(cl.u_n.as_ref(), n as i32); }
         if cl.u_src.is_some() { gl.uniform_4_f32_slice(cl.u_src.as_ref(), &su); }
         if cl.u_cinfo.is_some() { gl.uniform_4_f32_slice(cl.u_cinfo.as_ref(), &cinfo); }
@@ -970,8 +1177,14 @@ impl GlowGl {
         if cl.u_gamma.is_some() { gl.uniform_1_f32(cl.u_gamma.as_ref(), p.gamma); }
         if cl.u_spread.is_some() { gl.uniform_1_f32(cl.u_spread.as_ref(), p.spread); }
         if cl.u_core.is_some() { gl.uniform_1_f32(cl.u_core.as_ref(), p.core); }
-        gl.active_texture(glow::TEXTURE2);
-        gl.bind_texture(glow::TEXTURE_2D, self.bands);
+        if use_trace {
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, self.trace);
+        }
+        if cl.u_bands.is_some() {
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, self.bands);
+        }
         if need_trail && self.sc.len() > 1 {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[1].tex));
@@ -980,5 +1193,38 @@ impl GlowGl {
         gl.bind_texture(glow::TEXTURE_2D, Some(self.sc[0].tex));
         self.pass(gl, pc, screen_fbo);
         gl.bind_vertex_array(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::f32_to_f16;
+
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let exp = ((h >> 10) & 0x1f) as i32;
+        let mant = (h & 0x03ff) as u32;
+        if exp == 0 {
+            if mant == 0 { return f32::from_bits(sign); }
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 { m <<= 1; e -= 1; }
+            return f32::from_bits(sign | (((e + 127) as u32) << 23) | ((m & 0x03ff) << 13));
+        }
+        if exp == 31 { return f32::from_bits(sign | 0x7f80_0000 | (mant << 13)); }
+        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+    }
+
+    #[test]
+    fn f32_to_f16_roundtrip_and_bounds() {
+        for &v in &[0.0f32, -0.0, 1.0, -0.02, 0.5, 0.52, 1.75, -12.34, 30.5, 1e-4, 65504.0] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!(back.is_finite(), "non-finite for {v}");
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-4, "{v} -> {back}");
+        }
+        assert!(f16_to_f32(f32_to_f16(1e9)).is_finite());
+        assert!(f16_to_f32(f32_to_f16(-1e9)).is_finite());
+        assert_eq!(f32_to_f16(f32::NAN), 0);
     }
 }

@@ -297,6 +297,8 @@ pub struct Stage {
     // the shelf
     shelf_x: f64,
     shelf_fling: Option<(f64, f64)>,
+    shelf_cache: shelf::ShelfCache,
+    world_cache: draw::WorldMeshCache,
     icons: icons::Icons,
     readout: Option<(String, f64)>,
     readout_held: bool,
@@ -405,7 +407,7 @@ impl Stage {
             pinch: None, ball_rows: 3, grip: None, spins: Vec::new(), hands: BTreeMap::new(), drags: BTreeMap::new(), lifted: Vec::new(), knob: None, crank: None, carry_ghost: None, carrying: false, band: None, pit_band: None,
             scrap: false, bin_hot: false, bin_live: false, bin_a: 0.0, bin_k: 0.0, bin_t: 0.0, snapped: false, caught: false, last_tap: None, dot_at: (0.0, 0.0), hover: None, shift: false,
             edits: edits::Edits::default(), out: Vec::new(), rect: Rect::NOTHING, cw: 0.0, ch: 0.0, safe_top: 0.0, safe_bot: 0.0, now: 0.0,
-            io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, icons: icons::Icons::default(), readout: None, readout_held: false,
+            io: StageIo::default(), shelf_x: 0.0, shelf_fling: None, shelf_cache: shelf::ShelfCache::default(), world_cache: draw::WorldMeshCache::default(), icons: icons::Icons::default(), readout: None, readout_held: false,
             mouse_down: false, seen_touch: false, started: false, trackpad: None, down_t: 0.0, clip: None, bezel_owner: None, bezel_place: std::cell::Cell::new(None), hub_edits: std::cell::Cell::new(false), panel_part: false, bezel_at: 0.0, seal_at: -9.0, linking: None, sheet: None, roll: None, rec_opts: Default::default(), brush: sheet::Brush::default(), sheet_fingers: BTreeMap::new(), json: String::new(), file_msg: None, snap_pop: false, pop: None, pop_rect: None, framed: None, auto_fit: None, confirm: None, voice_sig: 0, lib: Default::default(), deck_drag: None, deck_view: None, deck_zoom: None, deck_pinch: false, deck_autostart: None, deck_tab: 0, deck_tab_set: false, deck_low_h: 480.0, deck_page_h: 240.0, deck_close: false, deck_shown: None, deck_zoom_loop: (0.0, 0.0), deck_zoom_until: 0.0, deck_end: 0, deck_roll_mode: false, deck_roll_press: None, deck_roll_pending: None, deck_roll_slice: (0, 0.0, 0), deck_del: false, deck_arm: None, deck_cue_edit: None, deck_cue_press: None, deck_say: None, roll_content: 400.0,
         }
     }
@@ -1130,8 +1132,11 @@ impl Stage {
         if let Some(Sel::Dot { cog, ring, a }) = self.sel {
             marks.dot = Some((cog, ring, a));
         }
-        let windows = |arm: u32, pad: u32| w.s.windows != 0.0 || self.is_sel(Sel::Arm(arm)) || self.is_sel(Sel::Pad(pad));
-        draw_world(&pen, w, &marks, windows);
+        let sel = self.sel;
+        let group = &self.group;
+        let is_sel = |o: Sel| sel == Some(o) || group.contains(&o);
+        let windows = |arm: u32, pad: u32| w.s.windows != 0.0 || is_sel(Sel::Arm(arm)) || is_sel(Sel::Pad(pad));
+        draw_world_cached(&pen, w, &marks, windows, Some(&mut self.world_cache));
         let px = pen.px();
         for band in [self.pit_band, self.band].into_iter().flatten() {
             pen.dashed(band.0 .0, band.0 .1, band.1 .0, band.1 .1, 2.0, pal().dim, 6.0, 5.0, 0.0);

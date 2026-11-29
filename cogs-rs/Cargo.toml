@@ -18,9 +18,9 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# The web app's wasm (web/build.sh): small over fast; the worklet's sound stays on release.
+# The web app's wasm (web/build.sh): fast 120 FPS stage & tessellation; the worklet stays on release.
 [profile.web]
 inherits = "release"
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1

@@ -87,7 +87,7 @@ pub struct WebApp {
     checked: f64,
     ready: bool,
     wall: Option<f64>,
-    state: Value,
+    stats: (u64, u64, u64, f64),
     balls: Option<Value>,
     part: u32,
     listen: String,
@@ -109,7 +109,7 @@ impl WebApp {
         let world = World::from_str(crate::WORLDS[0].1).unwrap_or_else(|_| World::demo());
         if let Some(t) = js_pref_get("theme") { crate::stage::theme::set_theme(&t); }
         WebApp { world, stage: Stage::new(), panel: false, world_ix: 0, fitted: false, note: None, sent: None, checked: f64::NEG_INFINITY,
-            ready: false, wall: None, state: Value::Null, balls: None, part: u32::MAX, listen: String::new(), listen_at: f64::NEG_INFINITY, rec: None, can_record: false, offs: Vec::new(),
+            ready: false, wall: None, stats: (0, 0, 0, 0.0), balls: None, part: u32::MAX, listen: String::new(), listen_at: f64::NEG_INFINITY, rec: None, can_record: false, offs: Vec::new(),
             editor: None, foreign: Default::default(), watched: None, mods: Vec::new(), samples: Default::default() }
     }
     fn keyboard_part(w: &World, sel: Option<Sel>) -> Option<u32> {
@@ -134,7 +134,12 @@ impl WebApp {
         self.wall = Some(now);
         while let Some(s) = js_poll() {
             if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                if v.get("balls").is_some() { self.balls = Some(v.clone()) }
+                self.stats = (
+                    v.get("notes").and_then(|x| x.as_u64()).unwrap_or(self.stats.0),
+                    v.get("events").and_then(|x| x.as_u64()).unwrap_or(self.stats.1),
+                    v.get("voices").and_then(|x| x.as_u64()).unwrap_or(self.stats.2),
+                    v.get("peak").and_then(|x| x.as_f64()).unwrap_or(self.stats.3),
+                );
                 self.mods.clear();
                 if let Some(m) = v.get("mods").and_then(|x| x.as_array()) {
                     self.mods.extend(m.chunks_exact(2).filter_map(|c| Some((c[0].as_u64()? as u16, c[1].as_f64()? as f32))));
@@ -148,7 +153,7 @@ impl WebApp {
                         self.stage.glow.feed(&sp, now)
                     }
                 }
-                self.state = v;
+                if v.get("balls").is_some() { self.balls = Some(v); }
             }
         }
         let ready = js_ready();
@@ -271,9 +276,9 @@ impl eframe::App for WebApp {
             size = ui.max_rect().size();
             if !self.fitted { self.stage.fit_now(&mut self.world, size, &io); self.fitted = true }
             if self.stage.sheet_open() {
-                let n = |k: &str| self.state.get(k).and_then(|v| v.as_f64()).unwrap_or(0.);
+                let (notes, events, voices, peak) = self.stats;
                 self.stage.app = crate::stage::panel::AppInfo { status: status.clone(), connected, world: Some(self.world_ix),
-                    audio: vec![("keys", format!("{}", n("notes"))), ("notes", format!("{}", n("events"))), ("voices", format!("{}", n("voices"))), ("peak", format!("{:.2}", n("peak")))] };
+                    audio: vec![("keys", format!("{notes}")), ("notes", format!("{events}")), ("voices", format!("{voices}")), ("peak", format!("{peak:.2}"))] };
             }
             outs = self.stage.show(ui, &mut self.world, &io);
         });
@@ -315,7 +320,7 @@ impl eframe::App for WebApp {
         }
         self.offs.retain(|&(key, at)| if now >= at { js_send(&format!(r#"{{"type":"release","key":{key}}}"#)); false } else { true });
         if !self.offs.is_empty() { ctx.request_repaint(); }
-        else if !self.ready { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+        else if !self.ready { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
         else if let Some((_, at)) = &self.note { ctx.request_repaint_after(std::time::Duration::from_secs_f64((2.5 - (now - *at)).max(0.05))); }
         self.sync(now, force, size);
         if !self.ready {
@@ -335,7 +340,7 @@ impl eframe::App for WebApp {
 impl WebApp {
     fn panel_ui(&mut self, ctx: &egui::Context, status: &str) {
         let mut open = true;
-        let st = self.state.clone();
+        let (notes, events, voices, peak) = self.stats;
         egui::Window::new("cogs").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
             ui.label(status);
             if ui.add_sized([200.0, 44.0], egui::Button::new("Connect keyboard")).clicked() { js_connect_midi() }
@@ -348,8 +353,7 @@ impl WebApp {
             });
             if let Some(i) = load { self.load(i) }
             ui.separator();
-            let n = |k: &str| st.get(k).and_then(|v| v.as_f64()).unwrap_or(0.);
-            ui.label(format!("keys {} · machine notes {} · voices {} · peak {:.2}", n("notes"), n("events"), n("voices"), n("peak")));
+            ui.label(format!("keys {notes} · machine notes {events} · voices {voices} · peak {peak:.2}"));
         });
         if !open { self.panel = false }
     }

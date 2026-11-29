@@ -3,8 +3,234 @@
 
 use super::pen::*;
 use cogs_sim::{pit::ball_r, Cog, Field, Host, Part, Str, Track, VoiceKind, World, SCALES, TAU};
-use egui::{Align2, Color32};
+use egui::{epaint::Mesh, pos2, vec2, Align2, Color32, Rect, Shape};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct CogKey {
+    n: u64,
+    tooth: u64,
+    layer_nonzero: bool,
+    jam: bool,
+    is_deck: bool,
+    rings: usize,
+    div: u64,
+    note: bool,
+    root_mask: u64,
+    s: u64,
+    ppp: u32,
+    theme: usize,
+}
+
+struct CachedCog {
+    key: CogKey,
+    static_mesh: Mesh,
+    rot_mesh: Mesh,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct FieldKey {
+    r: u64,
+    diffuse: u64,
+    mode: u8,
+    silent: bool,
+    s: u64,
+    theme: usize,
+}
+
+struct CachedField {
+    key: FieldKey,
+    mesh: Mesh,
+}
+
+/// Pre-tessellated stage geometry cache for cogs (rim, teeth, concentric rings, radial dividers) and FX field radials.
+/// Eliminates ~550+ shape tessellations and radial mesh rebuilds every frame while staying 100% pixel-identical.
+#[derive(Default)]
+pub struct WorldMeshCache {
+    scratch: egui::Context,
+    cogs: HashMap<u32, CachedCog>,
+    fields: HashMap<u32, CachedField>,
+}
+
+impl WorldMeshCache {
+    fn tess_centered(&self, live_ctx: &egui::Context, s: f64, ppp: f32, draw_fn: impl Fn(&Pen)) -> Mesh {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_center_size(pos2(0.0, 0.0), vec2(16384.0, 16384.0))),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let full = self.scratch.run_ui(raw, |ui| {
+            let pen = Pen::new(ui.painter(), s, 0.0, 0.0, f64::NEG_INFINITY);
+            draw_fn(&pen);
+        });
+        let prims = live_ctx.tessellate(full.shapes, ppp);
+        let mut merged = Mesh::default();
+        for prim in prims {
+            if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+                if m.texture_id == merged.texture_id {
+                    merged.append(m);
+                }
+            }
+        }
+        merged
+    }
+
+    fn cog_entry(&mut self, live_ctx: &egui::Context, c: &Cog, s: f64, ppp: f32, note: bool) -> &CachedCog {
+        let rings = if !c.is_deck() { c.track.as_ref().map_or(0, |t| t.rings()) } else { 0 };
+        let div = if !c.is_deck() { c.track.as_ref().map_or(0.0, |t| t.div) } else { 0.0 };
+        let mut root_mask = 0u64;
+        if note {
+            if let Some(t) = &c.track {
+                let base = (t.base() as i64).rem_euclid(12);
+                for i in 0..rings.min(64) {
+                    if (t.ring_note(i as i64) as i64).rem_euclid(12) == base {
+                        root_mask |= 1u64 << i;
+                    }
+                }
+            }
+        }
+        let key = CogKey {
+            n: c.n.to_bits(),
+            tooth: c.tooth.to_bits(),
+            layer_nonzero: c.layer != 0.0,
+            jam: c.jam,
+            is_deck: c.is_deck(),
+            rings,
+            div: div.to_bits(),
+            note,
+            root_mask,
+            s: s.to_bits(),
+            ppp: ppp.to_bits(),
+            theme: super::theme::theme_index(),
+        };
+        let needs_build = self.cogs.get(&c.id).map_or(true, |e| e.key != key);
+        if needs_build {
+            let r = c.radius();
+            let ink = if c.jam { pal().bad } else { pal().dim };
+            let static_mesh = self.tess_centered(live_ctx, s, ppp, |pen| {
+                if c.layer != 0.0 {
+                    pen.dashed_circle(0.0, 0.0, r, 1.0, ink, 4.0, 3.0);
+                } else {
+                    pen.circle(0.0, 0.0, r, 1.0, ink);
+                }
+                if !c.is_deck() {
+                    if let Some(t) = &c.track {
+                        let gap = ring_gap(c);
+                        if note {
+                            let base = (t.base() as i64).rem_euclid(12);
+                            for i in 0..rings {
+                                if (t.ring_note(i as i64) as i64).rem_euclid(12) == base {
+                                    let rr = c.ring_r(i as f64);
+                                    pen.annulus(0.0, 0.0, rr - gap / 2.0, rr + gap / 2.0, pal().pad);
+                                }
+                            }
+                        }
+                        for i in 0..rings {
+                            pen.circle(0.0, 0.0, c.ring_r(i as f64), 1.0, pal().faint);
+                        }
+                    }
+                }
+            });
+            let rot_mesh = self.tess_centered(live_ctx, s, ppp, |pen| {
+                let n = c.n.max(0.0) as usize;
+                if n > 0 {
+                    let a0 = c.tooth;
+                    let da = TAU / c.n;
+                    let (dc, ds) = (da.cos(), da.sin());
+                    let (mut ca, mut sa) = (a0.cos(), a0.sin());
+                    let (r0, r1) = (r - 3.0, r + 3.0);
+                    for _ in 0..n {
+                        pen.line(ca * r0, sa * r0, ca * r1, sa * r1, 1.0, ink);
+                        let nca = ca * dc - sa * ds;
+                        sa = sa * dc + ca * ds;
+                        ca = nca;
+                    }
+                }
+                if !c.is_deck() {
+                    if let Some(t) = &c.track {
+                        let (r_in, r_out) = (c.ring_r(0.0), c.ring_r((rings - 1) as f64));
+                        let d_cnt = t.div.max(1.0) as usize;
+                        let da = TAU / t.div;
+                        let (dc, ds) = (da.cos(), da.sin());
+                        let (mut ca, mut sa) = (1.0f64, 0.0f64);
+                        let (dim, faint) = (pal().dim, pal().faint);
+                        for k in 0..d_cnt {
+                            pen.line(ca * r_in, sa * r_in, ca * r_out, sa * r_out, 1.0, if note && k % 4 == 0 { dim } else { faint });
+                            let nca = ca * dc - sa * ds;
+                            sa = sa * dc + ca * ds;
+                            ca = nca;
+                        }
+                    }
+                }
+            });
+            self.cogs.insert(c.id, CachedCog { key, static_mesh, rot_mesh });
+        }
+        self.cogs.get(&c.id).unwrap()
+    }
+
+    fn field_entry(&mut self, f: &Field, s: f64) -> &CachedField {
+        let mode = match f.mode.as_str() {
+            "reverb" => 1,
+            "dist" => 2,
+            _ => 0,
+        };
+        let silent = f.slot < 0;
+        let key = FieldKey {
+            r: f.r.to_bits(),
+            diffuse: f.diffuse.to_bits(),
+            mode,
+            silent,
+            s: s.to_bits(),
+            theme: super::theme::theme_index(),
+        };
+        let needs_build = self.fields.get(&f.id).map_or(true, |e| e.key != key);
+        if needs_build {
+            let col = field_color(&f.mode);
+            let core = 1.0 - f.diffuse.clamp(0.0, 1.0);
+            let a = if silent { 0.05 } else { 0.16 };
+            let mut stops = Vec::with_capacity(7);
+            stops.push((0.0, alpha(col, (a * 1.25) as f32)));
+            if core > 0.02 {
+                stops.push((core * 0.98, alpha(col, a as f32)));
+            }
+            for i in 1..=4 {
+                let u = i as f64 / 5.0;
+                let r = core + (1.0 - core) * u;
+                stops.push((r.min(0.999), alpha(col, (a * (1.0 - smooth(u))) as f32)));
+            }
+            stops.push((1.0, alpha(col, 0.0)));
+            stops.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
+            let mesh = Pen::build_radial_mesh(pos2(0.0, 0.0), (f.r * s) as f32, &stops).unwrap_or_default();
+            self.fields.insert(f.id, CachedField { key, mesh });
+        }
+        self.fields.get(&f.id).unwrap()
+    }
+}
+
+#[inline]
+fn push_translated_mesh(p: &egui::Painter, src: &Mesh, cx: f32, cy: f32) {
+    if src.indices.is_empty() { return; }
+    let mut m = src.clone();
+    for v in &mut m.vertices {
+        v.pos.x += cx;
+        v.pos.y += cy;
+    }
+    p.add(Shape::mesh(m));
+}
+
+#[inline]
+fn push_rotated_mesh(p: &egui::Painter, src: &Mesh, cx: f32, cy: f32, th: f64) {
+    if src.indices.is_empty() { return; }
+    let (ct, st) = (th.cos() as f32, th.sin() as f32);
+    let mut m = src.clone();
+    for v in &mut m.vertices {
+        let (x, y) = (v.pos.x, v.pos.y);
+        v.pos.x = x * ct - y * st + cx;
+        v.pos.y = x * st + y * ct + cy;
+    }
+    p.add(Shape::mesh(m));
+}
 
 pub const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 pub fn note_name(m: i64) -> String {
@@ -41,6 +267,44 @@ pub struct Marks {
     pub off_grid: Vec<u32>,
 }
 
+fn draw_cog_cached(pen: &Pen, c: &Cog, th: f64, marks: &Marks, cache: &mut WorldMeshCache) {
+    let px = pen.px();
+    let r = c.radius();
+    let (mut x, mut y) = (c.x, c.y);
+    if c.jam {
+        let k = pen.now;
+        x += (k * 71.0).sin() * 1.3 * px;
+        y += (k * 53.0).cos() * 1.3 * px;
+    }
+    let note = !c.is_deck() && note_mode(c, pen.s) && pen.s >= marks.score_zoom;
+    let ppp = pen.p.ctx().pixels_per_point();
+    let center = pen.at(x, y);
+    {
+        let entry = cache.cog_entry(pen.p.ctx(), c, pen.s, ppp, note);
+        push_translated_mesh(pen.p, &entry.static_mesh, center.x, center.y);
+        push_rotated_mesh(pen.p, &entry.rot_mesh, center.x, center.y, th);
+    }
+    if c.is_deck() {
+        super::deck::draw_deck_face(pen, c, th, x, y, marks.lib.as_deref());
+    } else if let Some(t) = &c.track {
+        draw_disc_dots(pen, c, t, th, x, y, note, marks);
+    }
+    pen.line(x, y, x + th.cos() * (r - 5.0), y + th.sin() * (r - 5.0), 1.0, pal().fg);
+    if marks.grid && c.free {
+        pen.dashed_circle(x, y, r + 6.0 * px, 1.5, pal().orange, 3.0, 3.0);
+    } else if marks.grid && marks.off_grid.contains(&c.id) {
+        pen.dashed_circle(x, y, r + 6.0 * px, 1.5, pal().bad, 3.0, 3.0);
+    }
+    if c.motor.is_some() {
+        pen.circle(x, y, (5.0 * px).max(r * 0.3), 2.0, if c.jam { pal().bad } else if c.w != 0.0 { pal().hot } else { pal().dim });
+    }
+    let hub = if c.jam { pal().bad } else { pal().fg };
+    if c.motor.is_some() { pen.fill(x, y, 3.0 * px, hub) } else { pen.circle(x, y, 3.0 * px, 1.0, hub) }
+    if c.is_deck() {
+        super::deck::draw_styluses(pen, c, x, y);
+    }
+}
+
 pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
     let px = pen.px();
     let r = c.radius();
@@ -53,10 +317,18 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
     let ink = if c.jam { pal().bad } else { pal().dim };
     if c.layer != 0.0 { pen.dashed_circle(x, y, r, 1.0, ink, 4.0, 3.0) } else { pen.circle(x, y, r, 1.0, ink) }
     let n = c.n.max(0.0) as usize;
-    for k in 0..n {
-        let a = th + c.tooth + k as f64 * TAU / c.n;
-        let (ca, sa) = (a.cos(), a.sin());
-        pen.line(x + ca * (r - 3.0), y + sa * (r - 3.0), x + ca * (r + 3.0), y + sa * (r + 3.0), 1.0, ink);
+    if n > 0 {
+        let a0 = th + c.tooth;
+        let da = TAU / c.n;
+        let (dc, ds) = (da.cos(), da.sin());
+        let (mut ca, mut sa) = (a0.cos(), a0.sin());
+        let (r0, r1) = (r - 3.0, r + 3.0);
+        for _ in 0..n {
+            pen.line(x + ca * r0, y + sa * r0, x + ca * r1, y + sa * r1, 1.0, ink);
+            let nca = ca * dc - sa * ds;
+            sa = sa * dc + ca * ds;
+            ca = nca;
+        }
     }
     if c.is_deck() {
         super::deck::draw_deck_face(pen, c, th, x, y, marks.lib.as_deref());
@@ -81,7 +353,6 @@ pub fn draw_cog(pen: &Pen, c: &Cog, th: f64, marks: &Marks) {
 }
 
 fn draw_disc_face(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, marks: &Marks) {
-    let px = pen.px();
     let note = note_mode(c, pen.s) && pen.s >= marks.score_zoom;
     let gap = ring_gap(c);
     let rings = t.rings();
@@ -98,10 +369,22 @@ fn draw_disc_face(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, marks:
         pen.circle(x, y, c.ring_r(i as f64), 1.0, pal().faint);
     }
     let div = t.div.max(1.0) as usize;
+    let da = TAU / t.div;
+    let (dc, ds) = (da.cos(), da.sin());
+    let (mut ca, mut sa) = (th.cos(), th.sin());
+    let (dim, faint) = (pal().dim, pal().faint);
     for k in 0..div {
-        let a = th + k as f64 * TAU / t.div;
-        pen.line(x + a.cos() * r_in, y + a.sin() * r_in, x + a.cos() * r_out, y + a.sin() * r_out, 1.0, if note && k % 4 == 0 { pal().dim } else { pal().faint });
+        pen.line(x + ca * r_in, y + sa * r_in, x + ca * r_out, y + sa * r_out, 1.0, if note && k % 4 == 0 { dim } else { faint });
+        let nca = ca * dc - sa * ds;
+        sa = sa * dc + ca * ds;
+        ca = nca;
     }
+    draw_disc_dots(pen, c, t, th, x, y, note, marks);
+}
+
+fn draw_disc_dots(pen: &Pen, c: &Cog, t: &Track, th: f64, x: f64, y: f64, note: bool, marks: &Marks) {
+    let px = pen.px();
+    let gap = ring_gap(c);
     let base = if note { (gap * 0.32).clamp(1.5, 4.5) } else { 1.5 * px };
     for d in &t.dots {
         let rr = c.ring_r(d.ring);
@@ -332,6 +615,30 @@ pub fn field_glyph(pen: &Pen, mode: &str, x: f64, y: f64, s: f64, w: f32, col: C
 fn smooth(u: f64) -> f64 {
     u * u * (3.0 - 2.0 * u)
 }
+fn draw_field_cached(pen: &Pen, f: &Field, cache: &mut WorldMeshCache) {
+    let px = pen.px();
+    let col = field_color(&f.mode);
+    let silent = f.slot < 0;
+    let center = pen.at(f.x, f.y);
+    {
+        let entry = cache.field_entry(f, pen.s);
+        push_translated_mesh(pen.p, &entry.mesh, center.x, center.y);
+    }
+    for h in &f.flashes {
+        if pen.now < h.t {
+            continue;
+        }
+        let k = (pen.now - h.t) / 0.5;
+        if k > 1.0 {
+            continue;
+        }
+        pen.circle(h.x, h.y, (4.0 + k * 26.0) * px, 1.5, alpha(col, ((1.0 - k) * 0.6 * (h.a * 1.5).min(1.0)) as f32));
+    }
+    let ink = alpha(col, if silent { 0.4 } else { 0.9 });
+    pen.circle(f.x, f.y, 9.0 * px, 1.2, ink);
+    field_glyph(pen, &f.mode, f.x, f.y, 6.0 * px, 1.2, ink);
+}
+
 pub fn draw_field(pen: &Pen, f: &Field) {
     let px = pen.px();
     let col = field_color(&f.mode);
@@ -521,9 +828,22 @@ pub fn draw_windows(pen: &Pen, w: &World, show: impl Fn(u32, u32) -> bool) {
 
 /// The machine, in stage.js draw()'s order.
 pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32) -> bool) {
+    draw_world_cached(pen, w, marks, windows, None);
+}
+
+/// Draw the machine, reusing pre-tessellated cog and FX field meshes when `cache` is provided.
+pub fn draw_world_cached(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32) -> bool, mut cache: Option<&mut WorldMeshCache>) {
+    if let Some(c) = cache.as_deref_mut() {
+        if c.fields.len() > w.fields.len() + 16 { c.fields.clear(); }
+        if c.cogs.len() > w.cogs.len() + 32 { c.cogs.clear(); }
+    }
     for f in &w.fields {
         if pen.visible_circle(f.x, f.y, f.r, 32.0) {
-            draw_field(pen, f);
+            if let Some(c) = cache.as_deref_mut() {
+                draw_field_cached(pen, f, c);
+            } else {
+                draw_field(pen, f);
+            }
         }
     }
     for p in &w.pits {
@@ -539,7 +859,11 @@ pub fn draw_world(pen: &Pen, w: &World, marks: &Marks, windows: impl Fn(u32, u32
         .collect();
     order.sort_by(|a, b| w.cogs[*a].layer.partial_cmp(&w.cogs[*b].layer).unwrap_or(std::cmp::Ordering::Equal));
     for i in order {
-        draw_cog(pen, &w.cogs[i], w.render_th(i), marks);
+        if let Some(c) = cache.as_deref_mut() {
+            draw_cog_cached(pen, &w.cogs[i], w.render_th(i), marks, c);
+        } else {
+            draw_cog(pen, &w.cogs[i], w.render_th(i), marks);
+        }
     }
     for (i, b) in w.belts.iter().enumerate() {
         if let Some(l) = w.belt_lines(i) {

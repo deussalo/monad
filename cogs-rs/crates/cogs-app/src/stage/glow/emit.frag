@@ -42,10 +42,11 @@ void main() {
     for (int i = 0; i < 32; i++) {
         if (i >= u_n) break;
         vec4 s = u_src[i];
+        if (s.w < 0.003) continue;
         vec2 d = px - s.xy;
         float d2 = dot(d, d);
         float R = max(s.z, minR);
-        float farR = R * 20.0;
+        float farR = R * 10.0;
         if (d2 > farR * farR) continue;
         float dist = sqrt(d2);
         vec4 sp = u_spec[i];

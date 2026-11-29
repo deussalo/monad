@@ -33,6 +33,48 @@ fn frac_text(x: f64) -> String {
 const SLOT_MIN: f64 = 58.0;
 const FLING_MS: f64 = 0.26;
 
+/// Pre-tessellated static shelf part icons, rebuilt only when theme or pixels_per_point changes.
+#[derive(Default)]
+pub(super) struct ShelfCache {
+    key: Option<(usize, u32)>,
+    icons: Vec<egui::epaint::Mesh>,
+}
+
+impl ShelfCache {
+    fn ensure(&mut self, ctx: &egui::Context, theme_ix: usize, ppp: f32) {
+        let key = (theme_ix, ppp.to_bits());
+        if self.key == Some(key) && self.icons.len() == PARTS.len() {
+            return;
+        }
+        self.icons.clear();
+        self.icons.reserve(PARTS.len());
+        let scratch = egui::Context::default();
+        for kind in PARTS {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_center_size(pos2(0.0, 0.0), vec2(256.0, 256.0))),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let full = scratch.run_ui(raw, |ui| {
+                let p = ui.painter();
+                let pen = Pen::new(p, icon_scale(kind), 0.0, 0.0, f64::NEG_INFINITY);
+                draw_part_icon(&pen, kind);
+            });
+            let prims = ctx.tessellate(full.shapes, ppp);
+            let mut merged = egui::epaint::Mesh::default();
+            for prim in prims {
+                if let egui::epaint::Primitive::Mesh(m) = prim.primitive {
+                    if m.texture_id == merged.texture_id {
+                        merged.append(m);
+                    }
+                }
+            }
+            self.icons.push(merged);
+        }
+        self.key = Some(key);
+    }
+}
+
 impl Stage {
     pub(super) fn slot_w(&self) -> f64 {
         SLOT_MIN.max(self.cw / PARTS.len() as f64)
@@ -227,6 +269,8 @@ impl Stage {
         let r = Rect::from_min_max(self.scr((0.0, top)), self.scr((self.cw, self.ch)));
         p.rect_filled(r, 0.0, pal().bg);
         let sw = self.slot_w();
+        let ppp = p.ctx().pixels_per_point();
+        self.shelf_cache.ensure(p.ctx(), super::theme::theme_index(), ppp);
         let clip = p.with_clip_rect(Rect::from_min_max(self.scr((0.0, top + 1.0)), self.scr((self.cw, top + SHELF_H as f64))));
         for (i, kind) in PARTS.iter().enumerate() {
             let x = sw * (i as f64 + 0.5) - self.shelf_x;
@@ -234,9 +278,9 @@ impl Stage {
                 continue;
             }
             let o = self.scr((x, top + SHELF_H as f64 / 2.0));
-            let s = icon_scale(kind);
-            let pen = Pen::new(&clip, s, o.x as f64, o.y as f64, f64::NEG_INFINITY);
-            draw_part_icon(&pen, kind);
+            let mut m = self.shelf_cache.icons[i].clone();
+            m.translate(vec2(o.x, o.y));
+            clip.add(egui::Shape::mesh(m));
             if self.armed == Some(*kind) {
                 let rr = Rect::from_min_max(self.scr((sw * i as f64 - self.shelf_x + 2.0, top + 2.0)), self.scr((sw * (i + 1) as f64 - self.shelf_x - 2.0, top + SHELF_H as f64 - 2.0)));
                 p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal().hot), egui::StrokeKind::Inside);

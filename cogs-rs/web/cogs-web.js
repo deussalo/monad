@@ -34,11 +34,35 @@
     },
     ready() { return this.live && !!this.st; },
     heard() {
-      const c = this.ctx, s = this.st; if (!c || !s || !this.live) return -1;
-      let a = c.currentTime - (c.outputLatency || 0) - (c.baseLatency || 0);
+      const c = this.ctx, s = this.st; if (!c || !s || !this.live) { this._h = null; this._hp = 0; return -1; }
+      const now = performance.now();
+      let a;
       const ts = c.getOutputTimestamp && c.getOutputTimestamp();
-      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) a = ts.contextTime + Math.max(0, performance.now() - ts.performanceTime) / 1000;
-      return Math.min(s.t, s.t - (s.ct - a));
+      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+        a = ts.contextTime + Math.max(0, now - ts.performanceTime) / 1000;
+      } else {
+        // Fallback when getOutputTimestamp is unavailable: interpolate smoothly between coarse currentTime steps.
+        if (this._ct !== c.currentTime) { this._ct = c.currentTime; this._ctp = now; }
+        a = c.currentTime + Math.min(0.05, Math.max(0, now - this._ctp) / 1000) - (c.outputLatency || 0) - (c.baseLatency || 0);
+      }
+      // Allow smooth extrapolation across the worklet snapshot interval (~23ms) instead of clamping to s.t,
+      // which froze animation between packets whenever outputLatency < 23ms (macOS/iOS/PipeWire).
+      const raw = Math.min(s.t + 0.15, s.t - (s.ct - a));
+      if (this._h === null || !Number.isFinite(this._h)) {
+        this._h = raw; this._hp = now; return raw;
+      }
+      const dt = Math.min(0.1, Math.max(0, (now - this._hp) / 1000));
+      this._hp = now;
+      const pred = this._h + dt;
+      const err = raw - pred;
+      if (Math.abs(err) > 0.08) {
+        this._h = raw;
+      } else {
+        // Gentle PLL removes getOutputTimestamp micro-jitter at 120Hz while staying phase-locked to the speaker.
+        const next = pred + err * Math.min(1, dt * 8);
+        this._h = Math.max(this._h, next);
+      }
+      return this._h;
     },
     status() {
       const c = this.ctx, names = [...this.devices.values()];

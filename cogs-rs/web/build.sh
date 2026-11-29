@@ -10,7 +10,7 @@ LOCK="python3 /srv/rig/rig/scripts/heavy_lock.py --entry cogs-web-build --"
 T=target/wasm32-unknown-unknown/release
 # the worklet first: building it also writes a no-gui cogs.wasm, which the app's build then replaces
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128" $LOCK cargo build -p cogs-worklet --release --target wasm32-unknown-unknown
-$LOCK cargo build -p cogs-app --lib --profile web --target wasm32-unknown-unknown
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128" $LOCK cargo build -p cogs-app --lib --profile web --target wasm32-unknown-unknown
 rm -rf web/dist && mkdir -p web/dist
 wasm-bindgen --target no-modules --no-typescript --out-dir web/dist target/wasm32-unknown-unknown/web/cogs.wasm
 cp "$T/cogs_worklet.wasm" web/dist/worklet.wasm
@@ -19,7 +19,7 @@ OPT="${COGS_WASM_OPT:-$(command -v wasm-opt || true)}"
 [ -n "$OPT" ] || { [ -x "$HOME/.cache/cogs-binaryen/node_modules/.bin/wasm-opt" ] && OPT="$HOME/.cache/cogs-binaryen/node_modules/.bin/wasm-opt"; } || true
 if [ -n "$OPT" ]; then
   F="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-multivalue --enable-mutable-globals --strip-debug --strip-producers"
-  $OPT -Oz $F web/dist/cogs_bg.wasm -o web/dist/cogs_bg.wasm
+  $OPT -O2 $F --enable-simd web/dist/cogs_bg.wasm -o web/dist/cogs_bg.wasm
   $OPT -O3 $F --enable-simd web/dist/worklet.wasm -o web/dist/worklet.wasm
 else echo "no wasm-opt: the wasm is as cargo made it"; fi
 cp web/index.html web/cogs-web.js web/worklet.js web/dist/

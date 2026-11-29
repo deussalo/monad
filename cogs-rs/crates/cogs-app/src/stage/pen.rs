@@ -164,10 +164,18 @@ impl<'a> Pen<'a> {
         let rs = self.len(r1);
         let n = ((rs * 0.6).ceil() as usize).clamp(24, 360);
         let mut m = Mesh::default();
+        m.vertices.reserve(2 * (n + 1));
+        m.indices.reserve(6 * n);
+        let da = TAU / n as f64;
+        let (dc, ds) = (da.cos(), da.sin());
+        let (mut ca, mut sa) = (1.0f64, 0.0f64);
         for i in 0..=n {
-            let a = TAU * i as f64 / n as f64;
-            m.colored_vertex(self.at(x + a.cos() * r0, y + a.sin() * r0), c);
-            m.colored_vertex(self.at(x + a.cos() * r1, y + a.sin() * r1), c);
+            let (cv, sv) = if i == n { (1.0, 0.0) } else { (ca, sa) };
+            m.colored_vertex(self.at(x + cv * r0, y + sv * r0), c);
+            m.colored_vertex(self.at(x + cv * r1, y + sv * r1), c);
+            let nca = ca * dc - sa * ds;
+            sa = sa * dc + ca * ds;
+            ca = nca;
         }
         for i in 0..n as u32 {
             let k = 2 * i;
@@ -176,29 +184,44 @@ impl<'a> Pen<'a> {
         }
         self.p.add(Shape::mesh(m));
     }
-    /// A radial glow: colour stops (fraction of r, colour) from the centre out.
-    pub fn radial(&self, x: f64, y: f64, r: f64, stops: &[(f64, Color32)]) {
-        let n = ((self.len(r) * 0.5).ceil() as usize).clamp(32, 256);
-        let mut m = Mesh::default();
-        let c0 = m.vertices.len() as u32;
-        m.colored_vertex(self.at(x, y), stops[0].1);
-        // rings at each stop past 0
-        let mut ring_start = Vec::new();
-        for &(f, col) in stops.iter().skip(if stops[0].0 == 0.0 { 1 } else { 0 }) {
-            ring_start.push(m.vertices.len() as u32);
-            for i in 0..n {
-                let a = TAU * i as f64 / n as f64;
-                m.colored_vertex(self.at(x + a.cos() * r * f, y + a.sin() * r * f), col);
-            }
+    /// Build a radial glow mesh centred at `center` with screen-space radius `rs`.
+    pub fn build_radial_mesh(center: Pos2, rs: f32, stops: &[(f64, Color32)]) -> Option<Mesh> {
+        let skip = if stops[0].0 == 0.0 { 1 } else { 0 };
+        let rings = &stops[skip..];
+        if rings.is_empty() {
+            return None;
         }
-        if ring_start.is_empty() {
-            return;
+        let n = ((rs * 0.5).ceil() as usize).clamp(32, 256);
+        let mut unit = [(0.0f32, 0.0f32); 256];
+        let da = TAU / n as f64;
+        let (dc, ds) = (da.cos(), da.sin());
+        let (mut ca, mut sa) = (1.0f64, 0.0f64);
+        for u in &mut unit[..n] {
+            *u = (ca as f32 * rs, sa as f32 * rs);
+            let nca = ca * dc - sa * ds;
+            sa = sa * dc + ca * ds;
+            ca = nca;
+        }
+        let nr = rings.len();
+        let mut m = Mesh::default();
+        m.vertices.reserve(1 + nr * n);
+        m.indices.reserve(3 * n + 6 * (nr - 1) * n);
+        let c0 = 0u32;
+        m.colored_vertex(center, stops[0].1);
+        let mut ring_start = [0u32; 16];
+        let nr_capped = nr.min(16);
+        for (ri, &(f, col)) in rings[..nr_capped].iter().enumerate() {
+            ring_start[ri] = m.vertices.len() as u32;
+            let ff = f as f32;
+            for &(ux, uy) in &unit[..n] {
+                m.colored_vertex(pos2(center.x + ux * ff, center.y + uy * ff), col);
+            }
         }
         let n32 = n as u32;
         for i in 0..n32 {
             m.add_triangle(c0, ring_start[0] + i, ring_start[0] + (i + 1) % n32);
         }
-        for w in ring_start.windows(2) {
+        for w in ring_start[..nr_capped].windows(2) {
             let (a, b) = (w[0], w[1]);
             for i in 0..n32 {
                 let j = (i + 1) % n32;
@@ -206,7 +229,13 @@ impl<'a> Pen<'a> {
                 m.add_triangle(a + i, b + j, a + j);
             }
         }
-        self.p.add(Shape::mesh(m));
+        Some(m)
+    }
+    /// A radial glow: colour stops (fraction of r, colour) from the centre out.
+    pub fn radial(&self, x: f64, y: f64, r: f64, stops: &[(f64, Color32)]) {
+        if let Some(m) = Self::build_radial_mesh(self.at(x, y), self.len(r), stops) {
+            self.p.add(Shape::mesh(m));
+        }
     }
     pub fn text(&self, x: f64, y: f64, s: &str, size: f32, c: Color32, align: egui::Align2) {
         if size < 1.0 {
