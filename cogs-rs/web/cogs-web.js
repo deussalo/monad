@@ -84,7 +84,8 @@
       this._hp = now;
       const pred = this._h + dt;
       const err = raw - pred;
-      if (Math.abs(err) > 0.1) this._h = raw;
+      this.clk = this.clk || { snaps: 0, e: [] }; this.clk.e.push(err * 1000); if (this.clk.e.length > 240) this.clk.e.shift();
+      if (Math.abs(err) > 0.1) { this._h = raw; this.clk.snaps++; }
       else this._h = this._h + dt * (1 + Math.max(-0.015, Math.min(0.015, err * 0.6)));
       return this._h;
     },
@@ -313,6 +314,7 @@
         const cs = cpu.slice(-n).sort((a, b) => a - b), cm = cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length : 0;
         el.textContent = `${(1000 * n / sum).toFixed(0)} fps · worst ${worst.toFixed(1)} ms · slow ${slow}/${n}` +
           `\ncpu ${cm.toFixed(1)} ms · p95 ${(cs[Math.floor(cs.length * 0.95)] || 0).toFixed(1)} · max ${(cs[cs.length - 1] || 0).toFixed(1)}` +
+          (cogs.clk && cogs.clk.e.length ? (() => { const e = cogs.clk.e; const rms = Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length), mx = Math.max(...e.map(Math.abs)); return `\nclock off ${rms.toFixed(1)} ms rms · max ${mx.toFixed(0)} · jumps ${cogs.clk.snaps}`; })() : '') +
           (c ? `\naudio ${(((c.outputLatency || 0) + (c.baseLatency || 0)) * 1000).toFixed(0)} ms (base ${((c.baseLatency || 0) * 1000).toFixed(1)}) · ${c.state}${und}` : '\naudio: tap to start');
       }
       raf(tick);
