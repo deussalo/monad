@@ -44,6 +44,73 @@ unsafe fn mem_lerp_const(mem: &[f32], oo: usize, kk: usize, idx: usize, fr: f64)
     let b = *mem.get_unchecked(oo + ((idx + 1) & kk)) as f64;
     fmadd(b - a, fr, a)
 }
+/// The early reflections of a whole block at once, after the block's e-lines are written: the taps are a pure FIR
+/// of those lines (nothing feeds back into them), so reading them after the loop gives the very samples the loop would
+/// have read, as long as no later write in the block lands on a tap (`max delay + m <= line length`, checked by the
+/// caller). Eight samples at a time across time, two f64x2 lanes per four contiguous f32s, summed in the same tap order
+/// with the same mul-then-add as the per-sample loop, so the result is bit-identical. `tout` holds the late part
+/// (`add_late`) and gets `er * e_g` added in front of it, as `er * e_g + lr`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn early_block(mem: &[f32], e_o: &[usize; 128], e_d: &[usize; 128], e_ga: &[f64; 128], n_e: usize, mk: usize, w0: usize, m: usize,
+    e_g: f64, add_late: bool, tout_l: &mut [f64], tout_r: &mut [f64]) {
+    use core::arch::wasm32::*;
+    let n2 = n_e >> 1;
+    let len = mk + 1;
+    let e_g_v = f64x2_splat(e_g);
+    #[inline(always)]
+    unsafe fn acc8(mem: &[f32], o: usize, i: usize, mk: usize, len: usize, g: f64, acc: &mut [v128; 4]) {
+        use core::arch::wasm32::*;
+        let g_v = f64x2_splat(g);
+        let s: [v128; 4] = if i + 8 <= len {
+            let p = mem.as_ptr().add(o + i);
+            let a = v128_load(p as *const v128);
+            let b = v128_load(p.add(4) as *const v128);
+            [f64x2_promote_low_f32x4(a), f64x2_promote_low_f32x4(i64x2_shuffle::<1, 1>(a, a)),
+             f64x2_promote_low_f32x4(b), f64x2_promote_low_f32x4(i64x2_shuffle::<1, 1>(b, b))]
+        } else {
+            let r = |q: usize| *mem.get_unchecked(o + ((i + q) & mk)) as f64;
+            [f64x2(r(0), r(1)), f64x2(r(2), r(3)), f64x2(r(4), r(5)), f64x2(r(6), r(7))]
+        };
+        for q in 0..4 { acc[q] = f64x2_add(acc[q], f64x2_mul(s[q], g_v)); }
+    }
+    let mut t = 0;
+    while t + 8 <= m {
+        let base = w0.wrapping_add(t);
+        let mut al = [f64x2_splat(0.0); 4];
+        let mut ar = [f64x2_splat(0.0); 4];
+        for j in 0..n2 {
+            acc8(mem, *e_o.get_unchecked(j), base.wrapping_sub(*e_d.get_unchecked(j)) & mk, mk, len, *e_ga.get_unchecked(j), &mut al);
+        }
+        for j in n2..n_e {
+            acc8(mem, *e_o.get_unchecked(j), base.wrapping_sub(*e_d.get_unchecked(j)) & mk, mk, len, *e_ga.get_unchecked(j), &mut ar);
+        }
+        for q in 0..4 {
+            let pl = tout_l.as_mut_ptr().add(t + 2 * q) as *mut v128;
+            let pr = tout_r.as_mut_ptr().add(t + 2 * q) as *mut v128;
+            let (ol, or) = (f64x2_mul(al[q], e_g_v), f64x2_mul(ar[q], e_g_v));
+            if add_late {
+                v128_store(pl, f64x2_add(ol, v128_load(pl as *const v128)));
+                v128_store(pr, f64x2_add(or, v128_load(pr as *const v128)));
+            } else {
+                v128_store(pl, ol);
+                v128_store(pr, or);
+            }
+        }
+        t += 8;
+    }
+    while t < m {
+        let base = w0.wrapping_add(t);
+        let (mut el, mut er) = (0f64, 0f64);
+        for j in 0..n2 { el = el + *mem.get_unchecked(*e_o.get_unchecked(j) + (base.wrapping_sub(*e_d.get_unchecked(j)) & mk)) as f64 * *e_ga.get_unchecked(j); }
+        for j in n2..n_e { er = er + *mem.get_unchecked(*e_o.get_unchecked(j) + (base.wrapping_sub(*e_d.get_unchecked(j)) & mk)) as f64 * *e_ga.get_unchecked(j); }
+        let (ol, or) = (el * e_g, er * e_g);
+        if add_late { *tout_l.get_unchecked_mut(t) = ol + *tout_l.get_unchecked(t); *tout_r.get_unchecked_mut(t) = or + *tout_r.get_unchecked(t); }
+        else { *tout_l.get_unchecked_mut(t) = ol; *tout_r.get_unchecked_mut(t) = or; }
+        t += 1;
+    }
+}
 use std::f64::consts::{PI, SQRT_2};
 
 pub const VERB_MODES: [&str; 20] = ["concert hall", "bright hall", "plate", "room", "chamber", "random space", "chorus space", "ambience", "sanctuary",
@@ -596,6 +663,9 @@ impl Verb {
             assert!(oo + e_mk < mem_len);
             e_o_u[j] = oo; e_d_u[j] = self.e_d[j] as usize;
         }
+        // the early taps can wait for the end of the block when no write in it can land on one (see early_block)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let defer_er = n_e > 0 && e_d_u[..n_e].iter().all(|&d| d >= 1 && d + m <= e_mk + 1);
         let mut t_o_u = [0usize; 64]; let mut t_m_u = [0usize; 64]; let mut t_d_u = [0usize; 64];
         for j in 0..n_t {
             let oo = self.t_o[j] as usize; let mk = self.t_m[j] as usize;
@@ -652,6 +722,7 @@ impl Verb {
             let neg_g2_v = f64x2_splat(-g2);
             let pairs = k >> 1;
             let sw_f_v = [f64x2(sw_f[0], sw_f[2]), f64x2(sw_f[1], sw_f[3])];
+            let w0 = w;
             for t in 0..m {
                 unsafe {
                     let x_raw = f64x2(*self.tin_l.get_unchecked(t), *self.tin_r.get_unchecked(t));
@@ -678,20 +749,24 @@ impl Verb {
                     mem_wr(mem, e_or, e_mk, w, xr);
                     // early reflections: paired L/R in f64x2
                     let mut er_v = f64x2_splat(0.0);
-                    let e_ga = &self.e_ga;
-                    for j in 0..n_e2 {
-                        let j2 = j + n_e2;
-                        let s_v = f64x2(
-                            mem_rd(mem, *e_o_u.get_unchecked(j), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j))),
-                            mem_rd(mem, *e_o_u.get_unchecked(j2), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j2))),
-                        );
-                        let g_v = f64x2(*e_ga.get_unchecked(j), *e_ga.get_unchecked(j2));
-                        er_v = f64x2_add(er_v, f64x2_mul(s_v, g_v));
+                    if !defer_er {
+                        let e_ga = &self.e_ga;
+                        for j in 0..n_e2 {
+                            let j2 = j + n_e2;
+                            let s_v = f64x2(
+                                mem_rd(mem, *e_o_u.get_unchecked(j), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j))),
+                                mem_rd(mem, *e_o_u.get_unchecked(j2), e_mk, w.wrapping_sub(*e_d_u.get_unchecked(j2))),
+                            );
+                            let g_v = f64x2(*e_ga.get_unchecked(j), *e_ga.get_unchecked(j2));
+                            er_v = f64x2_add(er_v, f64x2_mul(s_v, g_v));
+                        }
                     }
                     if k == 0 {
-                        let out_v = f64x2_mul(er_v, e_g_v);
-                        *self.tout_l.get_unchecked_mut(t) = f64x2_extract_lane::<0>(out_v);
-                        *self.tout_r.get_unchecked_mut(t) = f64x2_extract_lane::<1>(out_v);
+                        if !defer_er {
+                            let out_v = f64x2_mul(er_v, e_g_v);
+                            *self.tout_l.get_unchecked_mut(t) = f64x2_extract_lane::<0>(out_v);
+                            *self.tout_r.get_unchecked_mut(t) = f64x2_extract_lane::<1>(out_v);
+                        }
                         w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
                         continue;
                     }
@@ -835,11 +910,14 @@ impl Verb {
                     if shim > 0. {
                         self.shift((f64x2_extract_lane::<0>(lr_v) + f64x2_extract_lane::<1>(lr_v)) * 0.5);
                     }
-                    let out_v = f64x2_add(f64x2_mul(er_v, e_g_v), lr_v);
+                    let out_v = if defer_er { lr_v } else { f64x2_add(f64x2_mul(er_v, e_g_v), lr_v) };
                     *self.tout_l.get_unchecked_mut(t) = f64x2_extract_lane::<0>(out_v);
                     *self.tout_r.get_unchecked_mut(t) = f64x2_extract_lane::<1>(out_v);
                 }
                 w = if w + 1 >= 0x40000000 { 0x100000 } else { w + 1 };
+            }
+            if defer_er {
+                unsafe { early_block(&self.mem, &e_o_u, &e_d_u, &self.e_ga, n_e, e_mk, w0, m, e_g, k != 0, &mut self.tout_l, &mut self.tout_r); }
             }
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
