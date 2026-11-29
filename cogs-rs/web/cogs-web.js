@@ -8,8 +8,20 @@
   const inline = window.COGS_INLINE || null;
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const bytes = async name => inline ? b64(inline[name]) : new Uint8Array(await (await fetch(name)).arrayBuffer());
-  // Pre-fetch worklet.wasm on page load so the first tap starts sound immediately without expiring gesture activation.
-  let workletWasm = bytes('worklet.wasm').catch(() => null);
+  // Pre-compile worklet.wasm (streaming off the audio thread) and pre-fetch worklet.js into a Blob URL on page load
+  // so the first tap starts sound with zero network roundtrip and zero AudioWorklet compilation stall.
+  const compileWorklet = () => {
+    if (!inline && typeof WebAssembly.compileStreaming === 'function') {
+      return WebAssembly.compileStreaming(fetch('worklet.wasm')).catch(() => bytes('worklet.wasm').then(b => WebAssembly.compile(b)));
+    }
+    return bytes('worklet.wasm').then(b => WebAssembly.compile(b));
+  };
+  let workletMod = compileWorklet().catch(() => null);
+  const workletUrl = inline
+    ? Promise.resolve('data:text/javascript;charset=utf-8,' + encodeURIComponent(inline['worklet.js']))
+    : fetch('worklet.js').then(r => r.ok ? r.text() : null)
+        .then(t => t ? URL.createObjectURL(new Blob([t], { type: 'text/javascript' })) : 'worklet.js')
+        .catch(() => 'worklet.js');
   const cogs = window.cogs = {
     ctx: null, node: null, st: null, inbox: [], _taps: null, _balls: null, _state: null, live: false, starting: null, err: '', midiMsg: '', devices: new Map(), keys: 0,
     send(s) { if (this.live) this.node.port.postMessage(enc.encode(s)); },
@@ -49,8 +61,8 @@
       c.resume().catch(() => {});
       return this.starting = (async () => {
         try {
-          const src = inline ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(inline['worklet.js']) : 'worklet.js';
-          const wasmP = workletWasm.then(b => b || bytes('worklet.wasm'));
+          const wasmP = workletMod.then(m => m || compileWorklet());
+          const src = await workletUrl;
           await c.audioWorklet.addModule(src);
           const wasm = await wasmP;
           const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm } });

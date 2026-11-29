@@ -8,6 +8,7 @@ pub mod glow;
 pub mod out;
 #[cfg(feature = "gui")]
 pub mod rec;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sample;
 #[cfg(feature = "gui")]
 pub mod stage;

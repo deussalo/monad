@@ -5,7 +5,8 @@
 class CogsProcessor extends AudioWorkletProcessor {
   constructor(o) {
     super();
-    const x = this.x = new WebAssembly.Instance(new WebAssembly.Module(o.processorOptions.wasm), {}).exports;
+    const mod = o.processorOptions.wasm instanceof WebAssembly.Module ? o.processorOptions.wasm : new WebAssembly.Module(o.processorOptions.wasm);
+    const x = this.x = new WebAssembly.Instance(mod, {}).exports;
     x.cogs_init(sampleRate);
     this.port.onmessage = e => {
       const b = e.data;
