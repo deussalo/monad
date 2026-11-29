@@ -19,6 +19,24 @@
     return bytes('worklet.wasm').then(b => WebAssembly.compile(b));
   };
   let workletMod = compileWorklet().catch(() => null);
+  // Warm the sound's engine before the first tap: a one-off Worker plays the shipped world on its own instance of the
+  // same module for ~1.5 s. V8 tiers wasm up per module and the worklet gets this module, so its first seconds run
+  // optimized code instead of crackling through lazy compiles (?nowarm skips it, for comparing).
+  workletMod.then(mod => {
+    if (!mod || typeof Worker !== 'function' || /[?&]nowarm\b/.test(location.search)) return;
+    setTimeout(() => {
+      try {
+        const src = 'onmessage=e=>{let x;try{x=new WebAssembly.Instance(e.data,{}).exports}catch(_){close();return}' +
+          'if(!x.cogs_warm){close();return}const t=Date.now();let n=0;while(Date.now()-t<1500&&n<1600){x.cogs_warm(48000,32);n+=32}' +
+          'postMessage(n);close()}';
+        const u = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        const w = new Worker(u);
+        w.onmessage = e => { cogs.warmed = e.data; URL.revokeObjectURL(u); };
+        w.onerror = () => URL.revokeObjectURL(u);
+        w.postMessage(mod);
+      } catch (e) {}
+    }, 300);
+  });
   const workletUrl = inline
     ? Promise.resolve('data:text/javascript;charset=utf-8,' + encodeURIComponent(inline['worklet.js']))
     : fetch(asset('worklet.js')).then(r => r.ok ? r.text() : null)
@@ -273,6 +291,9 @@
     el.style.cssText = 'position:fixed;left:4px;bottom:4px;z-index:9;padding:2px 6px;font:11px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.6);pointer-events:none;white-space:pre';
     document.body.appendChild(el);
     const iv = []; let last = 0, shown = 0;
+    // the app's own main-thread time per frame: every other rAF callback (eframe's) timed, the HUD's own excluded
+    const cpu = []; const raf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = cb => raf(t => { const a = performance.now(); try { cb(t); } finally { cpu.push(performance.now() - a); if (cpu.length > 240) cpu.shift(); } });
     const tick = now => {
       if (last) iv.push(now - last);
       last = now;
@@ -285,12 +306,14 @@
         for (const x of s) sum += x;
         const slow = s.filter(x => x > med * 1.5).length, c = cogs.ctx;
         const ps = c && c.playbackStats, und = ps && ps.underrunEvents != null ? ` · underruns ${ps.underrunEvents}` : '';
+        const cs = cpu.slice(-n).sort((a, b) => a - b), cm = cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length : 0;
         el.textContent = `${(1000 * n / sum).toFixed(0)} fps · worst ${worst.toFixed(1)} ms · slow ${slow}/${n}` +
+          `\ncpu ${cm.toFixed(1)} ms · p95 ${(cs[Math.floor(cs.length * 0.95)] || 0).toFixed(1)} · max ${(cs[cs.length - 1] || 0).toFixed(1)}` +
           (c ? `\naudio ${(((c.outputLatency || 0) + (c.baseLatency || 0)) * 1000).toFixed(0)} ms (base ${((c.baseLatency || 0) * 1000).toFixed(1)}) · ${c.state}${und}` : '\naudio: tap to start');
       }
-      requestAnimationFrame(tick);
+      raf(tick);
     };
-    requestAnimationFrame(tick);
+    raf(tick);
   }
   (async () => {
     await wasm_bindgen(inline ? { module_or_path: b64(inline['cogs_bg.wasm']) } : { module_or_path: asset('cogs_bg.wasm') });

@@ -75,3 +75,25 @@ pub extern "C" fn cogs_sample_add(name_len: usize, sr: f64) {
     let name = unsafe { String::from_utf8_lossy(&INBOX[..name_len.min(INBOX.len())]).into_owned() };
     side().sh.add_sample_with(&name, cogs_dsp::Sample { l, r, sr }, ons);
 }
+
+/// Warming, for a Worker holding this same module before the first tap: a throwaway machine playing the shipped world,
+/// `quanta` blocks per call. V8 tiers wasm up per module, and a module posted to the worklet shares that code, so the
+/// worklet's first seconds run optimized code instead of stalling on lazy compiles and baseline code (20-30 ms quanta
+/// cold). Never called in the worklet itself; its state lives apart from `SIDE`.
+static mut WARM: Option<(AudioSide, u64)> = None;
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub extern "C" fn cogs_warm(sample_rate: f32, quanta: usize) {
+    let (s, q) = unsafe {
+        WARM.get_or_insert_with(|| {
+            let mut s = AudioSide::new(sample_rate);
+            s.message(&format!(r#"{{"type":"world","t":0,"paused":false,"at_start":false,"world":{}}}"#, cogs::WORLDS[0].1));
+            (s, 0)
+        })
+    };
+    for _ in 0..quanta {
+        s.block(*q as f64 * QUANTUM as f64 / sample_rate as f64);
+        s.clear_outbox();
+        *q += 1;
+    }
+}
