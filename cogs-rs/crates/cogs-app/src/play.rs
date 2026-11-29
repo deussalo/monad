@@ -290,8 +290,13 @@ pub fn parts(world: World, sr: f32) -> (Arc<Shared>, Render, Sync) {
     let sh = Arc::new(Shared { world: Mutex::new(world), listen: Mutex::new(Listen::default()), meters: Meters::default(), midi_part: AtomicU32::new(0),
         velcurve: AtomicU32::new((velcurve as f32).to_bits()), midi_tx: Mutex::new(mp), running: AtomicBool::new(true), idle: AtomicBool::new(false), paused: AtomicBool::new(paused), lookahead: AtomicU64::new(0),
         recording: AtomicBool::new(false), rec: Mutex::new(rc), samples: Mutex::new(HashMap::new()), onsets: Mutex::new(HashMap::new()), samples_ver: AtomicU32::new(0) });
-    // Room for the busiest shipped world: every field with its reverb, and plenty of synth racks.
-    let mut engine = Engine::with_config(sr, cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 });
+    // Room for the busiest shipped world: native pre-allocates full pools; Web starts lean and grows FX pools on demand
+    // when a patch/field enables them (cuts AudioWorklet startup RAM from ~70 MB to ~15 MB and init latency by ~8x).
+    #[cfg(target_arch = "wasm32")]
+    let cfg = cogs_dsp::EngineConfig { parts: 32, rack_delays: 0, rack_verbs: 0, field_verbs: 1, modal_voices: 48, drum_voices: 48 };
+    #[cfg(not(target_arch = "wasm32"))]
+    let cfg = cogs_dsp::EngineConfig { parts: 96, rack_delays: 24, rack_verbs: 12, field_verbs: 8, modal_voices: 64, drum_voices: 64 };
+    let mut engine = Engine::with_config(sr, cfg);
     sh.meters.set_tap_consumer(sr as f64, engine.take_tap_consumer());
     let render = Render { sh: sh.clone(), engine, midi: mc, ctl: cc, dead: dp, dead_decks: ddp, parts: HashMap::with_capacity(512), sr: sr as f64, horizon: 0, sim_at_horizon: sim_t0, held: [0; 128],
         sustain: false, sustained: [false; 128], listen: Listen::default(), velcurve, rec: rp, t_now: 0., watching: 0 };

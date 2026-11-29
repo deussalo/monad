@@ -522,8 +522,15 @@ impl WaveSynth {
         let Some(i) = self.slot_for(part) else { self.dropped += 1; return Some(cp) };
         self.ver += 1;
         let s = &mut self.slots[i];
-        if cp.fx_on[FX_DELAY] && s.fx.db.is_none() { if let Some(mut d) = self.delays.pop() { if d.dirty { d.l.fill(0.); d.r.fill(0.); d.dirty = false; } s.fx.db = Some(d); s.fx.dw = 0; } }
-        if cp.fx_on[FX_REVERB] && s.fx.verb.is_none() { if let Some(v) = self.verbs.pop() { s.fx.verb = Some(v); s.fx.verb_fresh = true; } }
+        if cp.fx_on[FX_DELAY] && s.fx.db.is_none() {
+            let mut d = self.delays.pop().unwrap_or_else(|| Box::new(DelayLine::new(self.fs)));
+            if d.dirty { d.l.fill(0.); d.r.fill(0.); d.dirty = false; }
+            s.fx.db = Some(d); s.fx.dw = 0;
+        }
+        if cp.fx_on[FX_REVERB] && s.fx.verb.is_none() {
+            let v = self.verbs.pop().unwrap_or_else(|| Box::new(Verb::new(self.fs, &VerbParams::default())));
+            s.fx.verb = Some(v); s.fx.verb_fresh = true;
+        }
         // the macros as they play: the knobs' values, or where a motion part has turned them
         for k in 0..WAVE_MACROS { s.mac[k] = match s.motions[k] { Some(m) => m.y, None => cp.base[P_MAC0 + k] }; }
         s.ver = self.ver;

@@ -70,6 +70,10 @@ pub struct Fields {
 }
 impl Fields {
     pub fn new(fs: f64, verbs: usize, max_block: usize) -> Self {
+        // On Web (wasm32), defer 1.2 MB/slot delay buffers until a delay field is configured (saves ~10 MB at startup).
+        #[cfg(target_arch = "wasm32")]
+        let n = 0usize;
+        #[cfg(not(target_arch = "wasm32"))]
         let n = (fs * 3.2).ceil() as usize;
         Fields {
             fs,
@@ -91,9 +95,19 @@ impl Fields {
             None => { s.p = None; if let Some(v) = s.verb.take() { self.verbs.push(v); } }
             Some(p) => {
                 let m = p.mode.min(2) as i32;
+                if m == 0 && s.dl.is_empty() {
+                    let n = (self.fs * 3.2).ceil() as usize;
+                    s.dl = vec![0.; n]; s.dr = vec![0.; n];
+                }
+                if m == 1 && s.verb.is_none() {
+                    let v = self.verbs.pop().unwrap_or_else(|| Box::new(Verb::new(self.fs, &VerbParams::default())));
+                    s.verb = Some(v);
+                    s.verb_fresh = true;
+                }
                 if m != s.mode {
                     s.mode = m; if s.d_dirty { s.dl.fill(0.); s.dr.fill(0.); s.d_dirty = false; } s.d_t = -1.; s.dz = [0.; 4]; s.crush = [0.; 2]; s.crush_n = 0;
-                    if s.verb.is_some() { s.verb_fresh = true; }
+                    if m != 1 { if let Some(v) = s.verb.take() { self.verbs.push(v); } }
+                    else if s.verb.is_some() { s.verb_fresh = true; }
                 }
                 s.p = Some(p);
             }
