@@ -23,6 +23,13 @@ class CogsProcessor extends AudioWorkletProcessor {
       if (!(b instanceof Uint8Array)) return;
       const p = x.cogs_inbox(b.length); new Uint8Array(x.memory.buffer, p, b.length).set(b); x.cogs_message(b.length);
     };
+    // The shared clock (a SharedArrayBuffer, when the page is cross-origin isolated), written every quantum as the
+    // native app's audio thread writes its heard time: seq (odd while writing), then the sim time at this quantum's
+    // end, the context time of that end, and the floor of (context time - wall time): the lead the audio clock has
+    // when a quantum is made just as it is needed. A phone that renders in bursts makes many quanta at once and then
+    // none; the floor stays still through that, rising 2 ms a second to follow the clocks' drift.
+    this.seq = null; this.clk = null; this.floor = null; this.floorW = 0;
+    if (o.processorOptions.clock) { this.seq = new Int32Array(o.processorOptions.clock, 0, 2); this.clk = new Float64Array(o.processorOptions.clock, 8, 3); }
     this.buf = null; this.pl = 0; this.pr = 0; this.vl = null; this.vr = null;
     this.port.postMessage(new Uint8Array([123, 34, 116, 121, 112, 101, 34, 58, 34, 114, 101, 97, 100, 121, 34, 125])); // {"type":"ready"}
   }
@@ -34,6 +41,15 @@ class CogsProcessor extends AudioWorkletProcessor {
       this.vl = new Float32Array(m, pl, 128); this.vr = new Float32Array(m, pr, 128);
     }
     o[0].set(this.vl); if (o[1]) o[1].set(this.vr);
+    if (this.clk) {
+      const st = x.cogs_sim_t();
+      if (st === st) {
+        const ct = currentTime + 128 / sampleRate, w = Date.now() / 1000, d = ct - w;
+        this.floor = this.floor === null || w - this.floorW > 5 ? d : Math.min(d, this.floor + 0.002 * (w - this.floorW));
+        this.floorW = w;
+        Atomics.add(this.seq, 0, 1); this.clk[0] = st; this.clk[1] = ct; this.clk[2] = this.floor; Atomics.add(this.seq, 0, 1);
+      }
+    }
     const n = x.cogs_outbox_len();
     if (n) {
       const msg = new Uint8Array(x.memory.buffer, x.cogs_outbox_ptr(), n).slice();

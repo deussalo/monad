@@ -32,6 +32,9 @@ pub extern "C" fn cogs_block(ct: f64) -> *const f32 {
     s.block(ct);
     s.l.as_ptr()
 }
+/// The sim time after the last quantum, for the page's shared clock (NaN if the world was busy).
+#[no_mangle]
+pub extern "C" fn cogs_sim_t() -> f64 { side().sim_t() }
 /// The right channel of the last quantum.
 #[no_mangle]
 pub extern "C" fn cogs_right() -> *const f32 { side().r.as_ptr() }

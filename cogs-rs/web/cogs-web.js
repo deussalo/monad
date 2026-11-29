@@ -58,12 +58,32 @@
       return undefined;
     },
     ready() { return this.live && !!this.st; },
+    // How far the audio clock runs ahead of the wall clock, from the worklet's own reports: the least lead seen (a
+    // report that came straight after its quantum was made), rising 2 ms a second so it follows the two clocks'
+    // drift. A phone that renders sound in big bursts (Android: 120 ms and more) sends a burst of reports, then
+    // none: each one alone, or the browser's output timestamp, swings by hundreds of ms; their floor holds still.
+    lead(ct) {
+      const w = Date.now() / 1000, x = ct - w;
+      this._lead = this._lead == null || !(this._leadW > w - 5) ? x : Math.min(x, this._lead + 0.002 * (w - this._leadW));
+      this._leadW = w;
+    },
     heard() {
-      const c = this.ctx, s = this.st; if (!c || !s || !this.live) { this._h = null; this._hp = 0; return -1; }
+      const c = this.ctx; let s = this.st; if (!c || !s || !this.live) { this._h = null; this._hp = 0; return -1; }
+      // the shared clock, read whole (seq even and unchanged across the read): the quantum just made, and the floor
+      let lead = this._lead;
+      if (this.sclk) for (let i = 0; i < 3; i++) {
+        const q0 = Atomics.load(this.sseq, 0); if (q0 === 0 || q0 & 1) continue;
+        const t = this.sclk[0], ct = this.sclk[1], f = this.sclk[2];
+        if (Atomics.load(this.sseq, 0) === q0) { s = { t, ct }; lead = f; this.clkSrc = 'shared'; break; }
+      }
+      if (!this.clkSrc) this.clkSrc = 'messages';
       const wall = performance.now(), now = frameT !== null && wall - frameT < 50 ? frameT : wall;
       let a;
       const ts = c.getOutputTimestamp && c.getOutputTimestamp();
-      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+      if (lead != null) {
+        // the audio clock now, by the floor of its lead on the wall clock, less what lies between the device and the speaker
+        a = Date.now() / 1000 + lead - (c.outputLatency || 0);
+      } else if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
         a = ts.contextTime + Math.max(0, wall - ts.performanceTime) / 1000;
       } else {
         // Fallback when getOutputTimestamp is unavailable: interpolate smoothly between coarse currentTime steps.
@@ -80,12 +100,12 @@
       // timestamps directly. getOutputTimestamp/currentTime arrive in buffer-sized steps and jitter by
       // several ms on the web, so following them made every turning part judder. The audio clock only
       // steers this one by its rate (at most ±1.5%, invisible) and resets it after a seek or stall.
-      const dt = Math.min(0.1, Math.max(0, (now - this._hp) / 1000));
+      const dt = Math.min(0.25, Math.max(0, (now - this._hp) / 1000));
       this._hp = now;
       const pred = this._h + dt;
       const err = raw - pred;
       this.clk = this.clk || { snaps: 0, e: [] }; this.clk.e.push(err * 1000); if (this.clk.e.length > 240) this.clk.e.shift();
-      if (Math.abs(err) > 0.1) { this._h = raw; this.clk.snaps++; }
+      if (Math.abs(err) > 0.15) { this._h = raw; this.clk.snaps++; }
       else this._h = this._h + dt * (1 + Math.max(-0.015, Math.min(0.015, err * 0.6)));
       return this._h;
     },
@@ -114,17 +134,20 @@
       return this.starting = (async () => {
         try {
           const wasmP = workletMod.then(m => m || compileWorklet());
+          // the shared clock: only a cross-origin isolated page may share memory with the worklet
+          this.shared = window.crossOriginIsolated && typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(32) : null;
+          if (this.shared) { this.sseq = new Int32Array(this.shared, 0, 2); this.sclk = new Float64Array(this.shared, 8, 3); }
           const src = await workletUrl;
           await c.audioWorklet.addModule(src);
           const wasm = await wasmP;
-          const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm } });
+          const n = this.node = new AudioWorkletNode(c, 'cogs', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { wasm, clock: this.shared } });
           const stRe = /^\{"type":"state","t":([^,]+),"ct":([^,]+)/;
           n.port.onmessage = e => {
             const s = dec.decode(e.data);
             if (s.startsWith('{"type":"ready"')) { this.live = true; this.flushSamples(); return; }
             const r = stRe.exec(s);
-            if (r) { const t = +r[1], ct = +r[2]; if (Number.isFinite(t) && Number.isFinite(ct)) this.st = { t, ct }; }
-            else { try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; } catch (err) {} }
+            if (r) { const t = +r[1], ct = +r[2]; if (Number.isFinite(t) && Number.isFinite(ct)) { this.st = { t, ct }; this.lead(ct); } }
+            else { try { const m = JSON.parse(s); this.st = { t: m.t, ct: m.ct }; this.lead(m.ct); } catch (err) {} }
             // Never drop recording events; coalesce stale state/taps/balls snapshots so the main thread
             // only parses the latest state even after a slow frame.
             if (s.includes(',"rec":[')) {
@@ -314,7 +337,7 @@
         const cs = cpu.slice(-n).sort((a, b) => a - b), cm = cs.length ? cs.reduce((a, b) => a + b, 0) / cs.length : 0;
         el.textContent = `${(1000 * n / sum).toFixed(0)} fps · worst ${worst.toFixed(1)} ms · slow ${slow}/${n}` +
           `\ncpu ${cm.toFixed(1)} ms · p95 ${(cs[Math.floor(cs.length * 0.95)] || 0).toFixed(1)} · max ${(cs[cs.length - 1] || 0).toFixed(1)}` +
-          (cogs.clk && cogs.clk.e.length ? (() => { const e = cogs.clk.e; const rms = Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length), mx = Math.max(...e.map(Math.abs)); return `\nclock off ${rms.toFixed(1)} ms rms · max ${mx.toFixed(0)} · jumps ${cogs.clk.snaps}`; })() : '') +
+          (cogs.clk && cogs.clk.e.length ? (() => { const e = cogs.clk.e; const rms = Math.sqrt(e.reduce((a, x) => a + x * x, 0) / e.length), mx = Math.max(...e.map(Math.abs)); return `\nclock (${cogs.clkSrc || '-'}) off ${rms.toFixed(1)} ms rms · max ${mx.toFixed(0)} · jumps ${cogs.clk.snaps}`; })() : '') +
           (c ? `\naudio ${(((c.outputLatency || 0) + (c.baseLatency || 0)) * 1000).toFixed(0)} ms (base ${((c.baseLatency || 0) * 1000).toFixed(1)}) · ${c.state}${und}` : '\naudio: tap to start');
       }
       raf(tick);

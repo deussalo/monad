@@ -6,6 +6,14 @@
 <meta name="theme-color" content="#2e3440">
 <title>cogs</title>
 <link rel="icon" href="data:,">
+<script>
+// Not cross-origin isolated (the host sends no COOP/COEP): let coi-sw.js add them, then load once more under it.
+if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator && !/cogs\.html$/.test(location.pathname)) {
+  navigator.serviceWorker.register('coi-sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+    if (!sessionStorage.getItem('coi')) { sessionStorage.setItem('coi', '1'); location.reload(); }
+  }).catch(() => {});
+}
+</script>
 <style>
   html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #2e3440; touch-action: none; overscroll-behavior: none; }
   canvas#cogs { position: fixed; inset: 0; width: 100%; height: 100%; outline: none; }

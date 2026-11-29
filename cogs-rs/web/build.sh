@@ -22,7 +22,7 @@ if [ -n "$OPT" ]; then
   $OPT -O2 $F --enable-simd web/dist/cogs_bg.wasm -o web/dist/cogs_bg.wasm
   $OPT -O3 $F --enable-simd web/dist/worklet.wasm -o web/dist/worklet.wasm
 else echo "no wasm-opt: the wasm is as cargo made it"; fi
-cp web/index.html web/cogs-web.js web/worklet.js web/dist/
+cp web/index.html web/cogs-web.js web/worklet.js web/coi-sw.js web/dist/
 python3 web/single.py web/dist
 # Cache-bust dist/index.html script & wasm URLs with a short content hash (kept out of cogs.html inline build)
 python3 - <<'PYEOF'

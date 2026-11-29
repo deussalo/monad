@@ -169,6 +169,8 @@ impl AudioSide {
         }
     }
 
+    /// The machine's sim time after the last quantum (what plays at that quantum's end), NaN if the world is busy.
+    pub fn sim_t(&self) -> f64 { self.sh.world.try_lock().map_or(f64::NAN, |w| w.clock.sim_t) }
     /// The state message due after the last quantum, if any (taken).
     pub fn outbox(&mut self) -> Option<&str> { if self.out.is_empty() { None } else { Some(&self.out) } }
     pub fn clear_outbox(&mut self) { self.out.clear(); }
